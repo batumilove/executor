@@ -1,0 +1,73 @@
+{
+  "release": "2.0.0-beta.90",
+  "viewport": "Pixel 7 (Chromium)",
+  "delayMs": 4000,
+  "renderFixture": [
+    {
+      "name": "normal",
+      "ok": true,
+      "visibleMs": 231,
+      "exchangeMs": 231
+    },
+    {
+      "name": "html",
+      "ok": true,
+      "visibleMs": 4084,
+      "exchangeMs": 4167
+    },
+    {
+      "name": "css",
+      "ok": true,
+      "visibleMs": 4112,
+      "exchangeMs": 4112
+    },
+    {
+      "name": "js",
+      "ok": true,
+      "visibleMs": 92,
+      "exchangeMs": 4099
+    },
+    {
+      "name": "exchange",
+      "ok": true,
+      "visibleMs": 86,
+      "exchangeMs": 4126
+    },
+    {
+      "name": "nonblocking",
+      "ok": true,
+      "visibleMs": 83,
+      "exchangeMs": 83
+    }
+  ],
+  "isolatedLocalPairing": [
+    {
+      "mode": "warm",
+      "cleared": true,
+      "authenticated": true,
+      "responses": [
+        200,
+        200
+      ],
+      "persisted": true,
+      "logout": [
+        200,
+        false
+      ]
+    },
+    {
+      "mode": "cold",
+      "cleared": true,
+      "authenticated": true,
+      "responses": [
+        200,
+        200
+      ],
+      "persisted": true,
+      "logout": [
+        200,
+        false
+      ]
+    }
+  ]
+}

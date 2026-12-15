@@ -1,0 +1,13 @@
+[Unit]
+Description=Private Caddy socket for the Executor sign-in renderer
+
+[Socket]
+ListenStream=/run/executor-pair-render/http.sock
+DirectoryMode=0700
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

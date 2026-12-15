@@ -1,0 +1,39 @@
+<!doctype html><meta name="viewport" content="width=device-width"><title>Executor local rendering test</title>
+<style>body{margin:0}iframe{border:0;width:100vw;height:100vh;display:block}</style>
+<script>
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+window.results=[];
+async function test(name) {
+ const frame=document.createElement('iframe');
+ frame.src='/?mobile=2132&case='+name+'#pair='+'0'.repeat(64);
+ document.body.replaceChildren(frame);
+ const start=performance.now(),events=[];let last;
+ for(;;){
+  const w=frame.contentWindow, d=w.document;
+  const ms=Math.round(performance.now()-start);
+  const res=w.performance.getEntriesByType('resource');
+  const exchange=res.find(r=>r.name.endsWith('/auth/exchange'));
+  const state={css:!!d.querySelector('link[rel=stylesheet]')?.sheet,media:d.querySelector('link[rel=stylesheet]')?.media,screen:(d.body?.innerText||'').replace(/\s+/g,' ').slice(0,92),paint:w.performance.getEntriesByType('paint').length>0,hash:w.location.hash.length,status:exchange?.responseStatus||0,ready:d.readyState};
+  if(JSON.stringify(state)!==last){last=JSON.stringify(state);events.push({ms,...state})}
+  if(ms>6500 || (state.status && ms>(name==="nonblocking"?5000:1000) && ms>exchange.responseEnd+500))break;
+  await wait(80)
+ }
+ window.results.push({name,events});
+}
+async function run(){for(const k of ['normal','html','css','js','exchange','nonblocking'])await test(k);const out=document.createElement('pre');
+out.style='white-space:pre-wrap;margin:12px';
+const checks=window.results.map(({name,events})=>{
+ const paint=events.find(e=>e.paint && e.screen);
+ const end=events.at(-1);
+ const fast=paint && paint.ms<3000;
+ const ok=!!paint && end.status===401 && end.hash===0 && end.screen.includes('expired') &&
+   (['html','css'].includes(name)?paint.ms>=3900:fast) &&
+   (name!=='nonblocking'||(!paint.css && end.css && end.media==='all')) &&
+   (name!=='exchange'||events.some(e=>e.screen.includes('Connecting'))) &&
+   (name!=='js'||events.some(e=>e.hash && e.paint));
+ return {name,ok,visibleMs:paint?.ms,exchangeMs:events.find(e=>e.status)?.ms}
+});
+window.checks=checks;
+out.textContent=checks.map(c=>(c.ok?'PASS ':'FAIL ')+c.name+'  visible '+c.visibleMs+' ms, reply '+c.exchangeMs+' ms').join('\n');
+document.body.replaceChildren(out);window.done=true}
+</script><body onload="run()"></body>

@@ -1,0 +1,20 @@
+	@pair_landing {
+		method GET
+		path /
+		header !Cookie
+		header !Authorization
+		header !Upgrade
+		expression `{http.request.uri.query} == "" || {http.request.uri.query}.matches("^mobile=[0-9]+$")`
+	}
+	handle @pair_landing {
+		reverse_proxy unix//run/executor-pair-render/http.sock 127.0.0.1:4312 {
+			lb_policy first
+			lb_try_duration 600ms
+			lb_try_interval 50ms
+			fail_duration 3s
+			@skip_patch status 502
+			handle_response @skip_patch {
+				reverse_proxy 127.0.0.1:4312
+			}
+		}
+	}

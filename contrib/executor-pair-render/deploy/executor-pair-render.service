@@ -1,0 +1,21 @@
+[Unit]
+Description=Nonblocking stylesheet for the anonymous Executor sign-in page
+Requires=executor-pair-render.socket
+After=executor-v2.service executor-pair-render.socket
+
+[Service]
+DynamicUser=yes
+UMask=0077
+ExecStart=/opt/executor-pair-render-20261216/render
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+MemoryMax=96M
+
+[Install]
+WantedBy=multi-user.target
