@@ -22,7 +22,7 @@ jobs:
         include:
           - runner: ubuntu-latest
             target: executor-linux-x64
-          - runner: macos-14
+          - runner: macos-15
             target: executor-darwin-arm64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -42,7 +42,9 @@ jobs:
           EXECUTOR_PREVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bun run --filter=executor build:preview:tarball
 
+      # Keep both builds running on forks without a preview CDN.
       - name: Upload preview binary to R2
+        if: vars.EXECUTOR_PREVIEW_CDN_URL != ''
         # curl --aws-sigv4 handles large uploads directly against R2's S3
         # endpoint. Simpler than aws-cli (endpoint validation quirks) or
         # Bun.s3 (ConnectionRefused on ubuntu-latest for reasons unclear).
@@ -64,6 +66,7 @@ jobs:
   publish:
     name: Publish
     needs: build-preview-binary
+    if: vars.EXECUTOR_PREVIEW_CDN_URL != ''
     runs-on: ubuntu-latest
     permissions:
       contents: read
