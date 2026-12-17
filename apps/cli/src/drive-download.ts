@@ -118,12 +118,18 @@ export const downloadDrive = <R, E>(
           (fd) => Effect.sync(() => closeSync(fd)),
         );
         const stat = yield* local(() => fstatSync(fd));
+        // An interruption after linkSync can leave both names for the verified inode.
+        const leftover =
+          complete && stat.nlink === 2
+            ? yield* local(() => lstatSync(partial, { throwIfNoEntry: false }))
+            : undefined;
+        const recovering = leftover?.dev === stat.dev && leftover.ino === stat.ino;
         if (
           !stat.isFile() ||
-          stat.nlink !== 1 ||
+          (stat.nlink !== 1 && !recovering) ||
           stat.uid !== process.getuid?.() ||
           stat.size > size ||
-          (!complete && (stat.mode & 0o077) !== 0)
+          (stat.mode & 0o077) !== 0
         )
           return yield* Effect.fail(invalid);
         const buffer = Buffer.alloc(block);
@@ -162,6 +168,7 @@ export const downloadDrive = <R, E>(
           if (!complete) yield* local(() => unlinkSync(partial));
           return yield* Effect.fail(invalid);
         }
+        if (recovering) yield* local(() => unlinkSync(partial));
         if (!complete)
           yield* local(() => {
             fsyncSync(fd);

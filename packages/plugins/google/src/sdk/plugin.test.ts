@@ -167,6 +167,16 @@ const discoveryHttpClientLayer = Layer.succeed(HttpClient.HttpClient)(
   HttpClient.make((request: HttpClientRequest.HttpClientRequest) => {
     const url = new URL(request.url);
     const key = `${url.origin}${url.pathname}`;
+    if (url.pathname === "/drive/v3/files/empty-status") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
+      );
+    }
+    if (url.pathname === "/drive/v3/files/oversize") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(new Uint8Array(256 * 1024 + 1))),
+      );
+    }
     if (url.pathname === "/drive/v3/files/small") {
       return Effect.succeed(
         HttpClientResponse.fromWeb(
@@ -278,7 +288,17 @@ describe("Google bundle add flow", () => {
           const ignored = yield* executor
             .execute(address, { fileId: "small", alt: "media", Range: "bytes=0-1" })
             .pipe(Effect.flip);
-          expect(ignored).toBeDefined();
+          expect(ignored).toMatchObject({
+            message: expect.stringContaining("Invalid or oversized media"),
+          });
+          for (const fileId of ["oversize", "empty-status"]) {
+            const rejected = yield* executor
+              .execute(address, { fileId, alt: "media" })
+              .pipe(Effect.flip);
+            expect(rejected).toMatchObject({
+              message: expect.stringContaining("Invalid or oversized media"),
+            });
+          }
           // No duplicate tool names across the merged surface.
           const googleTools = toolNames.filter((name) => name.endsWith(".list"));
           expect(new Set(googleTools).size).toBe(googleTools.length);

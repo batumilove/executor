@@ -708,7 +708,8 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
     return yield* invalidMedia;
   }
   if (media) request = HttpClientRequest.setHeader(request, "Accept-Encoding", "identity");
-  const response = yield* client.execute(request).pipe(
+  const transport = media ? HttpClient.withScope(client) : client;
+  const response = yield* transport.execute(request).pipe(
     Effect.mapError(
       (err) =>
         new OpenApiInvocationError({
@@ -736,6 +737,7 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
   );
   if (media) {
     if (status !== 200 && status !== 206) {
+      if (status >= 200 && status < 300) return yield* invalidMedia;
       return InvocationResult.make({
         status,
         headers: {},
@@ -809,7 +811,7 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
     data: ok ? dataBody : null,
     error: ok ? null : responseBody,
   });
-});
+}, Effect.scoped);
 
 // Connection `baseUrl` wins; otherwise the call's chosen server (`server.url`, or
 // the first) resolved with its `{variables}` (call values, else spec defaults).

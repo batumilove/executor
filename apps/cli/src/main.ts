@@ -1,6 +1,7 @@
 // MUST be first: publishes the colocated libSQL/keyring native `.node` paths
 // before any import (e.g. `@executor-js/local` → libSQL) eagerly loads them.
 import "./native-bindings";
+import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline/promises";
 import { downloadDrive } from "./drive-download";
 
@@ -1781,20 +1782,20 @@ const driveDownloadCommand = Command.make(
             }
             const executionId = extractExecutionId(outcome.structured);
             const interaction = extractPausedInteraction(outcome.structured);
-            const schema = interaction?.requestedSchema;
             if (!executionId) return yield* Effect.fail(denied);
+            const cancel = (id: string) =>
+              client.executions.resume({
+                params: { executionId: id },
+                payload: { action: "cancel", content: undefined },
+              });
             if (
               !process.stdin.isTTY ||
               interaction?.kind !== "form" ||
-              schema?.type !== "object" ||
-              !schema.properties ||
-              typeof schema.properties !== "object" ||
-              Object.keys(schema.properties).length
+              interaction.address !== `tools.${tool}` ||
+              !isDeepStrictEqual(interaction.args, args) ||
+              !isDeepStrictEqual(interaction.requestedSchema, { type: "object", properties: {} })
             ) {
-              yield* client.executions.resume({
-                params: { executionId },
-                payload: { action: "cancel", content: undefined },
-              });
+              yield* cancel(executionId);
               return yield* Effect.fail(denied);
             }
             const answer = yield* Effect.tryPromise({
@@ -1809,22 +1810,31 @@ const driveDownloadCommand = Command.make(
                 }
               },
               catch: () => denied,
-            });
+            }).pipe(Effect.onError(() => cancel(executionId).pipe(Effect.ignore)));
             const response = yield* client.executions.resume({
               params: { executionId },
               payload: { action: answer === "yes" ? "accept" : "decline", content: undefined },
             });
-            if (answer !== "yes" || response.status === "paused" || response.isError)
+            if (response.status === "paused") {
+              const next = extractExecutionId(response.structured);
+              if (next) yield* cancel(next);
               return yield* Effect.fail(denied);
+            }
+            if (answer !== "yes" || response.isError) return yield* Effect.fail(denied);
             return extractExecutionResult(response.structured);
           }),
         (index, ok) => console.log(`File ${index + 1}: ${ok ? "verified" : "failed"}`),
       );
-      if (failed) return yield* Effect.fail(new Error(`${failed} Drive download(s) failed`));
+      if (failed)
+        return yield* Effect.fail(
+          new Error(
+            `${failed} Drive download(s) failed. Check permissions and confirm the Drive tool exposes alt and Range after discovery refresh.`,
+          ),
+        );
     }),
 ).pipe(
   Command.withDescription(
-    "Download approved Drive blob IDs (comma-separated) into an existing private directory",
+    "Download approved Drive blob IDs (comma-separated) into an existing private POSIX directory",
   ),
 );
 

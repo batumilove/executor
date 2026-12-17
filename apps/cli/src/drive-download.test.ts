@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { TestClock } from "effect/testing";
 import { createHash } from "node:crypto";
 import {
+  linkSync,
   mkdtempSync,
   realpathSync,
   readFileSync,
@@ -108,12 +109,41 @@ describe("Drive originals", () => {
         );
         expect(failures).toBe(5);
         expect(readFileSync(join(dir, "existing"), "utf8")).toBe("keep");
+        expect(readdirSync(dir).some((name) => name.startsWith(".corrupt-"))).toBe(false);
         expect(
           readdirSync(dir)
             .filter((name) => !name.startsWith("."))
             .sort(),
         ).toEqual(["existing", "link"]);
       }),
+  );
+  it.effect("recovers only the matching published partial after MD5 verification", () =>
+    Effect.gen(function* () {
+      const dir = yield* directory;
+      const md5Checksum = createHash("md5").update(blob).digest("hex");
+      const target = join(dir, "example");
+      const partial = join(
+        dir,
+        ".example-" +
+          createHash("sha256")
+            .update("example:" + md5Checksum)
+            .digest("hex") +
+          ".part",
+      );
+      const run = downloadDrive(
+        dir,
+        ["example"],
+        () => ok({ size: meta.size, mimeType: meta.mimeType, md5Checksum }),
+        noop,
+      );
+      writeFileSync(target, blob, { mode: 0o600 });
+      linkSync(target, partial);
+      expect(yield* run).toBe(0);
+      expect(readdirSync(dir)).toEqual(["example"]);
+      linkSync(target, join(dir, "other"));
+      expect(yield* run).toBe(1);
+      expect(readdirSync(dir).sort()).toEqual(["example", "other"]);
+    }),
   );
   it.effect("bounds transient retries", () =>
     Effect.gen(function* () {
