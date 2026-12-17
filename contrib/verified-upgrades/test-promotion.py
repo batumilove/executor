@@ -6,7 +6,19 @@ import socket
 import subprocess
 
 source = Path(__file__).with_name("upgrade").read_text()
-for case in ("blocked", "rollback", "success"):
+for case in (
+    "blocked",
+    "rollback",
+    "success",
+    "cooling",
+    "critical",
+    "critical-blocked",
+    "unknown",
+    "future",
+    "malformed",
+    "invalid",
+    "audit-failed",
+):
     with TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as sock:
         root = Path(d)
         for folder in (
@@ -32,10 +44,18 @@ for case in ("blocked", "rollback", "success"):
             p.write_text("#!/bin/bash\n" + body + "\n")
             p.chmod(0o700)
 
+        helper = root / "usr/local/lib/executor-gate/cooldown.py"
+        helper.write_text(
+            "import sys\nsys.dont_write_bytecode = True\n"
+            + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+            + f"from test_clock import simulate\nsimulate({case!r})\n"
+        )
         for name in ("stage-beta", "gate", "monitor", "runtime-check", "restore-test"):
             script(
                 "usr/local/lib/executor-gate/" + name,
-                "exit 1" if name == "gate" and case == "blocked" else "exit 0",
+                "exit 1"
+                if name == "gate" and case in ("blocked", "critical-blocked")
+                else "exit 0",
             )
         candidate = "opt/executor-v2-beta93-verified/"
         script(candidate + "package/executor", "echo executor v2.0.0-beta.93")
@@ -63,12 +83,36 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             "set -euo pipefail", "set -euo pipefail\nCASE=" + case + "\n" + mocks
         )
         script("test", body)
+        flags = []
+        if case in (
+            "critical",
+            "critical-blocked",
+            "audit-failed",
+            "unknown",
+            "future",
+            "malformed",
+        ):
+            flags = [
+                "--critical-security",
+                "Critical advisory requires immediate update",
+            ]
+        if case == "invalid":
+            flags = ["--critical-security", " "]
         result = subprocess.run(
-            ["/bin/bash", d + "/test", "93"], cwd=d, capture_output=True, text=True
+            ["/bin/bash", d + "/test", "93", *flags],
+            cwd=d,
+            capture_output=True,
+            text=True,
         )
-        assert result.returncode == (0 if case == "success" else 1), result
+        ok = case in ("success", "critical")
+        assert result.returncode == (
+            {"cooling": 75, "invalid": 2}.get(case, 0 if ok else 1)
+        ), result
+        assert (root / "root/audit").exists() == (
+            case in ("critical", "critical-blocked")
+        )
         assert data.read_text() == "paired"
-        if case == "success":
+        if ok:
             assert (
                 not legacy.exists()
                 and candidate in runtime.read_text()
@@ -80,7 +124,7 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 and runtime.read_text() == "original"
                 and not renderer.exists()
             )
-            if case == "blocked":
+            if case != "rollback":
                 assert not (root / "root/calls").exists()
             else:
                 assert "Rolled back" in result.stderr, result

@@ -6,7 +6,8 @@ exec 9>/run/executor-upgrade.lock
 flock -n 9
 cd /root
 v=${1:?pass beta number}
-[[ $v =~ ^[0-9]+$ ]]
+[[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+python3 -I /usr/local/lib/executor-gate/cooldown.py "$@"
 /usr/local/lib/executor-gate/stage-beta "$v"
 /usr/local/lib/executor-gate/gate check "$v"
 candidate=/opt/executor-v2-beta$v-verified

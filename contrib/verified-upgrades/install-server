@@ -13,18 +13,18 @@ flock -n 6
 for file in stage-beta check-update upgrade; do
   cp -p "$lib/$file" "$backup/"
 done
-for file in gate verify-browser.py cache-apps.py fetch.py; do test ! -e "$lib/$file"; done
+for file in gate cooldown.py verify-browser.py cache-apps.py fetch.py; do test ! -e "$lib/$file"; done
 test ! -e "$drop"
 cp -p "$lib/OPERATIONS.md" "$backup/"
 echo "Backups $backup"
 rollback(){
   trap - ERR
   for file in stage-beta check-update upgrade OPERATIONS.md; do cp -p "$backup/$file" "$lib/$file"; done
-  rm -f "$lib/gate" "$lib/verify-browser.py" "$lib/cache-apps.py" "$lib/fetch.py" "$drop"
+  rm -f "$lib/cooldown.py" "$lib/gate" "$lib/verify-browser.py" "$lib/cache-apps.py" "$lib/fetch.py" "$drop"
   systemctl daemon-reload
 }
 trap rollback ERR
-for file in verify-browser.py cache-apps.py fetch.py gate stage-beta upgrade check-update; do
+for file in cooldown.py verify-browser.py cache-apps.py fetch.py gate stage-beta upgrade check-update; do
   install -m755 "$file" "$lib/$file.new"
   mv -T "$lib/$file.new" "$lib/$file"
 done
@@ -39,6 +39,11 @@ the npm-pinned archive and queues the beta for the build Mac. The worker
 applies both patches and submits tested Linux binaries for isolated checks.
 Review /var/lib/executor-health/upgrade-status and journalctl -t executor-update.
 Only run ./upgrade N in a maintenance window after ./gate check N succeeds.
+Run ./gate cooldown N for the npm publication time plus 72 hours in UTC.
+Only for a confirmed critical security fix, use ./upgrade N --critical-security
+"advisory and justification" with the reason on the same command line.
+This skips only the age check. See journalctl -t executor-upgrade for its audit.
+Missing, invalid or future publication times always block promotion.
 Review the candidate provenance and upstream changes first. Never run stock
 executor upgrade or remove the active package dependencies. The upgrade
 command checks the current parent, restores a copy, backs up the data,
