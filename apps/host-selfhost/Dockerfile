@@ -21,7 +21,10 @@ RUN bun install --frozen-lockfile --production --ignore-scripts --filter @execut
 FROM bun-base AS build
 WORKDIR /app
 COPY . .
-RUN bun install --frozen-lockfile
+# Avoid unrelated native installs (better-sqlite3 needs Node and node-gyp).
+# Build the React bundle normally produced by prepare. The host builds its Vite plugin.
+RUN bun install --frozen-lockfile --ignore-scripts \
+  && bun run --cwd packages/react build
 RUN cd apps/host-selfhost && bun run build
 
 FROM gcr.io/distroless/cc-debian12 AS runtime
