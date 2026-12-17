@@ -7,10 +7,20 @@ flock -n 9
 cd /root
 v=${1:?pass beta number}
 [[ $v =~ ^[1-9][0-9]{0,5}$ ]]
-python3 -I /usr/local/lib/executor-gate/cooldown.py "$@"
+policy(){ python3 -I /usr/local/lib/executor-gate/automatic.py "$@"; }
+kind=manual
+guard=/run/executor-upgrade-guard
+if [[ ${2:-} == --automatic ]]; then
+  [[ $# == 3 && $3 =~ ^[a-f0-9]{64}$ ]] || exit 2
+  kind=auto
+  policy check "$v" auto "$3"
+  python3 -I /usr/local/lib/executor-gate/cooldown.py "$v"
+else
+  python3 -I /usr/local/lib/executor-gate/cooldown.py "$@"
+fi
 /usr/local/lib/executor-gate/stage-beta "$v"
 /usr/local/lib/executor-gate/gate check "$v"
-candidate=/opt/executor-v2-beta$v-verified
+candidate=/opt/executor-v2-beta$v-guarded
 bin=$candidate/package/executor
 renderer=$candidate/render
 test -x "$renderer"
@@ -32,16 +42,29 @@ backup(){
  tar --exclude='.executor-v2/diagnostics' --exclude='.executor-v2/server.json' -cf "$dir/$1.tar" .executor-v2
  sha256sum "$dir/$1.tar" > "$dir/$1.sha256"
 }
-trap 'systemctl start executor-v2' EXIT
+release(){ rm -f "$guard/request" "$guard/before" "$guard/reply"; }
+trap release EXIT
+if [[ $kind == auto ]]; then
+  policy drain "$v" auto
+  policy begin "$v" auto "$3"
+else
+  policy begin "$v" manual
+fi
+trap 'release; systemctl start executor-v2' EXIT
 backup test
 systemctl start executor-v2
 /usr/local/lib/executor-gate/restore-test "$dir/test.tar" "$bin"
 rm -- "$dir/test.tar" "$dir/test.sha256"
+if [[ $kind == auto ]]; then
+  policy drain "$v" auto interim
+  policy recheck "$v" auto "$3"
+fi
 backup rollback
 sha256sum -c "$dir/rollback.sha256"
 rollback(){
  trap - EXIT
  systemctl stop executor-v2
+ release
  for file in "$conf" "$legacy" "$renderconf"; do
    if test -f "$dir/${file##*/}"; then cp "$dir/${file##*/}" "$file"; else rm -f "$file"; fi
  done
@@ -51,13 +74,15 @@ rollback(){
  systemctl daemon-reload
  systemctl start executor-v2
  systemctl restart executor-pair-render
+ /usr/local/lib/executor-gate/runtime-check --compare "$dir/inventory.json"
+ /usr/local/lib/executor-gate/monitor
  echo 'Rolled back' >&2
  exit 1
 }
 trap rollback EXIT
 rm -f "$legacy"
 printf '[Service]\nExecStart=\nExecStart=%s\n' "$renderer" >"$renderconf"
-printf '[Service]\nExecStart=\nExecStart=%s serve\n' "$bin" >"$conf"
+printf '[Service]\nExecStart=\nEnvironment=EXECUTOR_UPGRADE_GUARD=/run/executor-upgrade-guard\nExecStart=%s serve\n' "$bin" >"$conf"
 systemctl daemon-reload
 systemctl start executor-v2
 systemctl restart executor-pair-render
@@ -68,5 +93,7 @@ systemctl is-active executor-gate
 test -S /run/executor-gate/mcp.sock
 test "$(readlink /proc/"$(systemctl show -p MainPID --value executor-pair-render)"/exe)" = "$renderer"
 curl -qfsS --max-time 10 --unix-socket /run/executor-pair-render/http.sock 'http://localhost/?mobile=2132' | grep 'pair-fallback' >/dev/null
-trap - EXIT
+policy drain "$v" "$kind" after
+policy finish "$v" "$kind"
+trap release EXIT
 echo "Promoted beta.$v; rollback stored in $dir"

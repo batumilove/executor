@@ -1,8 +1,19 @@
-import os, subprocess, tempfile, json, time, re, urllib.request, urllib.error, socket, contextlib
+import contextlib
+import json
+import os
+import re
+import socket
+import subprocess
 import sys
+import tempfile
 import threading
+import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from automatic import snapshot
 
 archives = {
     p.name: p.read_bytes() for p in (Path(sys.argv[2]) / "mirror").glob("apps-*.tgz")
@@ -33,7 +44,7 @@ class Framework(BaseHTTPRequestHandler):
 
 
 mirror = ThreadingHTTPServer(("127.0.0.1", 0), Framework)
-registry = "http://127.0.0.1:%d" % mirror.server_port
+registry = f"http://127.0.0.1:{mirror.server_port}"
 threading.Thread(target=mirror.serve_forever, daemon=True).start()
 
 
@@ -44,18 +55,19 @@ new = root + "/package/executor"
 origin = "https://example.invalid"
 with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
     port = 4312
-    env = dict(
-        EXECUTOR_NPM_REGISTRY=registry,
-        EXECUTOR_CATALOG_URL="off",
-        EXECUTOR_DISABLE_ANALYTICS="1",
-        PATH="/usr/bin:/bin",
-        HOME=d,
-        EXECUTOR_PORT=str(port),
-        EXECUTOR_DATA_DIR=d + "/data",
-        EXECUTOR_KEY_STORAGE="file",
-        EXECUTOR_NO_UPDATE_CHECK="1",
-        EXECUTOR_BROWSER_ORIGIN=origin,
-    )
+    env = {
+        "EXECUTOR_NPM_REGISTRY": registry,
+        "EXECUTOR_CATALOG_URL": "off",
+        "EXECUTOR_DISABLE_ANALYTICS": "1",
+        "PATH": "/usr/bin:/bin",
+        "HOME": d,
+        "EXECUTOR_UPGRADE_GUARD": d,
+        "EXECUTOR_PORT": str(port),
+        "EXECUTOR_DATA_DIR": d + "/data",
+        "EXECUTOR_KEY_STORAGE": "file",
+        "EXECUTOR_NO_UPDATE_CHECK": "1",
+        "EXECUTOR_BROWSER_ORIGIN": origin,
+    }
     base = "http://127.0.0.1:" + str(port)
 
     def call(path, method="GET", cookie="", body=None):
@@ -93,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
                 except (urllib.error.URLError, TimeoutError):
                     time.sleep(0.2)
             assert call("/auth/session") == (False, "")
-            yield
+            yield p.pid
         finally:
             p.terminate()
             p.wait(timeout=18)
@@ -117,7 +129,10 @@ with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
     with serve(old):
         c = pair(old, 90)
         print("Running release paired in an empty lab", flush=True)
-    with serve(new):
+    with serve(new) as pid:
+        guard = Path(d)
+        first = snapshot(guard, os.getpid(), pid)
+        (guard / "request").unlink()
         ok, header = call("/auth/session", cookie=c)
         assert ok and header.split(";")[0] == c
         assert all(
@@ -148,7 +163,7 @@ with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
             )
             try:
                 with urllib.request.urlopen(
-                    "http://127.0.0.1:%d/?mobile=2132" % listener.getsockname()[1],
+                    f"http://127.0.0.1:{listener.getsockname()[1]}/?mobile=2132",
                     timeout=12,
                 ) as r:
                     html = r.read()
@@ -166,7 +181,16 @@ with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
                 renderer.wait(timeout=5)
         c2 = pair(new, 90)
         print("New pairing issued for 90 days", flush=True)
-    with serve(new):
+        both = snapshot(guard, os.getpid(), pid)
+        assert first != both
+        (guard / "request").unlink()
+    with serve(new) as pid:
+        assert snapshot(guard, os.getpid(), pid) == both
+        (guard / "request").unlink()
+        print(
+            "Maintenance acknowledgement and dashboard inventory survived restart",
+            flush=True,
+        )
         for cookie in [c, c2]:
             assert call("/auth/session", cookie=cookie)[0]
             assert not call("/auth/session", "DELETE", cookie)[0]

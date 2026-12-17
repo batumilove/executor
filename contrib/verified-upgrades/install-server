@@ -13,18 +13,18 @@ flock -n 6
 for file in stage-beta check-update upgrade; do
   cp -p "$lib/$file" "$backup/"
 done
-for file in gate cooldown.py verify-browser.py cache-apps.py fetch.py; do test ! -e "$lib/$file"; done
+for file in gate automatic.py cooldown.py verify-browser.py cache-apps.py fetch.py; do test ! -e "$lib/$file"; done
 test ! -e "$drop"
 cp -p "$lib/OPERATIONS.md" "$backup/"
 echo "Backups $backup"
 rollback(){
   trap - ERR
   for file in stage-beta check-update upgrade OPERATIONS.md; do cp -p "$backup/$file" "$lib/$file"; done
-  rm -f "$lib/cooldown.py" "$lib/gate" "$lib/verify-browser.py" "$lib/cache-apps.py" "$lib/fetch.py" "$drop"
+  rm -f "$lib/automatic.py" "$lib/cooldown.py" "$lib/gate" "$lib/verify-browser.py" "$lib/cache-apps.py" "$lib/fetch.py" "$drop"
   systemctl daemon-reload
 }
 trap rollback ERR
-for file in cooldown.py verify-browser.py cache-apps.py fetch.py gate stage-beta upgrade check-update; do
+for file in automatic.py cooldown.py verify-browser.py cache-apps.py fetch.py gate stage-beta upgrade check-update; do
   install -m755 "$file" "$lib/$file.new"
   mv -T "$lib/$file.new" "$lib/$file"
 done
@@ -48,6 +48,12 @@ Review the candidate provenance and upstream changes first. Never run stock
 executor upgrade or remove the active package dependencies. The upgrade
 command checks the current parent, restores a copy, backs up the data,
 switches both services, and rolls both back on failed promotion checks.
+The first promotion requires supervision. Check ./gate report and confirm only
+after the existing Android session survives and a real phone approval succeeds.
+Use python3 -I automatic.py confirm N android-still-paired-and-real-approval-passed
+to enable future reviewed upgrades. Pause with python3 -I automatic.py disable.
+The scheduled reviewer uses ./upgrade N --automatic MANIFEST_SHA256 during
+00:00–01:00 UTC only. No critical override is allowed in this mode.
 DOC
 systemctl daemon-reload
 "$lib/gate" status 90

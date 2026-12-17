@@ -4,7 +4,7 @@ set -euo pipefail
 out=$1
 bun run apps:build
 (cd apps/local/web && node node_modules/vite-plus/bin/vp build)
-node node_modules/vitest/vitest.mjs run apps/local/server/test/{auth-api,auth-api-conformance,sign-in-link-expiry}.test.ts
+node node_modules/vitest/vitest.mjs run packages/mcp/test/tool-surface.test.ts apps/local/server/test/{auth-api,auth-api-conformance,sign-in-link-expiry}.test.ts
 node bundle.mjs "$out"
 cd "$out"
 bun build --compile --target=bun-linux-x64 --compile-executable-path="$out/package/executor" \

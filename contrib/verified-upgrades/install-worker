@@ -17,6 +17,7 @@ cp -R ../executor-pair-render "$dest/renderer-src"
 cp ../../scripts/releases/bun-runtime/SHA256SUMS "$dest/"
 git -C ../.. diff 343a3bee0 b262ad176 -- apps/local/server/src apps/local/server/test >"$dest/rolling.patch"
 test -s "$dest/rolling.patch"
+cat maintenance.patch >>"$dest/rolling.patch"
 python3 - "$label" "$dest" "$(id -un)" <<'PY'
 import plistlib,sys
 label,dest,user=sys.argv[1:]

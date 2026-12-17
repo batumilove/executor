@@ -1,0 +1,106 @@
+--- a/packages/mcp/src/index.ts
++++ b/packages/mcp/src/index.ts
+@@ -10,5 +10,5 @@
+ export { skills } from "./implementation/skills.ts";
+ export { eventsHandler } from "./implementation/events.ts";
+-export { makeExecutions, runningPrograms } from "./implementation/executions.ts";
++export { makeExecutions, runningPrograms, maintenance } from "./implementation/executions.ts";
+ export { failureReference, refusedMcpRequest } from "./implementation/diagnostics.ts";
+
+--- a/packages/mcp/src/implementation/executions.ts
++++ b/packages/mcp/src/implementation/executions.ts
+@@ -149,4 +149,6 @@
+ };
+
++// Runs include browser approvals waiting across client reconnects.
++export const maintenance = { draining: false, active: 0 };
+ const live = { programs: 0 };
+ export const runningPrograms = () => live.programs;
+@@ -259,5 +261,5 @@
+       run.scheduling.resume();
+       for (const pending of run.pending.values()) forget(pending, "ended");
+-      runs.delete(run);
++      if (runs.delete(run)) maintenance.active--;
+       return true;
+     };
+@@ -745,5 +747,5 @@
+       ): Effect.Effect<McpExecutionResult, ExecutionRejected> =>
+         Effect.gen(function* () {
+-          const admitted = () => runs.size + closing.size < defaultMcpRuntimeLimits.maxExecutions;
++          const admitted = () => !maintenance.draining && runs.size + closing.size < defaultMcpRuntimeLimits.maxExecutions;
+           if (!admitted()) {
+             yield* Effect.annotateCurrentSpan("executor.execution.closing", closing.size);
+@@ -774,4 +776,5 @@
+           }
+           runs.add(run);
++          maintenance.active++;
+           yield* Effect.annotateCurrentSpan("executor.execution.id", run.id);
+           yield* Effect.withSpan(Effect.void, "mcp.execution.started", {
+--- a/apps/local/server/src/implementation/session-store.ts
++++ b/apps/local/server/src/implementation/session-store.ts
+@@ -1,2 +1,5 @@
++import { maintenance } from "@executor-js/mcp";
++import { createHash } from "node:crypto";
++import { readFileSync, writeFileSync, renameSync } from "node:fs";
+ import { localDatabase } from "./local-database.ts";
+ import { Context, Effect, FileSystem, Layer, Option, Path, Schema } from "effect";
+@@ -94,4 +97,38 @@
+       revoke: (hash) => query(orm.deleteMany("sessions", { where: (b) => b("hash", "=", hash) })),
+     };
++    // Only the managed server has this private directory. Never export a session or cookie.
++    const guard = process.env.EXECUTOR_UPGRADE_GUARD;
++    if (guard) {
++      let busy = false;
++      let last = "";
++      const timer = setInterval(async () => {
++        if (busy) return;
++        busy = true;
++        try {
++          const input = readFileSync(guard + "/request", "utf8");
++          const { owner, nonce } = JSON.parse(input);
++          if (!Number.isSafeInteger(owner) || owner <= 1 || !/^[a-f0-9]{32}$/.test(nonce)) throw Error();
++          process.kill(owner, 0);
++          if (last === nonce) return;
++          maintenance.draining = true;
++          const rows = await Effect.runPromise(query(orm.findMany("sessions", {
++            where: (b) => b("access", "=", "dashboard"),
++          })));
++          const sessions = rows.filter(r => r.expiresAt.getTime() > Date.now()).map(r => r.hash).sort();
++          const digest = createHash("sha256").update(JSON.stringify(sessions)).digest("hex");
++          const result = { nonce, pid: process.pid, active: maintenance.active, count: sessions.length, digest };
++          writeFileSync(guard + "/reply.tmp", JSON.stringify(result), { mode: 0o600 });
++          renameSync(guard + "/reply.tmp", guard + "/reply");
++          last = nonce;
++        } catch {
++          last = "";
++          maintenance.draining = false;
++        } finally {
++          busy = false;
++        }
++      }, 300);
++      timer.unref();
++      yield* Effect.addFinalizer(() => Effect.sync(() => clearInterval(timer)));
++    }
+     return store;
+   }).pipe(
+--- a/packages/mcp/test/tool-surface.test.ts
++++ b/packages/mcp/test/tool-surface.test.ts
+@@ -19,4 +19,5 @@
+   CallTool,
+   defaultMcpLimits,
++  maintenance,
+   type ElicitationMode,
+   makeMcp,
+@@ -1041,4 +1042,12 @@
+             if (!tool.approval) return called.structured;
+             expect(called.structured["status"]).toBe("approval-required");
++            expect(maintenance.active).toBeGreaterThan(0);
++            maintenance.draining = true;
++            try {
++              const blocked = yield* perApp.call(router?.name ?? "", { operation: tool.name, input: { query: "q" } });
++              expect(blocked.structured["status"]).toBe("capacity-exceeded");
++            } finally {
++              maintenance.draining = false;
++            }
+             const resumed = yield* perApp.call("resume", {
+               requestId: called.structured["requestId"],

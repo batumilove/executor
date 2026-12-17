@@ -1,12 +1,22 @@
 """Run the real promotion shell in a disposable tree with simulated services."""
 
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import json
 import socket
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 source = Path(__file__).with_name("upgrade").read_text()
 for case in (
+    "auto",
+    "busy",
+    "late",
+    "supervised",
+    "unconfirmed",
+    "superseded",
+    "lost",
+    "stale",
+    "emergency-auto",
     "blocked",
     "rollback",
     "success",
@@ -25,7 +35,7 @@ for case in (
             "run/executor-gate",
             "root/.executor-v2",
             "etc/systemd/system/executor-v2.service.d",
-            "opt/executor-v2-beta93-verified/package",
+            "opt/executor-v2-beta93-guarded/package",
             "usr/local/lib/executor-gate",
         ):
             (root / folder).mkdir(parents=True)
@@ -39,12 +49,47 @@ for case in (
         data = root / "root/.executor-v2/test"
         data.write_text("paired")
 
-        def script(path, body):
+        def script(path, body, root=root):
             p = root / path
             p.write_text("#!/bin/bash\n" + body + "\n")
             p.chmod(0o700)
 
         helper = root / "usr/local/lib/executor-gate/cooldown.py"
+        automatic = case in (
+            "auto",
+            "busy",
+            "late",
+            "supervised",
+            "unconfirmed",
+            "superseded",
+            "lost",
+            "stale",
+            "emergency-auto",
+        )
+        policy = root / "root/promotion.json"
+        if automatic and case != "supervised":
+            policy.write_text(
+                json.dumps(
+                    {
+                        "mode": "awaiting-phone"
+                        if case == "unconfirmed"
+                        else "enabled",
+                        "version": "92",
+                    }
+                )
+            )
+        (root / "root/upgrade-queue").write_text("93")
+        (root / "opt/executor-v2-beta93-guarded/parent").write_text(
+            str(root.resolve() / "opt/executor-v2-beta92-guarded/package/executor")
+        )
+        (root / "opt/executor-v2-beta93-guarded/provenance").write_text(
+            "source\narchive\n"
+        )
+        helper.with_name("automatic.py").write_text(
+            "import sys\nsys.dont_write_bytecode = True\n"
+            + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+            + f"from test_policy import simulate\nsimulate({case!r})\n"
+        )
         helper.write_text(
             "import sys\nsys.dont_write_bytecode = True\n"
             + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
@@ -57,7 +102,7 @@ for case in (
                 if name == "gate" and case in ("blocked", "critical-blocked")
                 else "exit 0",
             )
-        candidate = "opt/executor-v2-beta93-verified/"
+        candidate = "opt/executor-v2-beta93-guarded/"
         script(candidate + "package/executor", "echo executor v2.0.0-beta.93")
         script(candidate + "render", "exit 0")
         body = source
@@ -96,17 +141,22 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 "--critical-security",
                 "Critical advisory requires immediate update",
             ]
+        if automatic:
+            flags = ["--automatic", ("b" if case == "stale" else "a") * 64]
+            if case == "emergency-auto":
+                flags.extend(["--critical-security", "Must never work"])
         if case == "invalid":
             flags = ["--critical-security", " "]
         result = subprocess.run(
             ["/bin/bash", d + "/test", "93", *flags],
+            check=False,
             cwd=d,
             capture_output=True,
             text=True,
         )
-        ok = case in ("success", "critical")
+        ok = case in ("success", "critical", "auto")
         assert result.returncode == (
-            {"cooling": 75, "invalid": 2}.get(case, 0 if ok else 1)
+            {"cooling": 75, "invalid": 2, "emergency-auto": 2}.get(case, 0 if ok else 1)
         ), result
         assert (root / "root/audit").exists() == (
             case in ("critical", "critical-blocked")
@@ -124,8 +174,16 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 and runtime.read_text() == "original"
                 and not renderer.exists()
             )
-            if case != "rollback":
+            if case not in ("rollback", "lost"):
                 assert not (root / "root/calls").exists()
             else:
                 assert "Rolled back" in result.stderr, result
+        if ok:
+            assert json.loads(policy.read_text()) == {
+                "mode": "enabled" if automatic else "awaiting-phone",
+                "version": "93",
+            }
+        if case in ("rollback", "lost"):
+            assert json.loads(policy.read_text())["mode"] == "paused"
+        assert not (root / "run/executor-upgrade-guard/request").exists()
         print(case, "passed")

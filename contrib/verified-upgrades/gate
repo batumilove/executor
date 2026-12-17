@@ -7,6 +7,7 @@ cooldown(){
   python3 -I "$PWD/cooldown.py" "$1" || { rc=$?; [[ $rc == 75 ]] || return "$rc"; }
 }
 if [[ $1 == report ]]; then
+  python3 -I automatic.py status
   systemctl show executor-check-update.service -p Result -p InactiveEnterTimestamp
   systemctl is-active executor-check-update.timer
   if [[ -s /var/lib/executor-health/upgrade-status ]]; then cat /var/lib/executor-health/upgrade-status; fi
@@ -21,13 +22,19 @@ if [[ $1 == pending ]]; then
   v=$(cat /var/lib/executor-health/upgrade-queue)
 else v=${2:-}; fi
 [[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+if [[ $1 == automatic ]]; then
+  [[ $# == 3 && $3 =~ ^[a-f0-9]{64}$ ]] || exit 2
+  # Keep backup and rollback independent of a lost SSH or T3 connection.
+  exec systemd-run --quiet --wait --collect --unit=executor-auto-upgrade \
+    "$PWD/upgrade" "$v" --automatic "$3"
+fi
 if [[ $1 == cooldown ]]; then
   [[ $# == 2 ]] || exit 2
   cooldown "$v"
   exit 0
 fi
 base=/opt/executor-v2-beta$v
-dest=$base-verified
+dest=$base-guarded
 state=/var/lib/executor-health
 mkdir -p "$state"
 running=$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)
@@ -50,7 +57,10 @@ case $1 in
     if [[ -e "$dest" ]]; then check "$dest"; echo verified
     elif [[ -f "$base/runtime.tgz" ]]; then echo staged
     else echo missing; fi ;;
-  check) check "$dest"; node --test approval-routing.test.mjs gateway-session.test.mjs ;;
+  check) check "$dest"
+    echo "Source $(head -1 "$dest/provenance")"
+    sha256sum "$dest/SHA256SUMS"
+    node --test approval-routing.test.mjs gateway-session.test.mjs ;;
   failed)
     echo "beta.$v blocked at ${3:?}" >"$state/upgrade-status"
     logger -p daemon.err -t executor-update -- "$(cat "$state/upgrade-status")" ;;
