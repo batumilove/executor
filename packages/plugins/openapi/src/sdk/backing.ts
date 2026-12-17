@@ -544,6 +544,7 @@ export const resolveOpenApiBackedTools = ({
   });
 
 export const invokeOpenApiBackedTool = (input: {
+  readonly boundedMedia?: boolean;
   readonly ctx: PluginCtx<OpenapiStore>;
   readonly toolRow: { readonly integration: string; readonly name: string };
   readonly credential: ToolInvocationCredential;
@@ -616,6 +617,7 @@ export const invokeOpenApiBackedTool = (input: {
       headers,
       queryParams,
       input.httpClientLayer,
+      input.boundedMedia,
     );
 
     const ok = result.status >= 200 && result.status < 300;

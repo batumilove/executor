@@ -1,4 +1,4 @@
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Stream } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/unstable/http";
 import type { ToolFileValue } from "@executor-js/sdk/core";
 
@@ -621,6 +621,7 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
   args: Record<string, unknown>,
   resolvedHeaders: Record<string, string>,
   sourceQueryParams: Record<string, string> = {},
+  boundedMedia = false,
 ) {
   const client = yield* HttpClient.HttpClient;
 
@@ -686,6 +687,27 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
 
   request = applyHeaders(request, resolvedHeaders);
 
+  const media =
+    boundedMedia &&
+    request.urlParams.params.some(([key, value]) => key === "alt" && value === "media");
+  const limit = 256 * 1024;
+  const invalidMedia = new OpenApiInvocationError({
+    message: "Invalid or oversized media response. Request a single range up to 256 KiB.",
+    statusCode: Option.none(),
+  });
+  const range = request.headers.range;
+  const match = range?.match(/^bytes=(\d+)-(\d+)$/);
+  if (
+    media &&
+    range !== undefined &&
+    (!match ||
+      !Number.isSafeInteger(Number(match[2])) ||
+      Number(match[2]) < Number(match[1]) ||
+      Number(match[2]) - Number(match[1]) >= limit)
+  ) {
+    return yield* invalidMedia;
+  }
+  if (media) request = HttpClientRequest.setHeader(request, "Accept-Encoding", "identity");
   const response = yield* client.execute(request).pipe(
     Effect.mapError(
       (err) =>
@@ -712,6 +734,50 @@ export const invoke = Effect.fn("OpenApi.invoke")(function* (
         cause: err,
       }),
   );
+  if (media) {
+    if (status !== 200 && status !== 206) {
+      return InvocationResult.make({
+        status,
+        headers: {},
+        data: null,
+        error: { message: "Media request failed" },
+      });
+    }
+    const contentRange = response.headers["content-range"];
+    const parsed = contentRange?.match(/^bytes (\d+)-(\d+)\/(\d+)$/);
+    if (
+      range
+        ? status !== 206 ||
+          !parsed ||
+          parsed[1] !== match?.[1] ||
+          parsed[2] !== match?.[2] ||
+          Number(parsed[3]) <= Number(parsed[2])
+        : status !== 200 || contentRange !== undefined
+    )
+      return yield* invalidMedia;
+    const expected = parsed ? Number(parsed[2]) - Number(parsed[1]) + 1 : undefined;
+    const bytes = new Uint8Array(expected ?? limit);
+    let length = 0;
+    yield* response.stream.pipe(
+      Stream.runForEach((chunk) => {
+        if (length + chunk.length > bytes.length) return Effect.fail(invalidMedia);
+        bytes.set(chunk, length);
+        length += chunk.length;
+        return Effect.void;
+      }),
+      Effect.mapError(() => invalidMedia),
+    );
+    if (expected !== undefined && length !== expected) return yield* invalidMedia;
+    return InvocationResult.make({
+      status,
+      headers: {},
+      error: null,
+      data: {
+        base64: bytesToBase64(bytes.subarray(0, length)),
+        contentRange: contentRange ?? null,
+      },
+    });
+  }
   const responseBodyBinding = Option.getOrUndefined(operation.responseBody);
   const fileHint = responseBodyBinding
     ? Option.getOrUndefined(responseBodyBinding.fileHint)
@@ -782,6 +848,7 @@ export const invokeWithLayer = (
   resolvedHeaders: Record<string, string>,
   sourceQueryParams: Record<string, string>,
   httpClientLayer: Layer.Layer<HttpClient.HttpClient, never, never>,
+  boundedMedia = false,
 ) => {
   const effectiveBaseUrl = resolveRequestHost(operation.servers ?? [], args.server, baseUrl);
   const clientWithBaseUrl = effectiveBaseUrl
@@ -794,7 +861,7 @@ export const invokeWithLayer = (
       ).pipe(Layer.provide(httpClientLayer))
     : httpClientLayer;
 
-  return invoke(operation, args, resolvedHeaders, sourceQueryParams).pipe(
+  return invoke(operation, args, resolvedHeaders, sourceQueryParams, boundedMedia).pipe(
     Effect.provide(clientWithBaseUrl),
     // `invoke` annotates http.status_code on ITS span (`OpenApi.invoke`,
     // via Effect.fn) — annotateCurrentSpan inside it never reaches this

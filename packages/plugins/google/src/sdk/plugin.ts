@@ -308,6 +308,7 @@ export const googlePlugin = definePlugin((options?: GooglePluginOptions) => ({
     return invokeOpenApiBackedTool({
       ctx,
       toolRow,
+      boundedMedia: toolRow.name === "drive.files.get" || toolRow.name === "files.get",
       credential,
       args,
       httpClientLayer,
