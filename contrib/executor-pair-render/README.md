@@ -23,3 +23,11 @@ The sample units assume Linux with systemd, a root Caddy service, and Executor o
 Import deploy/landing.caddy inside the relevant site alongside its existing catch-all route. Keep the original proxy to Executor in place. Validate the candidate configuration in the service environment, then reload Caddy. Check that anonymous requests show the pair-fallback style and a request with a harmless test cookie uses the original page. Confirm the original page remains available with the renderer offline.
 
 To roll back, remove the import and reload Caddy before disabling the socket and service. Review the version and stylesheet guards and rerun the browser fixture on each upgrade.
+
+## Managed beta upgrades
+
+On hosts using [verified upgrades](../verified-upgrades/README.md), keep the Caddy route and socket in place during a release switch. The build worker copies the renderer source into a disposable directory. The [renderer build script](../verified-upgrades/renderer) requires exactly one nonempty `globals-*.css` asset, pins its name and the candidate version, runs Go tests and vet, then cross-compiles for Linux amd64. A changed asset layout needs review before promotion. Keep the exact match and the original proxy fallback.
+
+The [isolated browser check](../verified-upgrades/verify-browser.py) pairs a test browser on the previous release, verifies renewal on the candidate, checks the fallback markup and referenced assets, then tests a second pairing, restart and logout. It uses disposable data. During promotion the gate switches the renderer and server together and checks the executable paths and live renderer socket. A failed switch attempts to restore the previous configuration and data.
+
+For the first supervised upgrade, reopen the existing Android Chrome profile without pairing again and verify a real user-approved request before enabling unattended upgrades. A successful anonymous page load alone cannot establish session continuity.
