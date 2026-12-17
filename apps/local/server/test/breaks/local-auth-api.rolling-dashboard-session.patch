@@ -1,0 +1,12 @@
+diff --git a/apps/local/server/src/implementation/session-store.ts b/apps/local/server/src/implementation/session-store.ts
+--- a/apps/local/server/src/implementation/session-store.ts
++++ b/apps/local/server/src/implementation/session-store.ts
+@@ -77,7 +77,7 @@
+                 where: (b) => b("hash", "=", hash),
+               });
+               if (session?.access !== "dashboard" || session.expiresAt <= now) return false;
+-              if (session.expiresAt < expiresAt)
++              if (false)
+                 yield* orm.updateMany("sessions", {
+                   where: (b) =>
+                     b.and(

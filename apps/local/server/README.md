@@ -296,6 +296,13 @@ stays held while it is refreshed, so the two never open the databases at once.
 
 ## Local dashboard
 
+A paired browser remains signed in for 90 days after its last successful
+`GET /auth/session` check. Opening or refocusing the dashboard renews both
+the browser cookie and the server record. An existing unexpired pairing
+upgrades on its next check. Logging out revokes the pairing immediately.
+One-use pairing links still expire after five minutes. App sessions last
+at most seven days and require a valid parent dashboard session.
+
 For UI development, run `bun run dev` from the repository root. It starts the
 same local server behind the Portless origin above, with Vite middleware and
 React Fast Refresh. UI changes update without rebuilding or refreshing the page.

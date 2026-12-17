@@ -68,6 +68,11 @@ export type StoredBrowserSession = typeof StoredBrowserSession.Type;
 export interface BrowserSessions {
   readonly put: (session: StoredBrowserSession, now: Date) => Effect.Effect<void, AuthStorageError>;
   readonly get: (hash: SessionHash) => Effect.Effect<StoredBrowserSession | null, AuthStorageError>;
+  readonly renewDashboard: (
+    hash: SessionHash,
+    now: Date,
+    expiresAt: Date,
+  ) => Effect.Effect<boolean, AuthStorageError>;
   readonly revoke: (hash: SessionHash) => Effect.Effect<void, AuthStorageError>;
 }
 export const BrowserSession = Schema.Struct({ authenticated: Schema.Boolean });

@@ -6,7 +6,10 @@ import {
   PairingRejected,
   PairingUnauthorized,
 } from "@executor-js/local-server/auth";
-import { Effect, Redacted, Schema } from "effect";
+import { Effect, FileSystem, Redacted, Schema } from "effect";
+import { TestClock } from "effect/testing";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { makeLocalAuth } from "../src/implementation/auth.ts";
 import declarations from "./auth-api.verifies.ts";
 
 const foreignOrigin = "https://elsewhere.example";
@@ -66,6 +69,29 @@ tests(declarations, {
       const reused = yield* settled(browser.auth.exchange({ payload: { token } }));
       expect(Schema.is(PairingRejected)(reused)).toBe(true);
     }),
+  "rolling-dashboard-session": () =>
+    Effect.gen(function* () {
+      // Advance only the auth clock. A full host runs unrelated jobs every five seconds.
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const auth = yield* makeLocalAuth(crypto, directory);
+      const pair = Effect.gen(function* () {
+        const link = yield* auth.issue();
+        return Redacted.value(yield* auth.exchange(link.token));
+      });
+      const active = yield* pair;
+      const idle = yield* pair;
+      yield* TestClock.adjust("89 days");
+      expect(yield* auth.renewDashboard(active)).toBe(true);
+      yield* TestClock.adjust("1 day");
+      expect(yield* auth.renewDashboard(idle)).toBe(false);
+      expect(yield* auth.valid(active)).toBe(true);
+      yield* TestClock.adjust("88 days");
+      expect(yield* auth.renewDashboard(active)).toBe(true);
+      yield* TestClock.adjust("90 days");
+      expect(yield* auth.renewDashboard(active)).toBe(false);
+      expect(yield* auth.valid(active)).toBe(false);
+    }).pipe(Effect.provide(NodeServices.layer)),
   "exchange-unknown-token-rejected": () =>
     Effect.gen(function* () {
       const { browser } = yield* pairedBrowser;

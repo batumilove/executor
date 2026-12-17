@@ -8,6 +8,6 @@ index 471081b3ad..1cc799206f 100644
          });
 -        if (grant === undefined) return yield* new PairingRejected();
 +        if (grant === undefined) return yield* token;
-         let expiresAt = now + sessionLifetime;
+         let expiresAt = now + dashboardLifetime;
          if (grant.access !== "dashboard") {
            const parent = yield* parentSession(grant.access.parent);

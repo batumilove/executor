@@ -68,6 +68,29 @@ export const openBrowserSessions = (directory: string) =>
           Effect.flatMap(Schema.decodeUnknownEffect(Schema.NullOr(StoredBrowserSession))),
           Effect.mapError(() => new AuthStorageError()),
         ),
+      // Never upsert on renewal. A concurrent logout must always win.
+      renewDashboard: (hash, now, expiresAt) =>
+        query(
+          orm.transaction(
+            Effect.gen(function* () {
+              const session = yield* orm.findFirst("sessions", {
+                where: (b) => b("hash", "=", hash),
+              });
+              if (session?.access !== "dashboard" || session.expiresAt <= now) return false;
+              if (session.expiresAt < expiresAt)
+                yield* orm.updateMany("sessions", {
+                  where: (b) =>
+                    b.and(
+                      b("hash", "=", hash),
+                      b("expiresAt", ">", now),
+                      b("expiresAt", "<", expiresAt),
+                    ),
+                  set: { expiresAt },
+                });
+              return true;
+            }),
+          ),
+        ),
       revoke: (hash) => query(orm.deleteMany("sessions", { where: (b) => b("hash", "=", hash) })),
     };
     return store;

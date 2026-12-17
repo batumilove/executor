@@ -14,7 +14,9 @@ import {
 import type { ServerConfig } from "../contracts/config.ts";
 import { openBrowserSessions } from "./session-store.ts";
 
-const sessionLifetime = 7 * 24 * 60 * 60_000;
+const day = 24 * 60 * 60_000;
+const dashboardLifetime = 90 * day;
+const appLifetime = 7 * day;
 type SessionTarget = "dashboard" | AppSessionTarget;
 type Grant = Omit<StoredBrowserSession, "hash">;
 const matches = (access: SessionAccess, target: SessionTarget) =>
@@ -100,11 +102,11 @@ export const makeLocalAuth = (crypto: Crypto, directory: string) =>
           return [found, next] as const;
         });
         if (grant === undefined) return yield* new PairingRejected();
-        let expiresAt = now + sessionLifetime;
+        let expiresAt = now + dashboardLifetime;
         if (grant.access !== "dashboard") {
           const parent = yield* parentSession(grant.access.parent);
           if (parent === undefined) return yield* new PairingRejected();
-          expiresAt = Math.min(expiresAt, parent.expiresAt.getTime());
+          expiresAt = Math.min(now + appLifetime, parent.expiresAt.getTime());
         }
         const value = yield* token;
         yield* sessions.put(
@@ -150,6 +152,17 @@ export const makeLocalAuth = (crypto: Crypto, directory: string) =>
       exchange: (credential: Redacted.Redacted<string>) =>
         exchangeFor("dashboard", credential).pipe(Effect.withSpan("auth.local.exchange")),
       identify,
+      renewDashboard: (credential: string) =>
+        Effect.gen(function* () {
+          if (!/^[a-f0-9]{64}$/.test(credential)) return false;
+          const key = yield* hash(Redacted.make(credential));
+          const now = yield* Clock.currentTimeMillis;
+          return yield* sessions.renewDashboard(
+            key,
+            new Date(now),
+            new Date(now + dashboardLifetime),
+          );
+        }),
       valid: (credential: string | undefined) =>
         identify(credential)
           .pipe(Effect.map((value) => value !== undefined))
@@ -254,26 +267,31 @@ export const authHandlers = (auth: LocalAuth, config: ServerConfig) => {
         headers: { "cache-control": "no-store" },
       },
     );
+  const connected = (request: HttpServerRequest.HttpServerRequest, credential: string) =>
+    response(true).pipe(
+      HttpServerResponse.setCookie(name, credential, {
+        ...options,
+        secure: requestOrigin(config, request).startsWith("https:"),
+        maxAge: dashboardLifetime,
+      }),
+      Effect.orDie,
+    );
   const handlers = HttpApiBuilder.group(LocalAuthApi, "auth", (handlers) =>
     handlers
       .handle("session", () =>
         Effect.gen(function* () {
           const request = yield* localRequest(config.port, config.browserOrigin);
-          return response(yield* auth.valid(request.cookies[name]));
+          const credential = request.cookies[name];
+          if (credential === undefined || !(yield* auth.renewDashboard(credential)))
+            return response(false);
+          return yield* connected(request, credential);
         }),
       )
       .handle("exchange", ({ payload }) =>
         Effect.gen(function* () {
           const request = yield* localRequest(config.port, config.browserOrigin);
           const session = yield* auth.exchange(payload.token);
-          return yield* response(true).pipe(
-            HttpServerResponse.setCookie(name, Redacted.value(session), {
-              ...options,
-              secure: requestOrigin(config, request).startsWith("https:"),
-              maxAge: sessionLifetime,
-            }),
-            Effect.orDie,
-          );
+          return yield* connected(request, Redacted.value(session));
         }),
       )
       .handle("logout", () =>

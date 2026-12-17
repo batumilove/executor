@@ -25,6 +25,10 @@ export default {
       title: "exchange turns a link into a browser session, once",
       verifies: ["http local POST /auth/exchange", "http local GET /auth/session"],
     },
+    "rolling-dashboard-session": {
+      title: "renews on dashboard checks and expires after 90 days without a check",
+      verifies: ["http local POST /auth/exchange", "http local GET /auth/session"],
+    },
     "exchange-unknown-token-rejected": {
       title: "exchange of a token that was never issued is PairingRejected",
       verifies: ["http local POST /auth/exchange"],

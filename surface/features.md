@@ -1828,7 +1828,7 @@ Generated from the feature map in `journeys/src/features` by `bun run features`.
 - behavior `cli-opens-dashboard` proof: The browser shows the Apps page of the local dashboard, with no connection prompt.
 - behavior `cli-opens-dashboard` only on: `cli`, `local-web`
 - behavior `pair-link-connects-browser` works: Opening the link that executor service pair prints connects that browser to the running Executor.
-- behavior `pair-link-connects-browser` proof: The dashboard loads in the browser, and reloading it stays signed in.
+- behavior `pair-link-connects-browser` proof: The dashboard loads and stays signed in. Each successful dashboard session check starts a new 90-day window.
 - behavior `pair-link-connects-browser` only on: `cli`, `local-web`
 - behavior `desktop-opens-browser` works: File › Open in browser opens the dashboard of the desktop app's Executor in the default browser.
 - behavior `desktop-opens-browser` proof: The browser shows the same apps as the desktop window.

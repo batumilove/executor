@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "Checking a session without renewing it signs an active browser out at its original deadline."
+}

@@ -44,7 +44,8 @@ export const feature: Feature = {
       outcome: "works",
       observed:
         "Opening the link that executor service pair prints connects that browser to the running Executor.",
-      proof: "The dashboard loads in the browser, and reloading it stays signed in.",
+      proof:
+        "The dashboard loads and stays signed in. Each successful dashboard session check starts a new 90-day window.",
       surfaces: ["cli", "local-web"],
     },
     {
