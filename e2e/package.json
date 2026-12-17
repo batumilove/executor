@@ -6,6 +6,7 @@
   "scripts": {
     "cli": "bun scripts/cli.ts",
     "test": "vitest run --project cloud && vitest run --project selfhost",
+    "test:drive": "bash drive/run.sh",
     "test:cloud": "vitest run --project cloud",
     "test:selfhost": "vitest run --project selfhost",
     "test:selfhost-docker": "vitest run --project selfhost-docker",
