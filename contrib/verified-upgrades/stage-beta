@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stage the Linux x64 archive pinned by the npm launcher. Never execute during download.
+set -euo pipefail
+umask 077
+exec 9>/run/executor-stage.lock
+flock -n 9
+test "$(uname -m)" = x86_64
+v=${1:?pass beta number}
+[[ $v =~ ^[0-9]+$ ]]
+version="2.0.0-beta.$v"
+dest=/opt/executor-v2-beta$v
+digest=$(curl -fLsS --max-time 25 "https://registry.npmjs.org/executor/$version" | python3 -c 'import sys,json;print(json.load(sys.stdin)["runtimes"]["linux-x64"])')
+[[ $digest =~ ^[a-f0-9]{64}$ ]]
+if test -d "$dest"; then
+ echo "$digest  $dest/runtime.tgz" | sha256sum -c -
+ test -x "$dest/package/executor"
+ exit
+fi
+test "$(df --output=avail -k /opt | tail -1)" -gt 4194304
+tmp=$(mktemp -d /opt/executor-stage.XXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+cd "$tmp"
+if [[ ${2:-} == --stdin ]]; then
+ head -c 536870913 >runtime.tgz
+else
+ python3 /usr/local/lib/executor-gate/fetch.py "https://github.com/UsefulSoftwareCo/executor/releases/download/executor@$version/executor-$version-linux-x64.tgz"
+fi
+echo "$digest  runtime.tgz" | sha256sum -c -
+tar -xzf runtime.tgz --no-same-owner
+test -x package/executor
+mv -T "$tmp" "$dest"
+trap - EXIT

@@ -1,0 +1,94 @@
+#!/bin/bash
+# Installed next to stage-beta. Only the existing upgrade command promotes.
+set -euo pipefail
+umask 077
+cd /usr/local/lib/executor-gate
+if [[ $1 == report ]]; then
+  systemctl show executor-check-update.service -p Result -p InactiveEnterTimestamp
+  systemctl is-active executor-check-update.timer
+  if [[ -s /var/lib/executor-health/upgrade-status ]]; then cat /var/lib/executor-health/upgrade-status; fi
+  if [[ -s /var/lib/executor-health/upgrade-queue ]]; then
+    echo "Queue $(cat /var/lib/executor-health/upgrade-queue) updated $(stat -c %y /var/lib/executor-health/upgrade-queue)"
+  fi
+  exit 0
+fi
+if [[ $1 == pending ]]; then
+  test -s /var/lib/executor-health/upgrade-queue || exit 0
+  v=$(cat /var/lib/executor-health/upgrade-queue)
+else v=${2:-}; fi
+[[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+base=/opt/executor-v2-beta$v
+dest=$base-verified
+state=/var/lib/executor-health
+mkdir -p "$state"
+running=$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)
+exec 8>/run/executor-verify.lock
+flock -w 15 8
+check(){
+  local candidate=$1
+  test -f "$candidate/SHA256SUMS"
+  test "$(cat "$candidate/parent")" = "$running"
+  test "$(cat "$candidate/version")" = "2.0.0-beta.$v"
+  (cd "$candidate"; sha256sum --quiet -c SHA256SUMS)
+}
+case $1 in
+  pending)
+    if [[ -e "$dest" ]]; then
+      if [[ "$running" != "$dest/package/executor" ]]; then check "$dest"; fi
+    elif [[ -s "$base/runtime.tgz" ]]; then echo "$v"; fi ;;
+  archive) cat "$base/runtime.tgz" ;;
+  status)
+    if [[ -e "$dest" ]]; then check "$dest"; echo verified
+    elif [[ -f "$base/runtime.tgz" ]]; then echo staged
+    else echo missing; fi ;;
+  check) check "$dest"; node --test approval-routing.test.mjs gateway-session.test.mjs ;;
+  failed)
+    echo "beta.$v blocked at ${3:?}" >"$state/upgrade-status"
+    logger -p daemon.err -t executor-update -- "$(cat "$state/upgrade-status")" ;;
+  verify)
+    test ! -e "$dest"
+    [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[0-9a-f]{64}$ && $5 =~ ^[0-9a-f]{64}$ && $6 =~ ^[0-9a-f]{64}$ ]]
+    echo "$4  $base/runtime.tgz" | sha256sum --quiet -c -
+    test "$(df --output=avail -k /opt | tail -1)" -gt 5242880
+    work=$(mktemp -d /opt/executor-verify.XXXXXXXX)
+    trap 'rm -rf -- "$work"' EXIT
+    # Inputs are two length-delimited files. No uploaded paths or shell fragments.
+    python3 -c '
+import sys,struct,hashlib,gzip
+with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
+ for name,sha in zip(("executor","render"),sys.argv[2:]):
+  n,=struct.unpack(">I",stream.read(4))
+  if not 0<n<350000000: raise ValueError("length")
+  h=hashlib.sha256()
+  with open(sys.argv[1]+"/"+name,"xb") as out:
+   while n:
+    b=stream.read(min(n,1048576))
+    if not b: raise EOFError()
+    out.write(b);h.update(b);n-=len(b)
+  if h.hexdigest()!=sha: raise ValueError("digest")
+ if stream.read(1): raise ValueError("trailing bytes")
+' "$work" "$5" "$6"
+    tar -xzf "$base/runtime.tgz" --no-same-owner -C "$work"
+    mv "$work/executor" "$work/package/executor"
+    chmod -R a+rX "$work"
+    chmod 755 "$work/package/executor" "$work/render"
+    mkdir -m755 "$work/mirror"
+    python3 cache-apps.py "$running" "$work/package/executor" "$work/mirror"
+    node --test approval-routing.test.mjs gateway-session.test.mjs
+    systemd-run --quiet --wait --pipe --collect -p DynamicUser=yes -p PrivateNetwork=yes \
+      -p PrivateTmp=yes -p ProtectHome=yes -p ProtectSystem=strict -p NoNewPrivileges=yes \
+      -p MemoryHigh=640M -p MemoryMax=1024M -p MemorySwapMax=512M -p OOMScoreAdjust=850 -p CPUQuota=100% -p RuntimeMaxSec=240 \
+      /usr/bin/python3 "$PWD/verify-browser.py" "$running" "$work" "$v"
+    rm -rf "$work/mirror"
+    echo "$running" >"$work/parent"
+    echo "2.0.0-beta.$v" >"$work/version"
+    printf '%s\n' "$3" "$4" "$5" "$6" >"$work/provenance"
+    (cd "$work"; find package -type f -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
+      sha256sum render parent version provenance >>SHA256SUMS)
+    check "$work"
+    mv -T "$work" "$dest"
+    trap - EXIT
+    echo "beta.$v verified for review" >"$state/upgrade-status"
+    logger -t executor-update -- "$(cat "$state/upgrade-status")" ;;
+  *) exit 2 ;;
+esac

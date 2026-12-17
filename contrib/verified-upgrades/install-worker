@@ -1,0 +1,31 @@
+#!/bin/bash
+# Install for the current user, never as root. Transport is supplied privately.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+[[ $(id -u) != 0 && $(bun --version) == 1.4.4 && -x $1 ]]
+label=local.executor.verified-build
+dest=$HOME/.local/share/executor-verified
+plist=/Library/LaunchDaemons/$label.plist
+test ! -e "$plist"
+test ! -e "$dest"
+mkdir -p "$dest"
+cp worker build bundle.mjs renderer submit *.sb "$dest/"
+cp "$1" "$dest/transport"
+cp -L "$(command -v bun)" "$dest/bun"
+cp -R ../executor-pair-render "$dest/renderer-src"
+cp ../../scripts/releases/bun-runtime/SHA256SUMS "$dest/"
+git -C ../.. diff 343a3bee0 b262ad176 -- apps/local/server/src apps/local/server/test >"$dest/rolling.patch"
+test -s "$dest/rolling.patch"
+python3 - "$label" "$dest" "$(id -un)" <<'PY'
+import plistlib,sys
+label,dest,user=sys.argv[1:]
+with open(dest+'/job.plist','wb') as f:
+ plistlib.dump(dict(Label=label,UserName=user,ProgramArguments=[dest+'/worker'],
+   EnvironmentVariables={'HOME':__import__('os').path.expanduser('~')},
+   StartInterval=86400,RunAtLoad=True,ProcessType='Background',
+   StandardOutPath=dest+'/build.log',StandardErrorPath=dest+'/error.log'),f)
+PY
+plutil -lint "$dest/job.plist"
+sudo -n /usr/bin/install -o root -g wheel -m 644 "$dest/job.plist" "$plist"
+sudo -n launchctl bootstrap system "$plist"

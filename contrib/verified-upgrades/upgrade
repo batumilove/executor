@@ -1,0 +1,71 @@
+#!/bin/bash
+# Promote a checksum-verified runtime after testing the current data on a separate port.
+set -euo pipefail
+umask 077
+exec 9>/run/executor-upgrade.lock
+flock -n 9
+cd /root
+v=${1:?pass beta number}
+[[ $v =~ ^[0-9]+$ ]]
+/usr/local/lib/executor-gate/stage-beta "$v"
+/usr/local/lib/executor-gate/gate check "$v"
+candidate=/opt/executor-v2-beta$v-verified
+bin=$candidate/package/executor
+renderer=$candidate/render
+test -x "$renderer"
+test "$(df --output=avail -k /root | tail -1)" -gt "$(( 3 * $(du -sk .executor-v2 | cut -f1) + 3145728 ))"
+test "$("$bin" --version)" = "executor v2.0.0-beta.$v"
+dir=/root/executor-release-$(date -u +%Y%m%dT%H%M%SZ)
+mkdir "$dir"
+/usr/local/lib/executor-gate/monitor
+/usr/local/lib/executor-gate/runtime-check --save "$dir/inventory.json"
+conf=/etc/systemd/system/executor-v2.service.d/runtime.conf
+legacy=${conf%/*}/zz-rolling.conf
+renderconf=/etc/systemd/system/executor-pair-render.service.d/verified.conf
+mkdir -p "${renderconf%/*}"
+for file in "$conf" "$legacy" "$renderconf"; do
+  if test -e "$file"; then cp "$file" "$dir/"; fi
+done
+backup(){
+ systemctl stop executor-v2
+ tar --exclude='.executor-v2/diagnostics' --exclude='.executor-v2/server.json' -cf "$dir/$1.tar" .executor-v2
+ sha256sum "$dir/$1.tar" > "$dir/$1.sha256"
+}
+trap 'systemctl start executor-v2' EXIT
+backup test
+systemctl start executor-v2
+/usr/local/lib/executor-gate/restore-test "$dir/test.tar" "$bin"
+rm -- "$dir/test.tar" "$dir/test.sha256"
+backup rollback
+sha256sum -c "$dir/rollback.sha256"
+rollback(){
+ trap - EXIT
+ systemctl stop executor-v2
+ for file in "$conf" "$legacy" "$renderconf"; do
+   if test -f "$dir/${file##*/}"; then cp "$dir/${file##*/}" "$file"; else rm -f "$file"; fi
+ done
+ mv .executor-v2 "$dir/failed"
+ tar xf "$dir/rollback.tar"
+ if test -d "$dir/failed/diagnostics"; then mv "$dir/failed/diagnostics" .executor-v2/; fi
+ systemctl daemon-reload
+ systemctl start executor-v2
+ systemctl restart executor-pair-render
+ echo 'Rolled back' >&2
+ exit 1
+}
+trap rollback EXIT
+rm -f "$legacy"
+printf '[Service]\nExecStart=\nExecStart=%s\n' "$renderer" >"$renderconf"
+printf '[Service]\nExecStart=\nExecStart=%s serve\n' "$bin" >"$conf"
+systemctl daemon-reload
+systemctl start executor-v2
+systemctl restart executor-pair-render
+/usr/local/lib/executor-gate/runtime-check --compare "$dir/inventory.json"
+test "$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)" = "$bin"
+/usr/local/lib/executor-gate/monitor
+systemctl is-active executor-gate
+test -S /run/executor-gate/mcp.sock
+test "$(readlink /proc/"$(systemctl show -p MainPID --value executor-pair-render)"/exe)" = "$renderer"
+curl -qfsS --max-time 10 --unix-socket /run/executor-pair-render/http.sock 'http://localhost/?mobile=2132' | grep 'pair-fallback' >/dev/null
+trap - EXIT
+echo "Promoted beta.$v; rollback stored in $dir"

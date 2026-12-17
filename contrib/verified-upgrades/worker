@@ -1,0 +1,66 @@
+#!/bin/bash
+# Called on the build Mac. transport is a private, host-local SSH wrapper.
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd -P)
+cd "$here"
+exec >"$here/latest.log" 2>&1
+export PATH="$here:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+remote(){ "$here/transport" "/usr/local/lib/executor-gate/gate $*"; }
+echo "Checking queue $(date -u)" >status
+if ! v=$(remote pending); then echo "Blocked checking queue $(date -u)" >status; exit 1; fi
+if [[ -z $v ]]; then echo "No pending build $(date -u)" >status; exit 0; fi
+
+[[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+echo "Building beta.$v $(date -u)" >status
+phase=preflight
+work=$(mktemp -d /private/tmp/executor-build.XXXXXXXX)
+finish(){
+  rc=$?
+  trap - EXIT
+  if ((rc)); then
+    echo "Blocked beta.$v at $phase" >&2
+    echo "Blocked beta.$v at $phase $(date -u)" >"$here/status"
+    remote failed "$v" "$phase" || true
+  fi
+  if ((rc==0)); then echo "Verified beta.$v $(date -u)" >"$here/status"; fi
+  rm -rf -- "$work"
+  exit "$rc"
+}
+trap finish EXIT
+[[ $(df -k "$work" | tail -1 | awk '{print $4}') -gt 12582912 ]]
+version=2.0.0-beta.$v
+tag=executor@$version
+phase=source
+git -c core.hooksPath=/dev/null clone -q --depth 1 --single-branch --branch "$tag" \
+  https://github.com/UsefulSoftwareCo/executor.git "$work/src"
+cd "$work/src"
+commit=$(git rev-parse HEAD)
+test "$(node -p "require('./apps/cli/package.json').version")" = "$version"
+cmp scripts/releases/bun-runtime/SHA256SUMS "$here/SHA256SUMS"
+phase=patch
+git apply --check "$here/rolling.patch"
+git apply "$here/rolling.patch"
+cp "$here/bundle.mjs" .
+mkdir "$work/tmp" "$work/home"
+cp "$here/bun" "$work/bun"
+cp "$here/build" "$work/build"
+phase=dependencies
+clean=(env -i PATH="$work:/opt/homebrew/bin:/usr/bin:/bin" TMPDIR="$work/tmp/" HOME="$work/home" CI=true)
+"${clean[@]}" sandbox-exec -D WORK="$work" -f "$here/install.sb" "$work/bun" install --frozen-lockfile --ignore-scripts --backend=copyfile
+phase=runtime
+sha=$(curl -qfsS --max-time 30 "https://registry.npmjs.org/executor/$version" | python3 -c 'import sys,json;print(json.load(sys.stdin)["runtimes"]["linux-x64"])')
+[[ $sha =~ ^[a-f0-9]{64}$ ]]
+cd "$work"
+remote archive "$v" >runtime.tgz
+echo "$sha  runtime.tgz" | shasum -a 256 -c -
+tar -xzf runtime.tgz package/executor
+phase=build-and-regression
+cd "$work/src"
+"${clean[@]}" sandbox-exec -D WORK="$work" -f "$here/offline.sb" /bin/bash "$work/build" "$work" 2>&1 | cat
+phase=renderer
+cd "$work"
+cp -R "$here/renderer-src" renderer
+"$here/renderer" "$work" "$version" "$work/src/apps/local/web/dist/client/assets"
+phase=verify
+"$here/submit" "$v" "$commit" "$sha" "$work"

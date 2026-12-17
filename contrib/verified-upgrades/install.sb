@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+(deny file-read* (subpath "/Users") (subpath "/Volumes") (subpath "/private/var/root") (subpath "/private/tmp") (subpath "/private/var/folders"))
+(deny file-write*)
+(allow file-read* file-write* (subpath (param "WORK")))
+(allow file-write* (literal "/dev/null") (literal "/dev/tty"))

@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+out=$1
+version=$2
+assets=$3
+[[ $version =~ ^2\.0\.0-beta\.[0-9]+$ ]]
+set -- "$assets"/globals-*.css
+[[ $# == 1 && -s $1 ]]
+css=$(basename "$1")
+[[ $css =~ ^globals-[a-zA-Z0-9_-]+\.css$ ]]
+cd "$out/renderer"
+# Keep exact matching. Unknown markup, additional styles or version drift fail closed.
+sed -e "s/2\.0\.0-beta\.90/$version/g" -e "s/globals-BmiGVjPC\.css/$css/g" main.go >new.go
+mv new.go main.go
+grep -Fq "const version = \"$version\"" main.go
+grep -Fq "$css" main.go
+go test ./...
+go vet ./...
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$out/render" .

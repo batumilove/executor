@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+current=$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)
+version=$("$current" --version|awk '{print $2}'|sed 's/^v//')
+latest=$(curl --max-time 25 -fsS https://registry.npmjs.org/executor/beta | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+[[ "$latest" =~ ^2\.0\.0-beta\.[0-9]+$ ]]
+echo "Installed $version, beta channel $latest"
+if [[ "$latest" != "$version" ]]; then
+ logger -p daemon.warning -t executor-update "Review Executor beta $latest (running $version)"
+fi
+if [[ "$(printf '%s\n' "$version" "$latest" |sort -V|tail -1)" == "$latest" && "$latest" != "$version" ]]; then
+ v=${latest##*.}
+ /usr/local/lib/executor-gate/stage-beta "$v"
+ state=/var/lib/executor-health
+ mkdir -p "$state"
+ echo "$v" > "$state/upgrade-queue.new"
+ mv "$state/upgrade-queue.new" "$state/upgrade-queue"
+ status=$(/usr/local/lib/executor-gate/gate status "$v")
+ if [[ "$status" != verified ]]; then
+   logger -p daemon.warning -t executor-update "Awaiting patch verification for beta.$v"
+ fi
+else
+ rm -f /var/lib/executor-health/upgrade-queue
+ echo "Running $version. No newer beta queued." >/var/lib/executor-health/upgrade-status
+fi

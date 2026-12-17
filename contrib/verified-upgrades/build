@@ -1,0 +1,12 @@
+#!/bin/bash
+# Run inside a disposable source tree with the network restricted to loopback.
+set -euo pipefail
+out=$1
+bun run apps:build
+(cd apps/local/web && node node_modules/vite-plus/bin/vp build)
+node node_modules/vitest/vitest.mjs run apps/local/server/test/{auth-api,auth-api-conformance,sign-in-link-expiry}.test.ts
+node bundle.mjs "$out"
+cd "$out"
+bun build --compile --target=bun-linux-x64 --compile-executable-path="$out/package/executor" \
+  --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig \
+  --compile-autoload-package-json standalone-bundle.mjs --outfile executor

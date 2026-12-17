@@ -1,0 +1,49 @@
+#!/bin/bash
+# Install from this directory on the Linux host. Refuse to replace local edits.
+set -euo pipefail
+lib=/usr/local/lib/executor-gate
+drop=/etc/systemd/system/executor-check-update.service.d/verified.conf
+backup=/var/backups/executor-gate-$(date -u +%Y%m%dT%H%M%S)
+mkdir -m 700 "$backup"
+exec 7>/run/executor-upgrade.lock
+flock -n 7
+exec 6>/run/executor-stage.lock
+flock -n 6
+(cd "$lib"; sha256sum -c -) <baseline.sha256
+for file in stage-beta check-update upgrade; do
+  cp -p "$lib/$file" "$backup/"
+done
+for file in gate verify-browser.py cache-apps.py fetch.py; do test ! -e "$lib/$file"; done
+test ! -e "$drop"
+cp -p "$lib/OPERATIONS.md" "$backup/"
+echo "Backups $backup"
+rollback(){
+  trap - ERR
+  for file in stage-beta check-update upgrade OPERATIONS.md; do cp -p "$backup/$file" "$lib/$file"; done
+  rm -f "$lib/gate" "$lib/verify-browser.py" "$lib/cache-apps.py" "$lib/fetch.py" "$drop"
+  systemctl daemon-reload
+}
+trap rollback ERR
+for file in verify-browser.py cache-apps.py fetch.py gate stage-beta upgrade check-update; do
+  install -m755 "$file" "$lib/$file.new"
+  mv -T "$lib/$file.new" "$lib/$file"
+done
+mkdir -p "${drop%/*}"
+printf '[Service]\nTimeoutStartSec=50min\n' >"$drop"
+cat >>"$lib/OPERATIONS.md" <<'DOC'
+
+## Verified browser upgrades
+
+This supersedes the manual promotion example above. The daily check stages
+the npm-pinned archive and queues the beta for the build Mac. The worker
+applies both patches and submits tested Linux binaries for isolated checks.
+Review /var/lib/executor-health/upgrade-status and journalctl -t executor-update.
+Only run ./upgrade N in a maintenance window after ./gate check N succeeds.
+Review the candidate provenance and upstream changes first. Never run stock
+executor upgrade or remove the active package dependencies. The upgrade
+command checks the current parent, restores a copy, backs up the data,
+switches both services, and rolls both back on failed promotion checks.
+DOC
+systemctl daemon-reload
+"$lib/gate" status 90
+trap - ERR
