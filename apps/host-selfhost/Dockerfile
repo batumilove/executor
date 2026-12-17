@@ -9,13 +9,16 @@
 #     -e EXECUTOR_WEB_BASE_URL=https://your.domain \
 #     -v executor-data:/data executor-selfhost
 
-FROM oven/bun:1 AS prod-deps
+# Match packageManager and CI so both frozen installs use the same lockfile format.
+FROM oven/bun:1.3.11 AS bun-base
+
+FROM bun-base AS prod-deps
 WORKDIR /app
 COPY . .
 RUN bun install --frozen-lockfile --production --ignore-scripts --filter @executor-js/host-selfhost \
   && bun run apps/host-selfhost/scripts/package-runtime.ts
 
-FROM oven/bun:1 AS build
+FROM bun-base AS build
 WORKDIR /app
 COPY . .
 RUN bun install --frozen-lockfile
