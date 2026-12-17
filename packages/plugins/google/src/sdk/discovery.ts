@@ -32,6 +32,7 @@ type JsonPrimitive = string | number | boolean | null;
 type JsonValue = JsonPrimitive | readonly JsonValue[] | { readonly [key: string]: JsonValue };
 
 type OpenApiSchemaObject = {
+  readonly anyOf?: readonly OpenApiSchemaObject[];
   readonly $ref?: string;
   readonly type?: "array" | "boolean" | "integer" | "null" | "number" | "object" | "string";
   readonly description?: string;
@@ -551,9 +552,32 @@ const buildDiscoveryOperation = (input: {
     if (parameter.location) mergedParameters.set(name, parameter);
   }
 
+  const driveGet = Option.getOrUndefined(input.method.id) === "drive.files.get";
+  if (driveGet) {
+    mergedParameters.set(
+      "Range",
+      decodeDiscoveryParameter({
+        location: "header",
+        type: "string",
+        description: "For alt=media, request a single byte range of at most 256 KiB.",
+      }),
+    );
+    mergedParameters.set(
+      "alt",
+      decodeDiscoveryParameter({
+        location: "query",
+        type: "string",
+        description: "Use media for original bytes or json for metadata.",
+      }),
+    );
+  }
+
+  const schemaNameForRef = input.schemaNameForRef ?? identitySchemaName;
+  const responseSchema = input.method.response?.$ref
+    ? { $ref: schemaRef(schemaNameForRef(input.method.response.$ref)) }
+    : {};
   const methodScopes = input.method.scopes ?? [];
   const methodDescription = Option.getOrUndefined(input.method.description);
-  const schemaNameForRef = input.schemaNameForRef ?? identitySchemaName;
 
   return {
     operationId: input.toolPath,
@@ -599,9 +623,21 @@ const buildDiscoveryOperation = (input: {
         description: "Successful response",
         content: {
           "application/json": {
-            schema: input.method.response?.$ref
-              ? { $ref: schemaRef(schemaNameForRef(input.method.response.$ref)) }
-              : {},
+            schema: driveGet
+              ? {
+                  anyOf: [
+                    responseSchema,
+                    {
+                      type: "object",
+                      required: ["base64", "contentRange"],
+                      properties: {
+                        base64: { type: "string" },
+                        contentRange: { anyOf: [{ type: "string" }, { type: "null" }] },
+                      },
+                    },
+                  ],
+                }
+              : responseSchema,
           },
         },
       },

@@ -9,16 +9,22 @@
 #     -e EXECUTOR_WEB_BASE_URL=https://your.domain \
 #     -v executor-data:/data executor-selfhost
 
-FROM oven/bun:1 AS prod-deps
+# Match packageManager and CI so both frozen installs use the same lockfile format.
+FROM oven/bun:1.3.11 AS bun-base
+
+FROM bun-base AS prod-deps
 WORKDIR /app
 COPY . .
 RUN bun install --frozen-lockfile --production --ignore-scripts --filter @executor-js/host-selfhost \
   && bun run apps/host-selfhost/scripts/package-runtime.ts
 
-FROM oven/bun:1 AS build
+FROM bun-base AS build
 WORKDIR /app
 COPY . .
-RUN bun install --frozen-lockfile
+# Avoid unrelated native installs (better-sqlite3 needs Node and node-gyp).
+# Build the React bundle normally produced by prepare. The host builds its Vite plugin.
+RUN bun install --frozen-lockfile --ignore-scripts \
+  && bun run --cwd packages/react build
 RUN cd apps/host-selfhost && bun run build
 
 FROM gcr.io/distroless/cc-debian12 AS runtime

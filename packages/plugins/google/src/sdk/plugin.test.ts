@@ -16,6 +16,7 @@ import { Effect, Layer } from "effect";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/unstable/http";
 
 import {
+  ToolAddress,
   ConnectionName,
   IntegrationSlug,
   createExecutor,
@@ -125,6 +126,16 @@ const driveDoc = {
   resources: {
     files: {
       methods: {
+        get: {
+          id: "drive.files.get",
+          httpMethod: "GET",
+          path: "files/{fileId}",
+          parameters: {
+            fileId: { location: "path", type: "string", required: true },
+            supportsAllDrives: { location: "query", type: "boolean" },
+          },
+          response: { $ref: "File" },
+        },
         // A third `list` - three generic method names across three APIs.
         list: {
           id: "drive.files.list",
@@ -151,10 +162,43 @@ const DISCOVERY_BODIES: Readonly<Record<string, string>> = {
 
 // A stub HTTP client that serves the canned Discovery document for whichever
 // URL the bundle converter fetches (query params are ignored when matching).
+const mediaRequests: HttpClientRequest.HttpClientRequest[] = [];
 const discoveryHttpClientLayer = Layer.succeed(HttpClient.HttpClient)(
   HttpClient.make((request: HttpClientRequest.HttpClientRequest) => {
     const url = new URL(request.url);
     const key = `${url.origin}${url.pathname}`;
+    if (url.pathname === "/drive/v3/files/empty-status") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
+      );
+    }
+    if (url.pathname === "/drive/v3/files/oversize") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(request, new Response(new Uint8Array(256 * 1024 + 1))),
+      );
+    }
+    if (url.pathname === "/drive/v3/files/small") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(new Uint8Array([0, 254]), {
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+    }
+    if (url.pathname === "/drive/v3/files/example") {
+      mediaRequests.push(request);
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(new Uint8Array([255, 0, 128]), {
+            status: 206,
+            headers: { "content-type": "text/plain", "content-range": "bytes 1-3/7" },
+          }),
+        ),
+      );
+    }
     const body = DISCOVERY_BODIES[key];
     return Effect.succeed(
       HttpClientResponse.fromWeb(
@@ -222,6 +266,39 @@ describe("Google bundle add flow", () => {
           expect(toolNames).toContain("gmail.users.messages.list");
           expect(toolNames).toContain("drive.files.list");
 
+          const media = yield* executor.execute(
+            ToolAddress.make("tools.google.org.main.drive.files.get"),
+            {
+              fileId: "example",
+              alt: "media",
+              supportsAllDrives: true,
+              Range: "bytes=1-3",
+            },
+          );
+          expect(mediaRequests[0].urlParams.params).toContainEqual(["supportsAllDrives", "true"]);
+          expect(mediaRequests[0].urlParams.params).toContainEqual(["alt", "media"]);
+          expect(mediaRequests[0].headers.range).toBe("bytes=1-3");
+          expect(media).toMatchObject({
+            ok: true,
+            data: { base64: "/wCA", contentRange: "bytes 1-3/7" },
+          });
+          const address = ToolAddress.make("tools.google.org.main.drive.files.get");
+          const small = yield* executor.execute(address, { fileId: "small", alt: "media" });
+          expect(small).toMatchObject({ ok: true, data: { base64: "AP4=", contentRange: null } });
+          const ignored = yield* executor
+            .execute(address, { fileId: "small", alt: "media", Range: "bytes=0-1" })
+            .pipe(Effect.flip);
+          expect(ignored).toMatchObject({
+            message: expect.stringContaining("Invalid or oversized media"),
+          });
+          for (const fileId of ["oversize", "empty-status"]) {
+            const rejected = yield* executor
+              .execute(address, { fileId, alt: "media" })
+              .pipe(Effect.flip);
+            expect(rejected).toMatchObject({
+              message: expect.stringContaining("Invalid or oversized media"),
+            });
+          }
           // No duplicate tool names across the merged surface.
           const googleTools = toolNames.filter((name) => name.endsWith(".list"));
           expect(new Set(googleTools).size).toBe(googleTools.length);

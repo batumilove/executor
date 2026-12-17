@@ -250,6 +250,8 @@ export const normalizeCliErrorText = (raw: string): string => {
 };
 
 export interface PausedInteraction {
+  readonly address?: string;
+  readonly args?: unknown;
   readonly kind: "url" | "form";
   readonly message: string;
   readonly url?: string;
@@ -270,6 +272,9 @@ export const extractPausedInteraction = (structured: unknown): PausedInteraction
   }
 
   const base: PausedInteraction = {
+    ...(typeof interaction.address === "string"
+      ? { address: interaction.address, args: interaction.args }
+      : {}),
     kind: interaction.kind,
     message: interaction.message,
   };

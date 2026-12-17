@@ -1,0 +1,74 @@
+{
+  "name": "drive",
+  "title": "Google Drive API",
+  "version": "v3",
+  "revision": "20261214",
+  "rootUrl": "https://www.googleapis.com/",
+  "servicePath": "drive/v3/",
+  "parameters": {
+    "alt": {
+      "type": "string",
+      "location": "query"
+    },
+    "fields": {
+      "type": "string",
+      "location": "query"
+    }
+  },
+  "resources": {
+    "files": {
+      "methods": {
+        "get": {
+          "id": "drive.files.get",
+          "httpMethod": "GET",
+          "path": "files/{fileId}",
+          "response": {
+            "$ref": "File"
+          },
+          "parameters": {
+            "fileId": {
+              "type": "string",
+              "location": "path",
+              "required": true
+            },
+            "supportsAllDrives": {
+              "type": "boolean",
+              "location": "query"
+            }
+          },
+          "scopes": ["https://www.googleapis.com/auth/drive.readonly"]
+        }
+      }
+    }
+  },
+  "auth": {
+    "oauth2": {
+      "scopes": {
+        "https://www.googleapis.com/auth/drive.readonly": {
+          "description": "Read Drive files"
+        }
+      }
+    }
+  },
+  "schemas": {
+    "File": {
+      "id": "File",
+      "type": "object",
+      "properties": {
+        "mimeType": {
+          "type": "string"
+        },
+        "size": {
+          "type": "string",
+          "format": "int64"
+        },
+        "sha256Checksum": {
+          "type": "string"
+        },
+        "md5Checksum": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,9 @@
 // MUST be first: publishes the colocated libSQL/keyring native `.node` paths
 // before any import (e.g. `@executor-js/local` → libSQL) eagerly loads them.
 import "./native-bindings";
+import { isDeepStrictEqual } from "node:util";
+import { createInterface } from "node:readline/promises";
+import { downloadDrive } from "./drive-download";
 
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -1741,6 +1744,100 @@ const runCallHelp = (
 // Commands
 // ---------------------------------------------------------------------------
 
+const driveDownloadCommand = Command.make(
+  "drive-download",
+  {
+    tool: Options.string("tool"),
+    directory: Options.string("directory"),
+    approvedIds: Options.string("approved-ids"),
+    baseUrl: serverBaseUrl,
+    server: serverProfile,
+    scope,
+  },
+  ({ tool, directory, approvedIds, baseUrl, server, scope }) =>
+    Effect.gen(function* () {
+      applyScope(scope);
+      if (!/^[a-zA-Z0-9_.-]+\.files\.get$/.test(tool))
+        return yield* Effect.fail(new Error("Expected the Drive files.get tool path"));
+      const target = serverTargetFromOptions({ baseUrl, server });
+      const connect = yield* Effect.cached(
+        Effect.gen(function* () {
+          const connection = yield* resolveExecutorServerConnection(target);
+          const client = yield* makeApiClient(connection);
+          return { connection, client };
+        }),
+      );
+      const failed = yield* downloadDrive(
+        directory,
+        approvedIds.split(","),
+        (args) =>
+          Effect.gen(function* () {
+            const code = buildInvokeToolCode(tool, args);
+            const { connection, client } = yield* connect;
+            const outcome = yield* client.executions.execute({ payload: { code } });
+            const denied = new Error("Drive request failed");
+            if (outcome.status === "completed") {
+              if (outcome.isError) return yield* Effect.fail(denied);
+              return extractExecutionResult(outcome.structured);
+            }
+            const executionId = extractExecutionId(outcome.structured);
+            const interaction = extractPausedInteraction(outcome.structured);
+            if (!executionId) return yield* Effect.fail(denied);
+            const cancel = (id: string) =>
+              client.executions.resume({
+                params: { executionId: id },
+                payload: { action: "cancel", content: undefined },
+              });
+            if (
+              !process.stdin.isTTY ||
+              interaction?.kind !== "form" ||
+              interaction.address !== `tools.${tool}` ||
+              !isDeepStrictEqual(interaction.args, args) ||
+              !isDeepStrictEqual(interaction.requestedSchema, { type: "object", properties: {} })
+            ) {
+              yield* cancel(executionId);
+              return yield* Effect.fail(denied);
+            }
+            const answer = yield* Effect.tryPromise({
+              try: async () => {
+                const prompt = createInterface({ input: process.stdin, output: process.stderr });
+                try {
+                  return await prompt.question(
+                    `Approve once on ${connection.origin}: ${tool} ${args.fileId} ${args.Range ?? "metadata"}? Type yes to approve: `,
+                  );
+                } finally {
+                  prompt.close();
+                }
+              },
+              catch: () => denied,
+            }).pipe(Effect.onError(() => cancel(executionId).pipe(Effect.ignore)));
+            const response = yield* client.executions.resume({
+              params: { executionId },
+              payload: { action: answer === "yes" ? "accept" : "decline", content: undefined },
+            });
+            if (response.status === "paused") {
+              const next = extractExecutionId(response.structured);
+              if (next) yield* cancel(next);
+              return yield* Effect.fail(denied);
+            }
+            if (answer !== "yes" || response.isError) return yield* Effect.fail(denied);
+            return extractExecutionResult(response.structured);
+          }),
+        (index, ok) => console.log(`File ${index + 1}: ${ok ? "verified" : "failed"}`),
+      );
+      if (failed)
+        return yield* Effect.fail(
+          new Error(
+            `${failed} Drive download(s) failed. Check permissions and confirm the Drive tool exposes alt and Range after discovery refresh.`,
+          ),
+        );
+    }),
+).pipe(
+  Command.withDescription(
+    "Download approved Drive blob IDs (comma-separated) into an existing private POSIX directory",
+  ),
+);
+
 const callCommand = Command.make(
   "call",
   {
@@ -2876,6 +2973,7 @@ const openCommand = Command.make("open", {}, () => openRunningLocalWebApp()).pip
 const root = Command.make("executor").pipe(
   Command.withSubcommands([
     callCommand,
+    driveDownloadCommand,
     resumeCommand,
     toolsCommand,
     installCommand,

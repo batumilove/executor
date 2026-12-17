@@ -387,7 +387,7 @@
       },
       "devDependencies": {
         "@types/node": "catalog:",
-        "typescript": "latest",
+        "typescript": "6.0.3",
       },
     },
     "examples/docs-sdk-quickstart": {
@@ -414,7 +414,7 @@
       },
       "devDependencies": {
         "@types/node": "catalog:",
-        "typescript": "latest",
+        "typescript": "6.0.3",
       },
     },
     "packages/app": {
