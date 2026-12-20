@@ -53,6 +53,8 @@ const decideInBrowser = (
       `Open the approval page and ${decision.toLowerCase()} the paused action`,
       async () => {
         await page.goto(approval.approvalUrl, { waitUntil: "networkidle" });
+        // The page leads with a readable tool name, not the raw tool address.
+        await page.getByText("Policies list").waitFor();
         await page.getByRole("button", { name: decision }).click();
         // The page confirms the decision was recorded ("Approve sent" / "Decline sent").
         await page.getByText(`${decision} sent`).waitFor();

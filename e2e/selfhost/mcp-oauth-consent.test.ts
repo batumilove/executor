@@ -26,7 +26,7 @@ interface AuthServerMetadata {
 }
 
 // Registered at DCR; the approval screen looks this up to show "Connect …?".
-const CLIENT_NAME = "Claude (MCP) — demo";
+const CLIENT_NAME = "Claude (MCP) demo";
 
 scenario(
   "MCP OAuth · a connecting client must pass the approval screen",

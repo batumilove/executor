@@ -6,6 +6,7 @@ import { Input } from "./input";
 import { Label } from "./label";
 import { NativeSelect, NativeSelectOption } from "./native-select";
 import { Textarea } from "./textarea";
+import { humanizeIdentifier } from "../lib/approval-display";
 
 export type ElicitationAction = "accept" | "decline" | "cancel";
 export type ElicitationFieldValue = string | number | boolean | string[];
@@ -41,7 +42,7 @@ const toOptionalString = (value: unknown): string | undefined =>
   typeof value === "string" && value.length > 0 ? value : undefined;
 
 const fieldLabel = (field: ElicitationSchemaField): string =>
-  toOptionalString(field.schema.title) ?? field.name;
+  toOptionalString(field.schema.title) ?? humanizeIdentifier(field.name);
 
 const fieldDescription = (field: ElicitationSchemaField): string | undefined =>
   toOptionalString(field.schema.description);
@@ -286,12 +287,6 @@ function ElicitationApprovalFields({
 }) {
   return (
     <div data-testid="trusted-interaction-fields" className="space-y-3">
-      <div>
-        <div className="text-xs font-medium text-muted-foreground">Additional details</div>
-        <div className="mt-0.5 text-xs text-muted-foreground">
-          These values will be sent with approval.
-        </div>
-      </div>
       {formSchema.fields.map((field) => (
         <ElicitationApprovalField
           key={field.name}

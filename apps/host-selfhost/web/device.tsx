@@ -83,7 +83,9 @@ export const DevicePage = () => {
           <h1 className="font-display text-2xl tracking-tight text-foreground">
             Authorize this device
           </h1>
-          <p className="text-sm text-muted-foreground">Confirm the code shown in your terminal.</p>
+          <p className="text-sm text-muted-foreground">
+            Confirm that this code matches the one shown in your terminal.
+          </p>
         </div>
 
         <div className="rounded-lg border border-border bg-background/50 p-4 font-mono text-2xl tracking-[0.3em] text-foreground">
@@ -94,9 +96,15 @@ export const DevicePage = () => {
 
         {phase === "ready" && (
           <>
-            <p className="text-xs text-muted-foreground">
-              A signed-in device will be able to act as your account through the CLI.
-            </p>
+            <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3 text-left text-xs leading-5 text-muted-foreground">
+              <p className="font-medium text-foreground">What approving will do</p>
+              <p>It connects the terminal that requested this code to your Executor account.</p>
+              <p>
+                Only continue if you just ran{" "}
+                <code className="font-mono text-foreground">executor login</code> and see the same
+                code there.
+              </p>
+            </div>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <div className="flex gap-3">
               <Button
@@ -123,7 +131,9 @@ export const DevicePage = () => {
         )}
 
         {phase === "approved" && (
-          <p className="text-sm text-foreground">Device approved. Return to your terminal.</p>
+          <p className="text-sm font-medium text-emerald-700 dark:text-emerald-300">
+            Device approved. Return to your terminal.
+          </p>
         )}
         {phase === "denied" && (
           <p className="text-sm text-muted-foreground">

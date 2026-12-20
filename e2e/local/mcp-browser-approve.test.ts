@@ -99,6 +99,8 @@ scenario(
               approval.searchParams.set("_token", server.token); // bootstrap the bearer
               await page.goto(approval.toString(), { waitUntil: "domcontentloaded" });
               await page.getByRole("button", { name: "Approve" }).waitFor({ timeout: 30_000 });
+              // The page leads with a readable tool name, not the raw tool address.
+              await page.getByText("Policies list").waitFor({ timeout: 15_000 });
               // The page loaded the paused execution (bearer-authed) — not the
               // "unavailable" error branch a getPaused 401/404 would render.
               // (Playwright's toBeVisible matcher isn't in vitest's expect.)

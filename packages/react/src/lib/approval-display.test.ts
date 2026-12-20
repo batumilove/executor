@@ -1,0 +1,176 @@
+import { describe, expect, it } from "@effect/vitest";
+
+import {
+  argumentDescription,
+  argumentLabel,
+  enumValueLabel,
+  humanizeIdentifier,
+  parseApprovalMessage,
+  parseToolAddressDisplay,
+  prettyJson,
+  propertySchemaFor,
+  toolDisplayName,
+} from "./approval-display";
+
+describe("humanizeIdentifier", () => {
+  it("turns dotted, snake_case and camelCase names into sentence-case labels", () => {
+    expect(humanizeIdentifier("policies.list")).toBe("Policies list");
+    expect(humanizeIdentifier("require_approval")).toBe("Require approval");
+    expect(humanizeIdentifier("createPullRequest")).toBe("Create pull request");
+    expect(humanizeIdentifier("user_id")).toBe("User ID");
+  });
+
+  it("keeps common acronyms readable", () => {
+    expect(humanizeIdentifier("oauth")).toBe("OAuth");
+    expect(humanizeIdentifier("mcp")).toBe("MCP");
+    expect(humanizeIdentifier("read:tools")).toBe("Read tools");
+  });
+
+  it("leaves an already human title alone", () => {
+    expect(humanizeIdentifier("")).toBe("");
+  });
+});
+
+describe("parseApprovalMessage", () => {
+  it("recognizes a policy-gated approval message", () => {
+    const parsed = parseApprovalMessage(
+      'Approve executor.coreTools.policies.list? (matched policy: executor.coreTools.policies.list)\n\nArguments:\n{\n  "owner": "org"\n}',
+    );
+    expect(parsed.isApproval).toBe(true);
+    expect(parsed.toolAddress).toBe("executor.coreTools.policies.list");
+    expect(parsed.policyPattern).toBe("executor.coreTools.policies.list");
+    expect(parsed.description).toBeNull();
+  });
+
+  it("recognizes an annotation-gated approval message without a policy", () => {
+    const parsed = parseApprovalMessage(
+      'Approve executor.coreTools.policies.create?\n\nArguments:\n{\n  "action": "block"\n}',
+    );
+    expect(parsed.isApproval).toBe(true);
+    expect(parsed.toolAddress).toBe("executor.coreTools.policies.create");
+    expect(parsed.policyPattern).toBeNull();
+    expect(parsed.description).toBeNull();
+  });
+
+  it("keeps a custom approval description as the reason", () => {
+    const parsed = parseApprovalMessage(
+      'This action deletes the selected records.\n\nArguments:\n{\n  "id": 7\n}',
+    );
+    expect(parsed.isApproval).toBe(true);
+    expect(parsed.toolAddress).toBeNull();
+    expect(parsed.description).toBe("This action deletes the selected records.");
+  });
+
+  it("treats a tool-authored elicitation message as plain description", () => {
+    const parsed = parseApprovalMessage("Which account should I use?");
+    expect(parsed.isApproval).toBe(false);
+    expect(parsed.toolAddress).toBeNull();
+    expect(parsed.policyPattern).toBeNull();
+    expect(parsed.description).toBe("Which account should I use?");
+  });
+});
+
+describe("parseToolAddressDisplay", () => {
+  it("extracts the tool name from a static tool address", () => {
+    expect(parseToolAddressDisplay("executor.coreTools.policies.list")).toEqual({
+      integration: "executor",
+      connection: "coreTools",
+      tool: "policies.list",
+    });
+  });
+
+  it("extracts the tool name from a dynamic tool address", () => {
+    expect(parseToolAddressDisplay("tools.github.org.work.issues.create")).toEqual({
+      integration: "github",
+      connection: "work",
+      tool: "issues.create",
+    });
+  });
+
+  it("falls back to the whole address when it is unrecognized", () => {
+    expect(parseToolAddressDisplay("custom-tool")).toEqual({
+      integration: null,
+      connection: null,
+      tool: "custom-tool",
+    });
+  });
+});
+
+describe("toolDisplayName", () => {
+  it("uses the address tool segment rather than the schema's source-prefixed name", () => {
+    expect(toolDisplayName("executor.coreTools.policies.list", "coreTools.policies.list")).toBe(
+      "Policies list",
+    );
+  });
+
+  it("falls back to the schema name when no address is available", () => {
+    expect(toolDisplayName(null, "list_issues")).toBe("List issues");
+  });
+
+  it("uses a neutral label when nothing is available", () => {
+    expect(toolDisplayName(null)).toBe("Tool");
+  });
+});
+
+describe("argument schema helpers", () => {
+  const inputSchema = {
+    type: "object",
+    properties: {
+      owner: {
+        type: "string",
+        title: "Who owns this policy",
+        description: "The workspace or the signed-in user.",
+      },
+      action: {
+        oneOf: [
+          { const: "approve", title: "Always run" },
+          { const: "require_approval", title: "Require approval" },
+        ],
+      },
+      pattern: { type: "string", enum: ["*", "executor.*"], enumNames: ["Everything", "Executor"] },
+    },
+  };
+
+  it("prefers a schema title and description for a field", () => {
+    const schema = propertySchemaFor(inputSchema, "owner");
+    expect(argumentLabel("owner", schema)).toBe("Who owns this policy");
+    expect(argumentDescription(schema)).toBe("The workspace or the signed-in user.");
+  });
+
+  it("humanizes a field name when the schema has no title", () => {
+    expect(argumentLabel("some_field", null)).toBe("Some field");
+  });
+
+  it("resolves option labels from oneOf and enum schemas", () => {
+    const action = propertySchemaFor(inputSchema, "action");
+    const pattern = propertySchemaFor(inputSchema, "pattern");
+    expect(enumValueLabel(action, "require_approval")).toBe("Require approval");
+    expect(enumValueLabel(pattern, "executor.*")).toBe("Executor");
+    expect(enumValueLabel(action, "unknown")).toBeNull();
+  });
+
+  it("resolves local $defs refs", () => {
+    const schema = propertySchemaFor(
+      {
+        type: "object",
+        $defs: {
+          Account: { type: "string", title: "Account", description: "Account to use." },
+        },
+        properties: {
+          account: { $ref: "#/$defs/Account" },
+        },
+      },
+      "account",
+    );
+    expect(argumentLabel("account", schema)).toBe("Account");
+    expect(argumentDescription(schema)).toBe("Account to use.");
+  });
+});
+
+describe("prettyJson", () => {
+  it("formats arguments with indentation", () => {
+    expect(prettyJson({ owner: "org", action: "block" })).toBe(
+      '{\n  "owner": "org",\n  "action": "block"\n}',
+    );
+  });
+});
