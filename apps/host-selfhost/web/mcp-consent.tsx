@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 import { Button } from "@executor-js/react/components/button";
+import { humanizeIdentifier } from "@executor-js/react/lib/approval-display";
 
 // ---------------------------------------------------------------------------
 // MCP OAuth consent. Better Auth's mcp() plugin redirects /authorize here
@@ -18,10 +19,10 @@ import { Button } from "@executor-js/react/components/button";
 // ---------------------------------------------------------------------------
 
 const SCOPE_LABELS: Record<string, string> = {
-  openid: "Confirm your identity",
+  openid: "Confirm who you are",
   profile: "Read your basic profile",
   email: "Read your email address",
-  offline_access: "Stay connected (refresh access without re-approving)",
+  offline_access: "Stay connected without asking you again",
 };
 
 export const McpConsentPage = () => {
@@ -47,7 +48,7 @@ export const McpConsentPage = () => {
     if (!res.ok) {
       setBusy(null);
       setError(
-        "Could not record your decision. The request may have expired — try connecting again.",
+        "Could not record your decision. The request may have expired, so try connecting again.",
       );
       return;
     }
@@ -71,44 +72,71 @@ export const McpConsentPage = () => {
             {clientName ? `Connect ${clientName}?` : "Connect an agent?"}
           </h1>
           <p className="text-sm text-muted-foreground">
-            {clientName ? `${clientName} is` : "An MCP client is"} asking to connect to your
-            Executor instance.
+            An MCP client wants to connect to your Executor instance. Review what it will be able to
+            do before allowing access.
           </p>
         </div>
 
-        <div className="space-y-3 rounded-lg border border-border bg-background/50 p-4">
-          <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Requesting client
+        <div className="space-y-4 rounded-lg border border-border bg-background/50 p-4">
+          <div className="space-y-1">
+            <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              Requesting app
+            </div>
+            <div className="text-sm font-medium text-foreground">
+              {clientName || "Unnamed MCP client"}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              This name is provided by the app and is not verified.
+            </p>
           </div>
-          {clientName && <div className="text-sm font-medium text-foreground">{clientName}</div>}
-          <code className="block break-all text-xs text-muted-foreground">
-            {clientId || "(unknown)"}
-          </code>
-          <div className="pt-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            It will be able to
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              It will be able to
+            </div>
+            <ul className="space-y-1 text-sm text-foreground">
+              {(scopes.length ? scopes : ["openid"]).map((s) => (
+                <li key={s} className="flex gap-2">
+                  <span aria-hidden>•</span>
+                  <span>{SCOPE_LABELS[s] ?? humanizeIdentifier(s)}</span>
+                </li>
+              ))}
+            </ul>
           </div>
-          <ul className="space-y-1 text-sm text-foreground">
-            {(scopes.length ? scopes : ["openid"]).map((s) => (
-              <li key={s} className="flex gap-2">
-                <span aria-hidden>•</span>
-                <span>{SCOPE_LABELS[s] ?? s}</span>
-              </li>
-            ))}
-          </ul>
         </div>
 
         {/* Scope of the grant: this token is an MCP credential only. */}
-        <div className="rounded-md border border-border bg-muted/20 p-3 text-xs text-muted-foreground">
-          This access is limited to the{" "}
-          <span className="font-medium text-foreground">MCP server</span>: the client connects as an
-          MCP client and uses your tools through this instance&apos;s{" "}
-          <code className="mx-0.5">/mcp</code> endpoint. It is not a web-app login and can&apos;t
-          make other API calls on your behalf.
+        <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3 text-xs leading-5 text-muted-foreground">
+          <p className="font-medium text-foreground">What this access covers</p>
+          <ul className="list-disc space-y-1 pl-4">
+            <li>Access is limited to this Executor instance&apos;s MCP server.</li>
+            <li>
+              The app can use your Executor tools, but it cannot sign in to the web app or make
+              other API calls for you.
+            </li>
+          </ul>
         </div>
 
-        <p className="text-xs text-muted-foreground">
+        <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs leading-5 text-amber-800 dark:text-amber-200">
           Only allow this if you just started connecting an agent yourself.
         </p>
+
+        <details className="text-xs text-muted-foreground">
+          <summary className="cursor-pointer font-medium hover:text-foreground">
+            Technical details
+          </summary>
+          <div className="mt-2 space-y-1.5">
+            <div>
+              <span className="font-medium text-foreground">Client ID: </span>
+              <code className="break-all font-mono">{clientId || "(unknown)"}</code>
+            </div>
+            <div>
+              <span className="font-medium text-foreground">Requested scopes: </span>
+              <code className="break-all font-mono">
+                {(scopes.length ? scopes : ["openid"]).join(", ")}
+              </code>
+            </div>
+          </div>
+        </details>
 
         {error && <p className="text-sm text-destructive">{error}</p>}
 
