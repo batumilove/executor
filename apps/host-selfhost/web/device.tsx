@@ -98,7 +98,10 @@ export const DevicePage = () => {
           <>
             <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-3 text-left text-xs leading-5 text-muted-foreground">
               <p className="font-medium text-foreground">What approving will do</p>
-              <p>It connects the terminal that requested this code to your Executor account.</p>
+              <p>
+                It gives the terminal that requested this code a token that can act as you and
+                access your Executor account.
+              </p>
               <p>
                 Only continue if you just ran{" "}
                 <code className="font-mono text-foreground">executor login</code> and see the same

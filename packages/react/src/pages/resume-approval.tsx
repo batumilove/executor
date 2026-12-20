@@ -154,9 +154,10 @@ const interactionFromPausedInfo = (paused: PausedExecutionInfo): PausedInteracti
   if (!interaction) return null;
   const message = interaction.message ?? paused.text;
   const args = interaction.args ?? parseArgumentsFromMessage(message);
-  const parsed = parseApprovalMessage(message);
+  const expectedAddress = interaction.address ?? interaction.toolId ?? null;
+  const parsed = parseApprovalMessage(message, expectedAddress);
   const address =
-    [interaction.address, interaction.toolId, parsed.toolAddress].find(
+    [expectedAddress, parsed.toolAddress].find(
       (candidate): candidate is string => typeof candidate === "string" && candidate.length > 0,
     ) ?? null;
   return {
@@ -429,7 +430,7 @@ function PendingRequestDetails({
     return <div className="text-sm text-muted-foreground">No pending request details found.</div>;
   }
 
-  const parsed = parseApprovalMessage(interaction.message);
+  const parsed = parseApprovalMessage(interaction.message, interaction.address);
   // Approval-gate messages ("Approve <tool>?...") are already summarized by the
   // header, banner, and tool section; only tool-authored text belongs here.
   const message = parsed.description ?? "";

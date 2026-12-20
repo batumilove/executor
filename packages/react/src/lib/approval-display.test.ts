@@ -26,6 +26,11 @@ describe("humanizeIdentifier", () => {
     expect(humanizeIdentifier("read:tools")).toBe("Read tools");
   });
 
+  it("does not treat inherited object properties as acronyms", () => {
+    expect(humanizeIdentifier("constructor")).toBe("Constructor");
+    expect(humanizeIdentifier("toString")).toBe("To string");
+  });
+
   it("leaves an already human title alone", () => {
     expect(humanizeIdentifier("")).toBe("");
   });
@@ -67,6 +72,29 @@ describe("parseApprovalMessage", () => {
     expect(parsed.toolAddress).toBeNull();
     expect(parsed.policyPattern).toBeNull();
     expect(parsed.description).toBe("Which account should I use?");
+  });
+
+  it("keeps a custom question that looks like the approval envelope", () => {
+    const parsed = parseApprovalMessage(
+      'Approve this deployment?\n\nArguments:\n{\n  "env": "prod"\n}',
+      "tools.github.org.work.deploy",
+    );
+    expect(parsed.isApproval).toBe(true);
+    expect(parsed.toolAddress).toBeNull();
+    expect(parsed.policyPattern).toBeNull();
+    expect(parsed.description).toBe("Approve this deployment?");
+  });
+
+  it("recognizes the envelope only when it names the expected tool address", () => {
+    const message = 'Approve tools.github.org.work.deploy?\n\nArguments:\n{\n  "env": "prod"\n}';
+    const matching = parseApprovalMessage(message, "tools.github.org.work.deploy");
+    expect(matching.isApproval).toBe(true);
+    expect(matching.toolAddress).toBe("tools.github.org.work.deploy");
+    expect(matching.description).toBeNull();
+
+    const other = parseApprovalMessage(message, "tools.github.org.work.other");
+    expect(other.toolAddress).toBeNull();
+    expect(other.description).toBe("Approve tools.github.org.work.deploy?");
   });
 });
 

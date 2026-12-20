@@ -5,6 +5,7 @@
 
 const ARGUMENTS_MARKER = "\n\nArguments:\n";
 const APPROVAL_MESSAGE = /^Approve (.+?)\?(?: \(matched policy: (.+)\))?$/;
+const TOOL_ADDRESS = /^(?:tools|executor)\.\S+$/;
 
 const ACRONYMS: Record<string, string> = {
   api: "API",
@@ -42,7 +43,8 @@ export const humanizeIdentifier = (value: string): string => {
   return words
     .split(" ")
     .map((word, index) => {
-      const acronym = ACRONYMS[word.toLowerCase()];
+      const key = word.toLowerCase();
+      const acronym = Object.hasOwn(ACRONYMS, key) ? ACRONYMS[key] : undefined;
       if (acronym) return acronym;
       return index === 0 ? word.charAt(0).toUpperCase() + word.slice(1) : word.toLowerCase();
     })
@@ -60,7 +62,10 @@ export type ParsedApprovalMessage = {
   readonly description: string | null;
 };
 
-export const parseApprovalMessage = (message: string): ParsedApprovalMessage => {
+export const parseApprovalMessage = (
+  message: string,
+  expectedToolAddress?: string | null,
+): ParsedApprovalMessage => {
   const markerIndex = message.indexOf(ARGUMENTS_MARKER);
   const summary = (markerIndex === -1 ? message : message.slice(0, markerIndex)).trim();
   const firstLine =
@@ -72,12 +77,18 @@ export const parseApprovalMessage = (message: string): ParsedApprovalMessage => 
   if (match) {
     const toolAddress = match[1]?.trim() ?? "";
     const policyPattern = match[2]?.trim() ?? "";
-    return {
-      isApproval: true,
-      toolAddress: toolAddress.length > 0 ? toolAddress : null,
-      policyPattern: policyPattern.length > 0 ? policyPattern : null,
-      description: null,
-    };
+    const matchesEnvelope =
+      markerIndex !== -1 &&
+      toolAddress.length > 0 &&
+      (expectedToolAddress ? toolAddress === expectedToolAddress : TOOL_ADDRESS.test(toolAddress));
+    if (matchesEnvelope) {
+      return {
+        isApproval: true,
+        toolAddress,
+        policyPattern: policyPattern.length > 0 ? policyPattern : null,
+        description: null,
+      };
+    }
   }
   return {
     isApproval: markerIndex !== -1,
