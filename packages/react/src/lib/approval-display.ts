@@ -68,12 +68,7 @@ export const parseApprovalMessage = (
 ): ParsedApprovalMessage => {
   const markerIndex = message.indexOf(ARGUMENTS_MARKER);
   const summary = (markerIndex === -1 ? message : message.slice(0, markerIndex)).trim();
-  const firstLine =
-    summary
-      .split("\n")
-      .find((line) => line.trim().length > 0)
-      ?.trim() ?? "";
-  const match = APPROVAL_MESSAGE.exec(firstLine);
+  const match = APPROVAL_MESSAGE.exec(summary);
   if (match) {
     const toolAddress = match[1]?.trim() ?? "";
     const policyPattern = match[2]?.trim() ?? "";

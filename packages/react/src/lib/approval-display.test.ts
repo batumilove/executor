@@ -96,6 +96,18 @@ describe("parseApprovalMessage", () => {
     expect(other.toolAddress).toBeNull();
     expect(other.description).toBe("Approve tools.github.org.work.deploy?");
   });
+
+  it("keeps extra summary text after an envelope-looking first line", () => {
+    const parsed = parseApprovalMessage(
+      'Approve tools.github.org.work.deploy?\nThis will restart the production service.\n\nArguments:\n{\n  "env": "prod"\n}',
+      "tools.github.org.work.deploy",
+    );
+    expect(parsed.isApproval).toBe(true);
+    expect(parsed.toolAddress).toBeNull();
+    expect(parsed.description).toBe(
+      "Approve tools.github.org.work.deploy?\nThis will restart the production service.",
+    );
+  });
 });
 
 describe("parseToolAddressDisplay", () => {
