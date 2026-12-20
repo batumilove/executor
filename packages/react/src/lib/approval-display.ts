@@ -143,13 +143,23 @@ const resolveSchemaRef = (schema: JsonSchemaObject, root: JsonSchemaObject): Jso
 };
 
 /** Look up the input-schema property describing one top-level argument. */
-export const propertySchemaFor = (inputSchema: unknown, key: string): JsonSchemaObject | null => {
+export const propertySchemaFor = (
+  inputSchema: unknown,
+  key: string,
+  schemaDefinitions?: unknown,
+): JsonSchemaObject | null => {
   if (!isRecord(inputSchema)) return null;
   const properties = inputSchema.properties;
   if (!isRecord(properties)) return null;
   const property = properties[key];
   if (!isRecord(property)) return null;
-  return resolveSchemaRef(property, inputSchema);
+  if (!isRecord(schemaDefinitions)) return resolveSchemaRef(property, inputSchema);
+  const inlineDefs = isRecord(inputSchema.$defs) ? inputSchema.$defs : {};
+  const root = {
+    ...inputSchema,
+    $defs: { ...schemaDefinitions, ...inlineDefs },
+  };
+  return resolveSchemaRef(property, root);
 };
 
 type SchemaOption = {

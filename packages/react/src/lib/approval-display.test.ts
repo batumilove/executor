@@ -205,6 +205,37 @@ describe("argument schema helpers", () => {
     expect(argumentLabel("account", schema)).toBe("Account");
     expect(argumentDescription(schema)).toBe("Account to use.");
   });
+
+  it("resolves definitions returned separately from the schema", () => {
+    const schema = propertySchemaFor(
+      {
+        type: "object",
+        properties: {
+          state: { $ref: "#/$defs/IssueState" },
+        },
+      },
+      "state",
+      { IssueState: { type: "string", enum: ["open", "closed"] } },
+    );
+    expect(enumValueLabel(schema, "open")).toBe("Open");
+  });
+
+  it("prefers inline definitions over separate ones", () => {
+    const schema = propertySchemaFor(
+      {
+        type: "object",
+        $defs: {
+          IssueState: { type: "string", enum: ["open"], title: "Inline state" },
+        },
+        properties: {
+          state: { $ref: "#/$defs/IssueState" },
+        },
+      },
+      "state",
+      { IssueState: { type: "string", enum: ["closed"], title: "Shared state" } },
+    );
+    expect(argumentLabel("state", schema)).toBe("Inline state");
+  });
 });
 
 describe("prettyJson", () => {

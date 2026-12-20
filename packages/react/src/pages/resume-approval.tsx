@@ -535,6 +535,7 @@ function ApprovalToolDetails({
       <ArgumentsSection
         args={args}
         inputSchema={schema?.inputSchema}
+        schemaDefinitions={schema?.schemaDefinitions}
         showEmpty={showEmptyArguments}
       />
     </>
@@ -582,10 +583,12 @@ function ToolSummary({
 function ArgumentsSection({
   args,
   inputSchema,
+  schemaDefinitions,
   showEmpty,
 }: {
   args: unknown;
   inputSchema: unknown;
+  schemaDefinitions?: unknown;
   showEmpty: boolean;
 }) {
   const entries = isRecord(args) ? Object.entries(args) : null;
@@ -611,7 +614,7 @@ function ArgumentsSection({
                   key={key}
                   name={key}
                   value={value}
-                  propertySchema={propertySchemaFor(inputSchema, key)}
+                  propertySchema={propertySchemaFor(inputSchema, key, schemaDefinitions)}
                 />
               ))}
             </dl>
