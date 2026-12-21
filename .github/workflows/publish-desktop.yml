@@ -68,7 +68,7 @@ jobs:
             platform: mac
             bun-target: bun-darwin-x64
             smoke: false
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             arch: x64
             platform: linux
             bun-target: bun-linux-x64
@@ -117,7 +117,7 @@ jobs:
         with:
           node-version: 24
 
-      # No package/electron caches here on purpose: on Blacksmith's NVMe
+      # No package/electron caches here on purpose: on GitHub-hosted
       # runners a cold `bun install` (8-55s) is as fast as a cache
       # restore + warm install, and bun.lock changes on every release
       # (Version Packages), so each publish would pay the cache-save tail
@@ -283,7 +283,7 @@ jobs:
     # dry_run builds and uploads workflow artifacts but never touches the
     # GitHub release — used to rehearse workflow changes against a real tag.
     if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       # Read Publish Executor run state for the promote gate below.

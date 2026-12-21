@@ -30,7 +30,7 @@ jobs:
   sweep:
     name: Destroy previews for closed PRs
     if: github.repository == 'UsefulSoftwareCo/executor'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 

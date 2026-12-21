@@ -23,7 +23,7 @@ jobs:
   migrate:
     name: Migrate database
     if: github.repository == 'UsefulSoftwareCo/executor'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
     steps:
       - uses: actions/checkout@v4
@@ -71,7 +71,7 @@ jobs:
   deploy-cloud:
     name: Deploy cloud
     if: github.repository == 'UsefulSoftwareCo/executor'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
     needs: migrate
     steps:
@@ -139,7 +139,7 @@ jobs:
   deploy-marketing:
     name: Deploy marketing
     if: github.repository == 'UsefulSoftwareCo/executor'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment: production
     steps:
       - uses: actions/checkout@v4
