@@ -236,9 +236,8 @@ scenario(
             });
             await page.goto(pathWithSearch(approval.approvalUrl), { waitUntil: "load" });
             await pausedExecutionLoaded;
-            await page.getByText("User approval required").waitFor();
-            await page.getByText("Pending request").waitFor();
-            await page.getByText(/Approve executor\.coreTools\.policies\.list\?/).waitFor();
+            await page.getByText("Approve this action?").waitFor();
+            await page.getByText("Policies list").waitFor();
 
             const approve = page.getByRole("button", { name: "Approve" });
             await approve.waitFor();
