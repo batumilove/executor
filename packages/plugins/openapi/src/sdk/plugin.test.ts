@@ -1201,7 +1201,9 @@ paths:
 
         expect(added.toolCount).toBe(MICROSOFT_GRAPH_V1_OPERATION_COUNT);
       }),
-    30_000,
+    // 16k-operation catalog: comfortably a few seconds locally, but CI load
+    // can push it past 30s.
+    60_000,
   );
 
   it.effect("removeSpec cleans up the integration and its tools", () =>

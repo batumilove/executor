@@ -225,6 +225,10 @@ interface RefreshTokenRecord {
 
 const JsonObject = Schema.Record(Schema.String, Schema.Unknown);
 const decodeJsonObject = Schema.decodeUnknownOption(Schema.fromJsonString(JsonObject));
+const InitializeParams = Schema.Struct({
+  protocolVersion: Schema.optional(Schema.String),
+});
+const decodeInitializeParams = Schema.decodeUnknownOption(InitializeParams);
 const TokenResponse = Schema.Struct({
   access_token: Schema.String,
   refresh_token: Schema.optional(Schema.String),
@@ -1108,10 +1112,52 @@ export const serveOAuthTestServer = (
               },
             );
           }
+          // Minimal streamable-HTTP MCP endpoint: answer each JSON-RPC message
+          // with its own id so a real MCP client's handshake and tools/list
+          // complete instead of hanging until discovery's 15s timeout (which
+          // persisted a degraded health verdict on the connection).
+          if (request.method !== "POST") {
+            return HttpServerResponse.empty({ status: 405, headers: { allow: "POST" } });
+          }
+          const message = parseJsonObject(body);
+          if (!message) {
+            return jsonResponse(400, {
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: "Parse error" },
+            });
+          }
+          const method = typeof message.method === "string" ? message.method : null;
+          if (!("id" in message) || method?.startsWith("notifications/")) {
+            return HttpServerResponse.empty({ status: 202 });
+          }
+          const id = message.id;
+          if (method === "initialize") {
+            const params = Option.getOrNull(decodeInitializeParams(message.params ?? {}));
+            return jsonResponse(200, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                protocolVersion: params?.protocolVersion ?? "2025-06-18",
+                capabilities: { tools: {} },
+                serverInfo: { name: "oauth-test-server", version: "1.0.0" },
+              },
+            });
+          }
+          if (method === "tools/list") {
+            return jsonResponse(200, {
+              jsonrpc: "2.0",
+              id,
+              result: { tools: [] },
+            });
+          }
+          if (method === "ping") {
+            return jsonResponse(200, { jsonrpc: "2.0", id, result: {} });
+          }
           return jsonResponse(200, {
             jsonrpc: "2.0",
-            id: 1,
-            result: { protocolVersion: "2025-06-18", capabilities: {} },
+            id,
+            error: { code: -32601, message: "Method not found" },
           });
         }
 
