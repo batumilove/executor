@@ -1,5 +1,13 @@
 # @executor-js/example-docs-sdk-quickstart
 
+## 0.0.21
+
+### Patch Changes
+
+- Updated dependencies [[`97ef83c`](https://github.com/UsefulSoftwareCo/executor/commit/97ef83c67251f0242c8c270815ab91ec8240fb56)]:
+  - @executor-js/plugin-openapi@1.5.18
+  - @executor-js/sdk@1.5.18
+
 ## 0.0.20
 
 ### Patch Changes

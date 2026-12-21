@@ -1,5 +1,17 @@
 # @executor-js/e2e
 
+## 0.0.15
+
+### Patch Changes
+
+- Updated dependencies [[`97ef83c`](https://github.com/UsefulSoftwareCo/executor/commit/97ef83c67251f0242c8c270815ab91ec8240fb56)]:
+  - @executor-js/plugin-openapi@1.5.18
+  - @executor-js/plugin-microsoft@1.5.17
+  - @executor-js/sdk@1.5.18
+  - @executor-js/plugin-graphql@1.5.18
+  - @executor-js/plugin-mcp@1.5.18
+  - @executor-js/api@1.4.38
+
 ## 0.0.14
 
 ### Patch Changes
