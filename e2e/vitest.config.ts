@@ -19,7 +19,7 @@ const project = (name: string, overrides: Record<string, unknown> = {}) => ({
 export default defineConfig({
   test: {
     projects: [
-      ...(process.env.DRIVE_EMULATOR
+      ...(process.env.DRIVE_E2E === "1"
         ? [{ test: { name: "drive", include: ["drive/*.test.ts"], testTimeout: 90000 } }]
         : []),
       // PGlite's socket server is effectively single-connection; parallel test

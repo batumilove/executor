@@ -130,8 +130,10 @@ const post = async (
   url: string,
   fields: Record<string, string | undefined>,
   format: "form" | "json",
+  signal?: AbortSignal,
 ) =>
   fetch(url, {
+    signal,
     method: "POST",
     headers: {
       "content-type": format === "json" ? "application/json" : "application/x-www-form-urlencoded",
@@ -283,6 +285,7 @@ export const pollForDeviceTokens = async (
  * providers that issue refresh tokens reach here (WorkOS, which is form-encoded
  * per RFC 8628); Better Auth's device flow issues no refresh token. */
 export const refreshDeviceTokens = async (input: {
+  readonly signal?: AbortSignal;
   readonly tokenEndpoint: string;
   readonly clientId: string;
   readonly refreshToken: string;
@@ -295,6 +298,7 @@ export const refreshDeviceTokens = async (input: {
       client_id: input.clientId,
     },
     "form",
+    input.signal,
   );
   const body = await readJson(response);
   if (!response.ok) {
