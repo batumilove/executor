@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import { FileSystem, Option, Path, Schema } from "effect";
 import type { PlatformError } from "effect/PlatformError";
@@ -154,10 +155,27 @@ export const upsertCliServerConnectionProfile = (input: {
   readonly name: string;
   readonly connection: ExecutorServerConnectionInput;
   readonly makeDefault: boolean;
+  readonly expectedConnection?: ExecutorServerConnection;
 }): Effect.Effect<CliServerConnectionStore, PlatformError, FileSystem.FileSystem | Path.Path> =>
   Effect.gen(function* () {
     const name = validateCliServerConnectionProfileName(input.name);
     const store = yield* readCliServerConnectionStore();
+    // A refresh may finish after the operator replaced or removed the profile.
+    if (input.expectedConnection) {
+      const current = store.profiles.find((profile) => profile.name === name);
+      if (!current || !isDeepStrictEqual(current.connection, input.expectedConnection))
+        return store;
+      const updated = {
+        ...store,
+        profiles: store.profiles.map((profile) =>
+          profile === current
+            ? { name, connection: normalizeExecutorServerConnection(input.connection) }
+            : profile,
+        ),
+      };
+      yield* writeCliServerConnectionStore(updated);
+      return updated;
+    }
     const connection = normalizeExecutorServerConnection({
       ...input.connection,
       key: input.connection.key ?? `profile:${name}`,

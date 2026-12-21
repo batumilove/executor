@@ -610,6 +610,7 @@ const profileNameFromKey = (key: string): string | null =>
 
 const refreshOAuthConnection = (
   connection: ExecutorServerConnection,
+  deadline?: AbortSignal,
 ): Effect.Effect<ExecutorServerConnection, never, FileSystem.FileSystem | PlatformPath.Path> =>
   Effect.gen(function* () {
     const auth = connection.auth;
@@ -622,7 +623,13 @@ const refreshOAuthConnection = (
     if (!refreshToken || !tokenEndpoint || !clientId) return connection;
 
     const refreshed = yield* Effect.tryPromise({
-      try: () => refreshDeviceTokens({ tokenEndpoint, clientId, refreshToken }),
+      try: (signal) =>
+        refreshDeviceTokens({
+          tokenEndpoint,
+          clientId,
+          refreshToken,
+          signal: deadline ? AbortSignal.any([signal, deadline]) : signal,
+        }),
       catch: toError,
       // On a failed refresh, keep the existing token and let the eventual 401
       // surface, better than blocking the command on a transient hiccup.
@@ -647,6 +654,7 @@ const refreshOAuthConnection = (
       yield* upsertCliServerConnectionProfile({
         name: profileName,
         connection: nextConnection,
+        expectedConnection: connection,
         makeDefault: false,
       }).pipe(Effect.ignore);
     }
@@ -1766,13 +1774,13 @@ const driveDownloadCommand = Command.make(
       let client = yield* makeApiClient(connection);
       // Initial resolution already checked the token.
       let firstRequest = true;
-      const refresh = Effect.gen(function* () {
+      const refresh = Effect.fnUntraced(function* (deadline?: AbortSignal) {
         if (firstRequest) {
           firstRequest = false;
           return;
         }
         if (connection.auth?.kind !== "oauth" || !connection.auth.expiresAt) return;
-        const next = yield* refreshOAuthConnection(connection);
+        const next = yield* refreshOAuthConnection(connection, deadline);
         if (next !== connection) {
           client = yield* makeApiClient(next);
           connection = next;
@@ -1784,7 +1792,7 @@ const driveDownloadCommand = Command.make(
         (args) =>
           Effect.gen(function* () {
             const code = buildInvokeToolCode(tool, args);
-            yield* refresh;
+            yield* refresh();
             const outcome = yield* client.executions.execute({ payload: { code } });
             const denied = new Error("Drive request failed");
             if (outcome.status === "completed") {
@@ -1797,7 +1805,17 @@ const driveDownloadCommand = Command.make(
             const resume = (id: string, action: "accept" | "decline" | "cancel") =>
               Effect.gen(function* () {
                 // Approval can outlast the token used to start this execution.
-                yield* refresh;
+                if (action === "accept") {
+                  yield* refresh();
+                } else if (
+                  connection.auth?.kind === "oauth" &&
+                  connection.auth.expiresAt &&
+                  connection.auth.expiresAt <= Math.floor(Date.now() / 1000)
+                ) {
+                  // Do not delay a stop decision for proactive renewal. If expired,
+                  // bound the attempt and fall back to the last client on timeout.
+                  yield* refresh(AbortSignal.timeout(2000));
+                }
                 return yield* client.executions.resume({
                   params: { executionId: id },
                   payload: { action, content: undefined },
