@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { createEmulator } from "emulate-drive";
 import { makeCliSurface } from "../src/surfaces/cli";
 
 const tool = "drivecheck.org.main.drive.files.get";
@@ -69,14 +69,9 @@ it.live("Drive resumes the denied range and verifies the rest of the batch", () 
     const { token } = JSON.parse(
       readFileSync(join(env.EXECUTOR_DATA_DIR, "server-control/auth.json"), "utf8"),
     );
-    const modulePath = process.env.DRIVE_EMULATOR;
-    if (!modulePath) throw new Error("Run bun run test:drive from e2e");
-    const runtime: typeof import("@executor-js/emulate") = yield* Effect.promise(
-      () => import(/* @vite-ignore */ pathToFileURL(modulePath).href),
-    );
     const options = { service: "google", port: 0, hostname: "127.0.0.1" } as const;
     const google = yield* Effect.acquireRelease(
-      Effect.promise(() => runtime.createEmulator(options)),
+      Effect.promise(() => createEmulator(options)),
       (g) => Effect.promise(() => g.close()),
     );
     const credential = yield* Effect.promise(() =>

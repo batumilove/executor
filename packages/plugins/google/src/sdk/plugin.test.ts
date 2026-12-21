@@ -162,60 +162,63 @@ const DISCOVERY_BODIES: Readonly<Record<string, string>> = {
 
 // A stub HTTP client that serves the canned Discovery document for whichever
 // URL the bundle converter fetches (query params are ignored when matching).
-const mediaRequests: HttpClientRequest.HttpClientRequest[] = [];
-const discoveryHttpClientLayer = Layer.succeed(HttpClient.HttpClient)(
-  HttpClient.make((request: HttpClientRequest.HttpClientRequest) => {
-    const url = new URL(request.url);
-    const key = `${url.origin}${url.pathname}`;
-    if (url.pathname === "/drive/v3/files/empty-status") {
-      return Effect.succeed(
-        HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
-      );
-    }
-    if (url.pathname === "/drive/v3/files/oversize") {
-      return Effect.succeed(
-        HttpClientResponse.fromWeb(request, new Response(new Uint8Array(256 * 1024 + 1))),
-      );
-    }
-    if (url.pathname === "/drive/v3/files/small") {
-      return Effect.succeed(
-        HttpClientResponse.fromWeb(
-          request,
-          new Response(new Uint8Array([0, 254]), {
-            headers: { "content-type": "application/json" },
-          }),
-        ),
-      );
-    }
-    if (url.pathname === "/drive/v3/files/example") {
-      mediaRequests.push(request);
-      return Effect.succeed(
-        HttpClientResponse.fromWeb(
-          request,
-          new Response(new Uint8Array([255, 0, 128]), {
-            status: 206,
-            headers: { "content-type": "text/plain", "content-range": "bytes 1-3/7" },
-          }),
-        ),
-      );
-    }
-    const body = DISCOVERY_BODIES[key];
-    return Effect.succeed(
-      HttpClientResponse.fromWeb(
-        request,
-        body === undefined
-          ? new Response("not found", { status: 404 })
-          : new Response(body, {
-              status: 200,
+const discoveryHttpClientLayer = (mediaRequests: HttpClientRequest.HttpClientRequest[]) =>
+  Layer.succeed(HttpClient.HttpClient)(
+    HttpClient.make((request: HttpClientRequest.HttpClientRequest) => {
+      const url = new URL(request.url);
+      const key = `${url.origin}${url.pathname}`;
+      if (url.pathname === "/drive/v3/files/empty-status") {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
+        );
+      }
+      if (url.pathname === "/drive/v3/files/oversize") {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(request, new Response(new Uint8Array(256 * 1024 + 1))),
+        );
+      }
+      if (url.pathname === "/drive/v3/files/small") {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(new Uint8Array([0, 254]), {
               headers: { "content-type": "application/json" },
             }),
-      ),
-    );
-  }),
-);
+          ),
+        );
+      }
+      if (url.pathname === "/drive/v3/files/example") {
+        mediaRequests.push(request);
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(new Uint8Array([255, 0, 128]), {
+              status: 206,
+              headers: { "content-type": "text/plain", "content-range": "bytes 1-3/7" },
+            }),
+          ),
+        );
+      }
+      const body = DISCOVERY_BODIES[key];
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          body === undefined
+            ? new Response("not found", { status: 404 })
+            : new Response(body, {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+        ),
+      );
+    }),
+  );
 
-const bundlePlugins = () =>
-  [googlePlugin({ httpClientLayer: discoveryHttpClientLayer }), memoryCredentialsPlugin()] as const;
+const bundlePlugins = (mediaRequests: HttpClientRequest.HttpClientRequest[]) =>
+  [
+    googlePlugin({ httpClientLayer: discoveryHttpClientLayer(mediaRequests) }),
+    memoryCredentialsPlugin(),
+  ] as const;
 
 describe("Google bundle add flow", () => {
   it.effect(
@@ -223,7 +226,10 @@ describe("Google bundle add flow", () => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const executor = yield* createExecutor(makeTestConfig({ plugins: bundlePlugins() }));
+          const mediaRequests: HttpClientRequest.HttpClientRequest[] = [];
+          const executor = yield* createExecutor(
+            makeTestConfig({ plugins: bundlePlugins(mediaRequests) }),
+          );
 
           const result = yield* executor.google.addBundle({
             urls: [CALENDAR_URL, GMAIL_URL, DRIVE_URL],
@@ -275,6 +281,7 @@ describe("Google bundle add flow", () => {
               Range: "bytes=1-3",
             },
           );
+          expect(mediaRequests).toHaveLength(1);
           expect(mediaRequests[0].urlParams.params).toContainEqual(["supportsAllDrives", "true"]);
           expect(mediaRequests[0].urlParams.params).toContainEqual(["alt", "media"]);
           expect(mediaRequests[0].headers.range).toBe("bytes=1-3");

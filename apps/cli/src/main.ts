@@ -1760,20 +1760,31 @@ const driveDownloadCommand = Command.make(
       if (!/^[a-zA-Z0-9_.-]+\.files\.get$/.test(tool))
         return yield* Effect.fail(new Error("Expected the Drive files.get tool path"));
       const target = serverTargetFromOptions({ baseUrl, server });
-      const connect = yield* Effect.cached(
-        Effect.gen(function* () {
-          const connection = yield* resolveExecutorServerConnection(target);
-          const client = yield* makeApiClient(connection);
-          return { connection, client };
-        }),
-      );
+      // Resolve the target once, outside per-file error handling. Keep rotated
+      // credentials in memory even if persisting the profile fails.
+      let connection = yield* resolveExecutorServerConnection(target);
+      let client = yield* makeApiClient(connection);
+      // Initial resolution already checked the token.
+      let firstRequest = true;
+      const refresh = Effect.gen(function* () {
+        if (firstRequest) {
+          firstRequest = false;
+          return;
+        }
+        if (connection.auth?.kind !== "oauth" || !connection.auth.expiresAt) return;
+        const next = yield* refreshOAuthConnection(connection);
+        if (next !== connection) {
+          client = yield* makeApiClient(next);
+          connection = next;
+        }
+      });
       const failed = yield* downloadDrive(
         directory,
         approvedIds.split(","),
         (args) =>
           Effect.gen(function* () {
             const code = buildInvokeToolCode(tool, args);
-            const { connection, client } = yield* connect;
+            yield* refresh;
             const outcome = yield* client.executions.execute({ payload: { code } });
             const denied = new Error("Drive request failed");
             if (outcome.status === "completed") {
@@ -1783,11 +1794,16 @@ const driveDownloadCommand = Command.make(
             const executionId = extractExecutionId(outcome.structured);
             const interaction = extractPausedInteraction(outcome.structured);
             if (!executionId) return yield* Effect.fail(denied);
-            const cancel = (id: string) =>
-              client.executions.resume({
-                params: { executionId: id },
-                payload: { action: "cancel", content: undefined },
+            const resume = (id: string, action: "accept" | "decline" | "cancel") =>
+              Effect.gen(function* () {
+                // Approval can outlast the token used to start this execution.
+                yield* refresh;
+                return yield* client.executions.resume({
+                  params: { executionId: id },
+                  payload: { action, content: undefined },
+                });
               });
+            const cancel = (id: string) => resume(id, "cancel");
             if (
               !process.stdin.isTTY ||
               interaction?.kind !== "form" ||
@@ -1799,11 +1815,17 @@ const driveDownloadCommand = Command.make(
               return yield* Effect.fail(denied);
             }
             const answer = yield* Effect.tryPromise({
-              try: async () => {
-                const prompt = createInterface({ input: process.stdin, output: process.stderr });
+              try: async (signal) => {
+                // Leave Ctrl+C handling to the terminal and Effect runtime.
+                const prompt = createInterface({
+                  input: process.stdin,
+                  output: process.stderr,
+                  terminal: false,
+                });
                 try {
                   return await prompt.question(
                     `Approve once on ${connection.origin}: ${tool} ${args.fileId} ${args.Range ?? "metadata"}? Type yes to approve: `,
+                    { signal },
                   );
                 } finally {
                   prompt.close();
@@ -1811,10 +1833,7 @@ const driveDownloadCommand = Command.make(
               },
               catch: () => denied,
             }).pipe(Effect.onError(() => cancel(executionId).pipe(Effect.ignore)));
-            const response = yield* client.executions.resume({
-              params: { executionId },
-              payload: { action: answer === "yes" ? "accept" : "decline", content: undefined },
-            });
+            const response = yield* resume(executionId, answer === "yes" ? "accept" : "decline");
             if (response.status === "paused") {
               const next = extractExecutionId(response.structured);
               if (next) yield* cancel(next);

@@ -1,0 +1,66 @@
+diff --git a/dist/dist-UONEE7KN.js b/dist/dist-UONEE7KN.js
+--- a/dist/dist-UONEE7KN.js
++++ b/dist/dist-UONEE7KN.js
+@@ -1835,7 +1835,17 @@
+   }) ?? item;
+ }
+ function formatDriveItemResource(item, fields) {
++  const requestedFields = parseDriveFields(fields);
++  const all = fields?.trim() === "*";
++  const checksum = (name, algorithm) =>
++    item.data !== null &&
++    !item.mime_type.startsWith("application/vnd.google-apps.") &&
++    (all || requestedFields?.includes(name))
++      ? createHash(algorithm).update(item.data, "base64url").digest("hex")
++      : undefined;
+   const resource = {
++    md5Checksum: checksum("md5Checksum", "md5"),
++    sha256Checksum: checksum("sha256Checksum", "sha256"),
+     kind: "drive#file",
+     id: item.google_id,
+     name: item.name,
+@@ -1847,8 +1857,7 @@
+     size: item.size != null ? String(item.size) : void 0,
+     trashed: item.trashed || void 0
+   };
+-  const requestedFields = parseDriveFields(fields);
+-  const fieldNames = requestedFields ?? ["kind", "id", "name", "mimeType"];
++  const fieldNames = all ? Object.keys(resource) : (requestedFields ?? ["kind", "id", "name", "mimeType"]);
+   return Object.fromEntries(
+     fieldNames.filter((field) => Object.prototype.hasOwnProperty.call(resource, field)).map((field) => [field, resource[field]])
+   );
+@@ -2370,12 +2379,28 @@
+     }
+     const url = new URL(c.req.url);
+     if (url.searchParams.get("alt") === "media") {
+-      return new Response(item.data ? Buffer.from(item.data, "base64url") : Buffer.alloc(0), {
+-        status: 200,
+-        headers: {
+-          "Content-Type": item.mime_type
+-        }
+-      });
++      const bytes = Buffer.from(item.data ?? "", "base64url");
++      const range = c.req.header("Range");
++      const headers = new Headers({ "Content-Type": item.mime_type, "Accept-Ranges": "bytes" });
++      if (range === undefined) {
++        headers.set("Content-Length", String(bytes.length));
++        return new Response(bytes, { headers });
++      }
++      const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
++      const start = match?.[1] ? Number(match[1]) : Math.max(0, bytes.length - Number(match?.[2]));
++      const end = match?.[1] && match[2] ? Math.min(Number(match[2]), bytes.length - 1) : bytes.length - 1;
++      if (!match || start > end) {
++        return new Response(null, {
++          status: 416,
++          headers: {
++            "Accept-Ranges": "bytes",
++            "Content-Range": `bytes */${bytes.length}`,
++          },
++        });
++      }
++      headers.set("Content-Range", `bytes ${start}-${end}/${bytes.length}`);
++      headers.set("Content-Length", String(end - start + 1));
++      return new Response(bytes.subarray(start, end + 1), { status: 206, headers });
+     }
+     return c.json(formatDriveItemResource(item, url.searchParams.get("fields")));
+   });

@@ -28,13 +28,13 @@ Executor's execution API serializes JSON, including a text preview truncated at 
 
 ## Reproduce the interrupted transfer
 
-On macOS or Linux, use Git, Node 24, pnpm 11.2.2 and Bun 1.3.11. From a fresh Executor checkout run the following commands.
+On macOS or Linux, use Node 24 and Bun 1.3.11. From a fresh Executor checkout run the following commands.
 
 ```sh
 bun run bootstrap
 bun run --cwd e2e test:drive
 ```
 
-The test builds the [pinned emulator fork](https://github.com/batumilove/emulate/commit/011f49f97a5e92ba93e09996c9b65e460886ee27) in a temporary directory. Network access is needed for GitHub and package downloads. The test uses a reduced snapshot of the [Drive v3 discovery document](https://www.googleapis.com/discovery/v1/apis/drive/v3/rest), revision 20261214. All file operations use synthetic data on loopback. No Google account or existing Executor profile is needed.
+Bun installs the published `@executor-js/emulate@0.17.9` as `emulate-drive` for this scenario only. The lockfile pins the package and Bun applies [the Drive patch](../../../patches/emulate-drive.patch) adapted from [the reviewed emulator change](https://github.com/batumilove/emulate/commit/011f49f97a5e92ba93e09996c9b65e460886ee27). Remove the patch when the published package supports both checksums and byte ranges. After installation the scenario needs no GitHub checkout, emulator build or live Google access. The test uses a reduced snapshot of the [Drive v3 discovery document](https://www.googleapis.com/discovery/v1/apis/drive/v3/rest), revision 20261214. All file operations use synthetic data on loopback. No Google account or existing Executor profile is needed.
 
 The first CLI session declines the second range and verifies a smaller file. The next session resumes at byte 262144, checks the existing output and downloads an empty blob. The test checks the wire ledger, final bytes, checksums, permissions and log redaction. Play the two terminal recordings with `asciinema play e2e/runs/drive-originals/interruption.cast` and `asciinema play e2e/runs/drive-originals/resume.cast`, or download the drive-originals artifact from CI. Shared drive membership and Google's live permission decisions remain outside this test.
