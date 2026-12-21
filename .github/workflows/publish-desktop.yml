@@ -62,11 +62,6 @@ jobs:
     # on a bun install that errored without exiting, holding v1.5.8 pending).
     timeout-minutes: 45
 
-    env:
-      # Job-level so the staging step's `if` can see it; missing secrets
-      # arrive as empty strings, which the `if` treats as unset.
-      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -128,8 +123,15 @@ jobs:
         working-directory: apps/desktop
 
       - name: Stage Apple API key (mac signing + notarization)
-        if: matrix.platform == 'mac' && env.APPLE_API_KEY != ''
+        if: matrix.platform == 'mac'
+        env:
+          # Scoped to this step so the raw key never reaches dependency
+          # install, smoke tests, or non-macOS legs.
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
         run: |
+          if [ -z "${APPLE_API_KEY:-}" ]; then
+            exit 0
+          fi
           mkdir -p "${RUNNER_TEMP}/private_keys"
           printf '%s' "$APPLE_API_KEY" > "${RUNNER_TEMP}/private_keys/AuthKey.p8"
           echo "APPLE_API_KEY_PATH=${RUNNER_TEMP}/private_keys/AuthKey.p8" >> "$GITHUB_ENV"
