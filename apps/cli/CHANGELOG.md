@@ -1,5 +1,35 @@
 # executor
 
+## 1.5.18
+
+### Patch Changes
+
+- [#1093](https://github.com/UsefulSoftwareCo/executor/pull/1093) [`bc24d1a`](https://github.com/UsefulSoftwareCo/executor/commit/bc24d1a4924ed8b3f09d64c639b0fe7fe02ed53d) Thanks [@RhysSullivan](https://github.com/RhysSullivan)! - `connections.create` now accepts no-auth connections (the `none` template with
+  no credential), which previously failed validation with "Expected exactly one
+  provider credential origin". Agents can wire up public, no-auth integrations
+  (public MCP servers, public REST APIs) programmatically instead of bouncing
+  through the web UI. Templates that take a credential still require exactly one.
+
+- [`97ef83c`](https://github.com/UsefulSoftwareCo/executor/commit/97ef83c67251f0242c8c270815ab91ec8240fb56) Thanks [@batumilove](https://github.com/batumilove)! - Download original Google Drive blobs in bounded byte ranges with the drive-download command. Resume interrupted batches and verify checksums before publishing local files.
+
+- [`92e8957`](https://github.com/UsefulSoftwareCo/executor/commit/92e89576d06fa2850a0aec0b4f0d770d178e1f4c) Thanks [@batumilove](https://github.com/batumilove)! - Browser approval pages now read like plain language instead of raw protocol
+  payloads. The paused-action page names the tool being run, explains why a
+  policy stopped it, shows its arguments as labeled values, and keeps the raw
+  tool address, policy pattern, and JSON behind a Technical details disclosure.
+  The MCP OAuth consent and CLI device-login screens explain what allowing access
+  will do, mark the self-reported client name as unverified, and tuck the client
+  ID and requested scopes into the same disclosure.
+
+- [#1093](https://github.com/UsefulSoftwareCo/executor/pull/1093) [`bc24d1a`](https://github.com/UsefulSoftwareCo/executor/commit/bc24d1a4924ed8b3f09d64c639b0fe7fe02ed53d) Thanks [@RhysSullivan](https://github.com/RhysSullivan)! - OpenAPI tools that return a file now spell out how to emit it directly in the
+  tool's description, so an agent sees the `emit(result.data)` contract before its
+  first call instead of only discovering it after a failed attempt or by reading
+  `describe.tool`. Non-file tools are unchanged.
+- Updated dependencies []:
+  - @executor-js/local@1.4.4
+  - @executor-js/sdk@1.5.18
+  - @executor-js/runtime-quickjs@1.5.18
+  - @executor-js/api@1.4.38
+
 ## 1.5.17
 
 ### Patch Changes
