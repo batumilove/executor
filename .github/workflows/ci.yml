@@ -173,17 +173,17 @@ jobs:
     name: Test
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    # Run eight independent packages at once and cap each Vitest process at two
-    # workers. This uses all 16 vCPUs without every nested runner seeing the
-    # whole machine and oversubscribing it.
+    timeout-minutes: 30
+    # GitHub-hosted ubuntu-24.04 has 4 vCPUs: run four independent packages at
+    # once with one Vitest worker each so the suite does not oversubscribe the
+    # runner and trip default 5s test timeouts.
     env:
       TURBO_API: ${{ vars.TURBO_API }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
-      TURBO_TEST_CONCURRENCY: 8
-      VITEST_MAX_WORKERS: 2
+      TURBO_TEST_CONCURRENCY: 4
+      VITEST_MAX_WORKERS: 1
     steps:
       - uses: actions/checkout@v4
 

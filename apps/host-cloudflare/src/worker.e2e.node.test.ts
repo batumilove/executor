@@ -638,6 +638,8 @@ describe("cloudflare host configuration errors", () => {
     await worker?.stop();
   });
 
+  // First fetch into a freshly booted workerd can exceed vitest's 5s default on
+  // a loaded CI runner.
   it("returns an actionable response when Cloudflare Access is not configured", async () => {
     for (const path of ["/api/account/me", "/mcp"]) {
       const response = await worker.fetch(path);
@@ -648,7 +650,5 @@ describe("cloudflare host configuration errors", () => {
         "Cloudflare Access is not configured. Set ACCESS_TEAM_DOMAIN and ACCESS_AUD before serving requests.\n",
       );
     }
-  }, // First fetch into a freshly booted workerd can exceed vitest's 5s default
-  // on a loaded CI runner.
-  30_000);
+  }, 30_000);
 });
