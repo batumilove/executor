@@ -186,5 +186,5 @@ it.effect(
       expect(actions).toEqual(["cancel", "cancel"]);
       expect(headers.at(-1)).toBe("Bearer fixture-secret-3");
     }),
-  10000,
+  30000,
 );

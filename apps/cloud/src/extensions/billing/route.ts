@@ -1,20 +1,65 @@
 import { env } from "cloudflare:workers";
-import { Cause, Effect } from "effect";
+import { Effect } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import { autumnHandler } from "autumn-js/backend";
 
 import { WorkOSClient } from "../../auth/workos";
+import { frozenWriteResponse } from "../../org/move-to-v2";
 import { ORG_SELECTOR_HEADER, authorizeOrganizationSelector } from "../../auth/organization";
-import { HttpResponseError, isServerError, toErrorServerResponse } from "../../api/error-response";
+import {
+  HttpResponseError,
+  isServerError,
+  toErrorServerResponseEffect,
+} from "../../api/error-response";
 
 type BillingSession = {
   readonly userId: string;
-  readonly organizationId?: string | null;
+};
+
+const ATTACH_PATH = "/api/billing/attach";
+
+/** The billing routes that only read, served while an organization moves. */
+export const BILLING_READ_PATHS: ReadonlySet<string> = new Set(
+  [
+    "getOrCreateCustomer",
+    "getEntity",
+    "listPlans",
+    "listEvents",
+    "aggregateEvents",
+    "previewAttach",
+    "previewMultiAttach",
+    "previewUpdateSubscription",
+  ].map((route) => `/api/billing/${route}`),
+);
+
+// Stripe Checkout hides the VAT / tax ID field unless the session asks for it.
+// Autumn always passes an existing Stripe customer, and Stripe then requires
+// `customer_update.name = "auto"` so it can save the business name. Set on the
+// server so every checkout gets it, whatever the client sends.
+export const CHECKOUT_TAX_ID_PARAMS = {
+  tax_id_collection: { enabled: true },
+  billing_address_collection: "required",
+  customer_update: { name: "auto", address: "auto" },
+} as const;
+
+export const withCheckoutTaxIdCollection = (pathname: string, body: unknown): unknown => {
+  if (pathname !== ATTACH_PATH || typeof body !== "object" || body === null) return body;
+  const { checkoutSessionParams, ...rest } = body as {
+    readonly checkoutSessionParams?: Record<string, unknown>;
+  };
+  return {
+    ...rest,
+    checkoutSessionParams: { ...checkoutSessionParams, ...CHECKOUT_TAX_ID_PARAMS },
+  };
 };
 
 export const resolveBillingOrganization = (request: Request, session: BillingSession) =>
   Effect.gen(function* () {
-    const selector = request.headers.get(ORG_SELECTOR_HEADER) ?? session.organizationId;
+    // FAIL CLOSED: no header, no org. The AutumnProvider always sends the
+    // URL-scoped header (see __root.tsx billingHeaders); the sealed cookie's
+    // org is a browser-global that can name a DIFFERENT org for a multi-org
+    // user (see workos-auth-provider.resolveSessionPrincipal).
+    const selector = request.headers.get(ORG_SELECTOR_HEADER);
     if (!selector) {
       return yield* new HttpResponseError({
         status: 401,
@@ -59,6 +104,16 @@ const handler = Effect.gen(function* () {
   const org = yield* resolveBillingOrganization(webRequest, session);
 
   const url = new URL(webRequest.url);
+
+  // Billing's freeze (see `../../org/move-to-v2`): a plan change, checkout,
+  // payment setup, portal session or referral for an organization moving to
+  // v2 could be charged twice or lost, so everything but the reads the
+  // billing pages make is refused. A route added later is refused until it
+  // is listed here.
+  if (!BILLING_READ_PATHS.has(url.pathname)) {
+    const refused = yield* frozenWriteResponse(org.id);
+    if (refused) return refused;
+  }
   const body =
     request.method !== "GET" && request.method !== "HEAD"
       ? yield* Effect.mapError(
@@ -77,7 +132,7 @@ const handler = Effect.gen(function* () {
       request: {
         url: url.pathname,
         method: request.method,
-        body,
+        body: withCheckoutTaxIdCollection(url.pathname, body),
       },
       customerId: org.id,
       customerData: {
@@ -86,14 +141,18 @@ const handler = Effect.gen(function* () {
       },
       clientOptions: {
         secretKey: env.AUTUMN_SECRET_KEY ?? "",
-        ...(env.AUTUMN_API_URL ? { serverURL: env.AUTUMN_API_URL } : {}),
+        // autumn-js's handler reads `baseURL` to override the Autumn endpoint
+        // (not `serverURL`, which it silently ignores). Without this, a non-prod
+        // AUTUMN_API_URL (the e2e emulator, a self-hosted Autumn) is dropped and
+        // every billing request goes to production Autumn and 401s.
+        ...(env.AUTUMN_API_URL ? { baseURL: env.AUTUMN_API_URL } : {}),
       },
       pathPrefix: "/api/billing",
     }),
   );
 
   if (statusCode >= 400) {
-    console.error("[autumn] upstream error:", statusCode, response);
+    console.error("[autumn] upstream error", { status: statusCode });
     return yield* new HttpResponseError({
       status: statusCode,
       code: "billing_request_failed",
@@ -105,9 +164,9 @@ const handler = Effect.gen(function* () {
 }).pipe(
   Effect.catchCause((err) => {
     if (isServerError(err)) {
-      console.error("[autumn] request failed:", Cause.pretty(err));
+      console.error("[autumn] request failed", { status: 500 });
     }
-    return Effect.succeed(toErrorServerResponse(err));
+    return toErrorServerResponseEffect(err);
   }),
 );
 

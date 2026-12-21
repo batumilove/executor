@@ -17,8 +17,11 @@ import { ApiKeyService } from "../auth/api-keys";
 import { BEARER_PREFIX } from "../auth/bearer";
 import { authorizeOrganization } from "../auth/organization";
 import { UserStoreService, makeUserStoreLayer } from "../auth/context";
+import { makeMemberDirectoryLayer } from "../auth/member-directory";
+import { makeWorkOsMirrorLayer } from "../auth/workos-mirror";
 import { CoreSharedServices } from "../auth/workos";
 import { makeDbLayer } from "../db/db";
+import { readMovedToV2, type MovedToV2 } from "./moved-to-v2";
 import { bearerChallenge } from "./responses";
 import { McpJwtVerificationError, verifyWorkOSMcpAccessToken, type VerifiedToken } from "./jwt";
 
@@ -50,6 +53,7 @@ const MCP_PATH = "/mcp";
 export const PROTECTED_RESOURCE_METADATA_PATH = "/.well-known/oauth-protected-resource/mcp";
 export const PROTECTED_RESOURCE_METADATA_URL = `${RESOURCE_ORIGIN}${PROTECTED_RESOURCE_METADATA_PATH}`;
 export const RESOURCE_URL = `${RESOURCE_ORIGIN}${MCP_PATH}`;
+const TOOLKIT_SEGMENT = "/toolkits/";
 
 // ---------------------------------------------------------------------------
 // Org-scoped MCP (the URL pins an org: `/org_xxx/mcp`)
@@ -59,7 +63,7 @@ export const RESOURCE_URL = `${RESOURCE_ORIGIN}${MCP_PATH}`;
 // the token's `org_id` claim. start.ts / the test worker rewrite `/org_xxx/mcp`
 // (and the org-scoped discovery doc) to the bare path the shared envelope routes
 // and stash the URL-pinned org in this INTERNAL header; the provider reads it
-// back. The org is re-checked against live WorkOS membership per request
+// back. The org is re-checked against the local membership mirror per request
 // (`McpOrganizationAuth.authorize`), so the header — like the URL it came from —
 // is a SELECTOR, not a trust boundary.
 export const MCP_ORGANIZATION_HEADER = "x-executor-mcp-organization";
@@ -68,17 +72,39 @@ export const MCP_ORGANIZATION_HEADER = "x-executor-mcp-organization";
 export const mcpOrganizationFromRequest = (request: Request): string | null =>
   request.headers.get(MCP_ORGANIZATION_HEADER);
 
+/** The toolkit slug selected by `/mcp/toolkits/:slug` or its metadata doc. */
+export const toolkitSlugFromRequest = (request: Request): string | null => {
+  const pathname = new URL(request.url).pathname;
+  const index = pathname.indexOf(TOOLKIT_SEGMENT);
+  if (index < 0) return null;
+  const slug = pathname.slice(index + TOOLKIT_SEGMENT.length).split("/", 1)[0];
+  return slug && slug.length > 0 ? slug : null;
+};
+
+const toolkitMcpPath = (toolkitSlug: string | null): string =>
+  toolkitSlug ? `${MCP_PATH}/toolkits/${toolkitSlug}` : MCP_PATH;
+
 /** The MCP resource URL for an org selector (`…/acme/mcp` slug or legacy
  *  `…/org_xxx/mcp` id — echoed verbatim so it matches the URL the client
  *  used), or the bare resource. */
-export const resourceUrlFor = (organizationSelector: string | null): string =>
-  organizationSelector ? `${RESOURCE_ORIGIN}/${organizationSelector}${MCP_PATH}` : RESOURCE_URL;
+export const resourceUrlFor = (
+  organizationSelector: string | null,
+  toolkitSlug: string | null = null,
+): string =>
+  organizationSelector
+    ? `${RESOURCE_ORIGIN}/${organizationSelector}${toolkitMcpPath(toolkitSlug)}`
+    : `${RESOURCE_ORIGIN}${toolkitMcpPath(toolkitSlug)}`;
 
 /** The protected-resource-metadata URL for an org selector, or the bare one. */
-export const protectedResourceMetadataUrlFor = (organizationSelector: string | null): string =>
-  organizationSelector
-    ? `${RESOURCE_ORIGIN}/.well-known/oauth-protected-resource/${organizationSelector}/mcp`
-    : PROTECTED_RESOURCE_METADATA_URL;
+export const protectedResourceMetadataUrlFor = (
+  organizationSelector: string | null,
+  toolkitSlug: string | null = null,
+): string => {
+  const toolkitSuffix = toolkitSlug ? `/toolkits/${toolkitSlug}` : "";
+  return organizationSelector
+    ? `${RESOURCE_ORIGIN}/.well-known/oauth-protected-resource/${organizationSelector}/mcp${toolkitSuffix}`
+    : `${PROTECTED_RESOURCE_METADATA_URL}${toolkitSuffix}`;
+};
 
 type McpUnauthorizedReason = "missing_bearer" | "invalid_token";
 
@@ -117,10 +143,11 @@ export const mcpUnauthorized = (
 export const bearerChallengeFor = (
   result: McpUnauthorizedResult,
   organizationId: string | null = null,
+  toolkitSlug: string | null = null,
 ): string =>
   bearerChallenge(
     { reason: result.reason, description: result.description },
-    protectedResourceMetadataUrlFor(organizationId),
+    protectedResourceMetadataUrlFor(organizationId, toolkitSlug),
   );
 
 // ---------------------------------------------------------------------------
@@ -136,19 +163,35 @@ export class McpAuth extends Context.Service<
   }
 >()("@executor-js/cloud/McpAuth") {}
 
+/**
+ * The organization an MCP request was authorized against. The full record, not
+ * just its id: the same request later needs the org's display name and slug to
+ * open a session, and re-reading the row for them (from the session Durable
+ * Object, on a fresh database connection) is a redundant failure point on a
+ * request that already has the answer.
+ */
+export type AuthorizedMcpOrganization = {
+  readonly id: string;
+  readonly name: string;
+  readonly slug?: string;
+  readonly memberRole: "admin" | "member";
+  /** Set when the org's MCP traffic is forwarded to Executor v2. */
+  readonly movedToV2?: MovedToV2;
+};
+
 export class McpOrganizationAuth extends Context.Service<
   McpOrganizationAuth,
   {
     /**
      * Authorize `accountId` against an org SELECTOR — a WorkOS org id
      * (`org_…`, from the token or a legacy URL) or the org's URL slug (the
-     * form the install card prints). Returns the resolved org id when the
+     * form the install card prints). Returns the resolved organization when the
      * caller holds an active membership, `null` otherwise.
      */
     readonly authorize: (
       accountId: string,
       organizationSelector: string,
-    ) => Effect.Effect<string | null, unknown>;
+    ) => Effect.Effect<AuthorizedMcpOrganization | null, unknown>;
   }
 >()("@executor-js/cloud/McpOrganizationAuth") {}
 
@@ -163,36 +206,63 @@ const verifyJwt = (token: string) =>
 // `DbService.Live` would open its postgres socket on the first request and
 // illegally reuse it on later ones ("Cannot perform I/O on behalf of a
 // different request"), failing the org lookup on every follow-up — the
-// "connected · tools fetch failed" symptom. A fresh DB + UserStore layer per
-// call gives each request its own request-scoped socket. `CoreSharedServices`
-// (WorkOS, no per-request socket) stays shared.
+// "connected · tools fetch failed" symptom. A fresh DB + UserStore +
+// MemberDirectory + WorkOsMirror layer per call gives each request its own
+// request-scoped socket. `CoreSharedServices` (WorkOS, no per-request socket) stays shared.
 const makeMcpOrganizationAuthServices = () => {
   const dbLive = makeDbLayer();
   const userStoreLive = makeUserStoreLayer().pipe(Layer.provide(dbLive));
-  return Layer.mergeAll(dbLive, userStoreLive, CoreSharedServices);
+  const memberDirectoryLive = makeMemberDirectoryLayer().pipe(Layer.provide(dbLive));
+  const workOsMirrorLive = makeWorkOsMirrorLayer().pipe(Layer.provide(dbLive));
+  return Layer.mergeAll(
+    dbLive,
+    userStoreLive,
+    memberDirectoryLive,
+    workOsMirrorLive,
+    CoreSharedServices,
+  );
 };
 
 // A URL slug resolves through the mirror to its org id before the membership
 // check; an unknown slug authorizes nothing. Ids pass straight through —
-// `authorizeOrganization` verifies live WorkOS membership either way.
+// `authorizeOrganization` verifies membership against the mirror either way.
 const resolveOrgSelector = (selector: string) =>
   selector.startsWith("org_")
     ? Effect.succeed(selector)
     : Effect.gen(function* () {
         const users = yield* UserStoreService;
-        const org = yield* users.use((s) => s.getOrganizationBySlug(selector));
+        const org = yield* users.use("getOrganizationBySlug", (s) =>
+          s.getOrganizationBySlug(selector),
+        );
         return org?.id ?? null;
       });
+
+// The moved-to-v2 flag is read in the same step as the membership check, as a
+// second query issued alongside it on the same connection, so it adds no
+// sequential round trip. A failed read fails the whole authorization, which the
+// provider renders as the retryable "unavailable" outcome: an org that might be
+// moved is never served from v1 on a guess.
+const authorizeWithMovedFlag = (accountId: string, organizationId: string) =>
+  Effect.gen(function* () {
+    const [org, movedToV2] = yield* Effect.all(
+      [authorizeOrganization(accountId, organizationId), readMovedToV2(organizationId)],
+      { concurrency: "unbounded" },
+    );
+    if (!org) return null;
+    return {
+      id: org.id,
+      name: org.name,
+      slug: org.slug,
+      memberRole: org.memberRole,
+      ...(movedToV2 ? { movedToV2 } : {}),
+    } satisfies AuthorizedMcpOrganization;
+  });
 
 export const McpOrganizationAuthLive = Layer.succeed(McpOrganizationAuth)({
   authorize: (accountId, organizationSelector) =>
     resolveOrgSelector(organizationSelector).pipe(
       Effect.flatMap((organizationId) =>
-        organizationId
-          ? authorizeOrganization(accountId, organizationId).pipe(
-              Effect.map((org) => (org ? org.id : null)),
-            )
-          : Effect.succeed(null),
+        organizationId ? authorizeWithMovedFlag(accountId, organizationId) : Effect.succeed(null),
       ),
       Effect.provide(makeMcpOrganizationAuthServices()),
     ),
@@ -222,6 +292,17 @@ export const McpAuthLive = Layer.effect(
           "mcp.auth.invalid_reason": "api_key",
         });
         return mcpUnauthorized("invalid_token", "The API key is invalid");
+      }
+
+      // An ORG-level key resolves to the read-only platform view and has no
+      // acting member. Every MCP session binds to one subject, so there is
+      // nothing honest to bind here — reject rather than invent a subject.
+      if (principal.scope === "org" || principal.accountId == null) {
+        yield* Effect.annotateCurrentSpan({
+          "mcp.auth.outcome": "invalid",
+          "mcp.auth.invalid_reason": "org_api_key",
+        });
+        return mcpUnauthorized("invalid_token", "Organization API keys cannot open an MCP session");
       }
 
       yield* Effect.annotateCurrentSpan({
@@ -256,7 +337,9 @@ export const McpAuthLive = Layer.effect(
       if (!verified) return mcpUnauthorized("invalid_token", "The access token is invalid");
       if (Predicate.isTagged(verified, "Unauthorized")) return verified;
       if (!verified.accountId) {
-        yield* Effect.annotateCurrentSpan({ "mcp.auth.outcome": "missing_subject" });
+        yield* Effect.annotateCurrentSpan({
+          "mcp.auth.outcome": "missing_subject",
+        });
         return mcpUnauthorized("invalid_token", "The access token is invalid");
       }
       yield* Effect.annotateCurrentSpan({
@@ -271,7 +354,9 @@ export const McpAuthLive = Layer.effect(
       verifyBearer: Effect.fn("mcp.auth.verify_bearer")(function* (request) {
         const authHeader = request.headers.get("authorization");
         if (!authHeader?.startsWith(BEARER_PREFIX)) {
-          yield* Effect.annotateCurrentSpan({ "mcp.auth.outcome": "missing_bearer" });
+          yield* Effect.annotateCurrentSpan({
+            "mcp.auth.outcome": "missing_bearer",
+          });
           return mcpUnauthorized("missing_bearer");
         }
         const token = authHeader.slice(BEARER_PREFIX.length).trim();

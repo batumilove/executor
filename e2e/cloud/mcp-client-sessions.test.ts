@@ -18,6 +18,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { scenario } from "../src/scenario";
 import { Api, Mcp, Target } from "../src/services";
 import type { Identity } from "../src/target";
+import {
+  configuredMcpPausedSessionIdleTimeoutMs,
+  configuredMcpSessionTimeoutMs,
+} from "../setup/mcp-session-timeouts";
 
 const coreApi = composePluginApi([] as const);
 
@@ -133,6 +137,45 @@ scenario(
   }),
 );
 
+const IDLE_RUNTIME_DISPOSE_BUFFER_MS = 2_000;
+const IDLE_RUNTIME_DISPOSE_GAP_MS =
+  configuredMcpSessionTimeoutMs() + IDLE_RUNTIME_DISPOSE_BUFFER_MS;
+const IDLE_RUNTIME_DISPOSE_SCENARIO_TIMEOUT_MS = IDLE_RUNTIME_DISPOSE_GAP_MS + 120_000;
+
+scenario(
+  "MCP sessions · a resumed session after idle runtime disposal restores cleanly",
+  { timeout: IDLE_RUNTIME_DISPOSE_SCENARIO_TIMEOUT_MS },
+  Effect.gen(function* () {
+    const target = yield* Target;
+    const mcp = yield* Mcp;
+    const identity = yield* target.newIdentity();
+    const bearer = yield* mcp.mintBearer(emailOf(identity));
+
+    const first = yield* Effect.promise(() => connectClient(target.mcpUrl, bearer));
+    const sessionId = first.transport.sessionId;
+    expect(sessionId, "the client got a session id").toEqual(expect.any(String));
+    if (sessionId === undefined) return yield* Effect.die("missing session id");
+
+    const before = yield* Effect.promise(() =>
+      first.client.callTool({ name: "execute", arguments: { code: 'return "before-idle";' } }),
+    ).pipe(Effect.ensuring(closeQuietly(first)));
+    expect(before.isError, "the pre-idle call succeeds").not.toBe(true);
+    expect(textOf(before), "the pre-idle call returns results").toContain("before-idle");
+
+    yield* Effect.sleep(IDLE_RUNTIME_DISPOSE_GAP_MS);
+
+    const second = yield* Effect.promise(() => connectClient(target.mcpUrl, bearer, sessionId));
+    yield* Effect.gen(function* () {
+      expect(second.transport.sessionId, "the session id is preserved").toBe(sessionId);
+      const after = yield* Effect.promise(() =>
+        second.client.callTool({ name: "execute", arguments: { code: 'return "after-idle";' } }),
+      );
+      expect(after.isError, "the post-idle call succeeds").not.toBe(true);
+      expect(textOf(after), "the post-idle call returns results").toContain("after-idle");
+    }).pipe(Effect.ensuring(closeQuietly(second)));
+  }),
+);
+
 scenario(
   "MCP sessions · an unknown session id fails fast with a clean error, not a hang",
   {},
@@ -216,17 +259,19 @@ return JSON.stringify(result);
 const executionIdOf = (text: string): string | undefined =>
   /\bexecutionId:\s*(\S+)/.exec(text)?.[1];
 
-// The session DO tears its runtime down after 5 minutes without a request
-// (SESSION_TIMEOUT_MS in McpSessionDOBase) and rebuilds it from storage on
-// the next one — the same engine-state wipe a workerd eviction or a deploy
-// causes. Paused approvals deliberately do NOT survive this (durable pause
-// state is out of scope); the contract is that an expired pause fails with
-// recovery guidance and the session keeps working.
-const IDLE_TEARDOWN_GAP = "6 minutes";
+const IDLE_TEARDOWN_BUFFER_MS = 2_000;
+const IDLE_TEARDOWN_GAP_MS = configuredMcpPausedSessionIdleTimeoutMs() + IDLE_TEARDOWN_BUFFER_MS;
+const IDLE_TEARDOWN_SCENARIO_TIMEOUT_MS = IDLE_TEARDOWN_GAP_MS + 120_000;
+
+// The session DO tears its runtime down after the configured idle ceiling and
+// rebuilds it from storage on the next request. The e2e harness shortens that
+// ceiling when it owns the cloud dev stack. Paused approvals deliberately do
+// not survive this (durable pause state is out of scope); the contract is that
+// an expired pause fails with recovery guidance and the session keeps working.
 
 scenario(
   "MCP sessions · an approval paused past the idle window expires with re-run guidance, not a dead end",
-  { timeout: 480_000 },
+  { timeout: IDLE_TEARDOWN_SCENARIO_TIMEOUT_MS },
   Effect.gen(function* () {
     const target = yield* Target;
     const { client } = yield* Api;
@@ -242,6 +287,8 @@ scenario(
     yield* Effect.gen(function* () {
       const first = yield* Effect.promise(() => connectClient(target.mcpUrl, bearer));
       const sessionId = first.transport.sessionId;
+      expect(sessionId, "the first client got a session id").toEqual(expect.any(String));
+      if (sessionId === undefined) return yield* Effect.die("missing session id");
       const paused = yield* Effect.promise(() =>
         first.client.callTool({ name: "execute", arguments: { code: GATED_CODE } }),
       ).pipe(Effect.ensuring(closeQuietly(first)));
@@ -251,24 +298,26 @@ scenario(
       );
       const executionId = executionIdOf(pausedText);
       expect(executionId, "the paused result carries the executionId").toEqual(expect.any(String));
+      if (executionId === undefined) return yield* Effect.die("missing paused execution id");
 
       // The user thinks the approval over for longer than the session keeps
       // its runtime warm; the pause is gone when they come back.
-      yield* Effect.sleep(IDLE_TEARDOWN_GAP);
+      yield* Effect.sleep(IDLE_TEARDOWN_GAP_MS);
 
       const second = yield* Effect.promise(() => connectClient(target.mcpUrl, bearer, sessionId));
       yield* Effect.gen(function* () {
         const resumed = yield* Effect.promise(() =>
           second.client.callTool({
             name: "resume",
-            arguments: { executionId: executionId ?? "", action: "accept", content: "{}" },
+            arguments: { executionId, action: "accept", content: "{}" },
           }),
         );
-        expect(resumed.isError, "the expired resume is an error, not a silent success").toBe(true);
+        const resumedText = textOf(resumed);
         expect(
-          textOf(resumed),
+          resumedText,
           "the error tells the model how to recover, not just that the pause is gone",
         ).toContain("run the execute tool again");
+        expect(resumed.isError, "the expired resume is an error, not a silent success").toBe(true);
 
         // The advertised recovery actually works on the same session: a fresh
         // execute pauses with a NEW id (stale ids are never reused), and
@@ -282,11 +331,12 @@ scenario(
         );
         const freshExecutionId = executionIdOf(reExecutedText);
         expect(freshExecutionId, "the re-run mints a different executionId").not.toBe(executionId);
+        if (freshExecutionId === undefined) return yield* Effect.die("missing fresh execution id");
 
         const resumedFresh = yield* Effect.promise(() =>
           second.client.callTool({
             name: "resume",
-            arguments: { executionId: freshExecutionId ?? "", action: "accept", content: "{}" },
+            arguments: { executionId: freshExecutionId, action: "accept", content: "{}" },
           }),
         );
         expect(resumedFresh.isError, "the fresh approval resumes to completion").not.toBe(true);

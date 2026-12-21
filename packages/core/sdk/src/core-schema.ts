@@ -5,6 +5,7 @@ import { StorageError, type FumaRow } from "./fuma-runtime";
 import {
   assertOwnerPatch,
   assertOwnerWritable,
+  assertReachReadOnly,
   executorOwnerPolicyName,
   executorTenantPolicyName,
   executorUnscopedPolicyName,
@@ -67,6 +68,10 @@ const tenantExecutorTable = <const TColumns extends UserColumns>(
     name: executorTenantPolicyName,
     onRead: ({ builder, context }) => builder("tenant", "=", context.tenant),
     onCreate: ({ values, context }) => {
+      // Tenant-scoped reads are already tenant-wide, so reach doesn't widen
+      // them — but the platform view must stay read-only on EVERY table it can
+      // reach, and `subject` is one of these.
+      assertReachReadOnly(name, "write", context);
       if (values.tenant !== context.tenant) {
         // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: FumaDB table policy callbacks are promise callbacks, not Effect effects
         throw new StorageError({
@@ -75,8 +80,14 @@ const tenantExecutorTable = <const TColumns extends UserColumns>(
         });
       }
     },
-    onUpdate: ({ builder, context }) => builder("tenant", "=", context.tenant),
-    onDelete: ({ builder, context }) => builder("tenant", "=", context.tenant),
+    onUpdate: ({ builder, context }) => {
+      assertReachReadOnly(name, "write", context);
+      return builder("tenant", "=", context.tenant);
+    },
+    onDelete: ({ builder, context }) => {
+      assertReachReadOnly(name, "delete", context);
+      return builder("tenant", "=", context.tenant);
+    },
   });
 };
 
@@ -104,7 +115,13 @@ const ownedExecutorTable = <const TColumns extends UserColumns>(
       assertOwnerPatch(name, create, context);
       return ownerVisibility(builder, context);
     },
-    onDelete: ({ builder, context }) => ownerVisibility(builder, context),
+    // A delete carries no values to assert against, so the reach guard is the
+    // ONLY thing standing between a widened (platform-view) context and a
+    // tenant-wide delete — `ownerVisibility` would happily match every row.
+    onDelete: ({ builder, context }) => {
+      assertReachReadOnly(name, "delete", context);
+      return ownerVisibility(builder, context);
+    },
   });
 };
 
@@ -132,6 +149,12 @@ export const coreTables = defineTables({
       // to NULL in 0006).
       description: nullableTextColumn("description"),
       config: nullableJsonColumn("config"),
+      // The declared health check (HealthCheckSpec JSON): which authenticated
+      // operation a connection runs to prove its credential is alive and whose
+      // account it is. CORE-owned, deliberately NOT inside `config`, so no
+      // plugin's config decode/re-encode cycle can silently strip it and no
+      // plugin schema has to declare it. Null = no check declared.
+      health_check: nullableJsonColumn("health_check"),
       // Epoch ms of the last tool-affecting config change (spec update, auth
       // template edit). Compared against each connection's `tools_synced_at`
       // so OTHER subjects' connections — whose tool rows the updater cannot
@@ -143,6 +166,35 @@ export const coreTables = defineTables({
       updated_at: dateColumn("updated_at"),
     },
     ["tenant", "slug"],
+  ),
+
+  // The join between a host's identity system (WorkOS accounts, Better Auth
+  // members, the local single-user sentinel) and the `subject` partition key
+  // smeared across the owned tables. NOT an identity system of its own: the
+  // hosts stay authoritative for names, emails, and membership. This table
+  // only records that a principal has been seen under this tenant, so a user
+  // who has no connection row is still answerable.
+  //
+  // Tenant-scoped, not owner-scoped, on purpose: any executor bound to the
+  // tenant may read it, which is what an operator-level (cross-subject) view
+  // needs, and it costs zero policy changes.
+  subject: tenantExecutorTable(
+    "subject",
+    {
+      // The host-auth principal id (cloud: the WorkOS accountId). Opaque here
+      // — it also carries host sentinels like "local", so nothing may parse it.
+      external_id: keyColumn("external_id"),
+      created_at: dateColumn("created_at"),
+      // Epoch ms of the last sighting on the request path. Nullable so a row
+      // can be created (e.g. at connection-create) before any sighting is
+      // recorded; bigint rather than a timestamp to match the other
+      // "last X happened at" columns here (`tools_synced_at`, `expires_at`).
+      last_seen_at: nullableBigintColumn("last_seen_at"),
+      // Subject lifecycle. Left as an unconstrained nullable string until the
+      // lifecycle values are actually defined; null means "no state recorded".
+      status: nullableTextColumn("status"),
+    },
+    ["tenant", "external_id"],
   ),
 
   // THE saved credential, one per (owner, integration, name). Resolves each named
@@ -158,10 +210,20 @@ export const coreTables = defineTables({
       template: textColumn("template"),
       provider: textColumn("provider"),
       item_ids: jsonColumn("item_ids"),
+      // Executor ownership for this row's credential references, as JSON
+      // `{ runtimeId: string, attemptId: string }` (see
+      // credential-item-reference.ts). Null means every provider item id is
+      // external/legacy and therefore opaque to core — never repairable.
+      credential_write: nullableJsonColumn("credential_write"),
       identity_label: nullableTextColumn("identity_label"),
       // User-curated, agent-visible "what is this connection for". Settable at
       // create, editable after; never reset by OAuth re-mints.
       description: nullableTextColumn("description"),
+      // Last health-check outcome (HealthCheckResult JSON: status, httpStatus,
+      // checkedAt, identity, detail). Written by every checkHealth run so the
+      // accounts list shows alive/expired AT A GLANCE (the customer ask)
+      // instead of only after a per-row manual probe. Null = never checked.
+      last_health: nullableJsonColumn("last_health"),
       // Epoch ms of the last tool (re)production for this connection. Stale
       // vs the integration's `config_revised_at` → re-produced on next read.
       tools_synced_at: nullableBigintColumn("tools_synced_at"),
@@ -204,6 +266,14 @@ export const coreTables = defineTables({
       // (WorkOS Vault on cloud, the local store on desktop). Null for public /
       // PKCE clients (no secret). Keeps secrets out of plaintext columns.
       client_secret_item_id: nullableTextColumn("client_secret_item_id"),
+      // Executor ownership for `client_secret_item_id`, as JSON
+      // `{ runtimeId: string, attemptId: string }` (see
+      // credential-item-reference.ts). Null means the provider reference is
+      // external/legacy and therefore opaque to core — never repairable.
+      credential_write: nullableJsonColumn("credential_write"),
+      // Null in old rows means client_secret_post (the existing default).
+      // Stored values are "body" or "basic" and are validated on read.
+      token_endpoint_auth_method: nullableTextColumn("token_endpoint_auth_method"),
       // RFC 8707 Resource Indicator (MCP). Sent on the refresh request so the
       // re-minted access token stays bound to the same resource. Null when the
       // provider doesn't use resource indicators.
@@ -212,6 +282,37 @@ export const coreTables = defineTables({
       // "manual" by the service layer.
       origin_kind: nullableTextColumn("origin_kind"),
       origin_integration: nullableTextColumn("origin_integration"),
+      // Authorization-server issuer that owns a DCR client, keying per-AS reuse.
+      // For a NEW DCR registration this is the DISCOVERED OIDC issuer (real
+      // information from the AS metadata, which can legitimately differ from what
+      // token_url would suggest). For a BACKFILLED legacy row it is instead a
+      // derived registrable-origin of token_url (a cache of the pure
+      // `registrableOriginOfUrl`, since no discovered issuer was ever recorded).
+      // Null for manual clients and legacy rows not yet backfilled.
+      origin_issuer: nullableTextColumn("origin_issuer"),
+      // The redirect URI a DCR client registered with the authorization server
+      // (RFC 7591 `redirect_uris`, always the single flow callback here).
+      // Strict servers reject an authorize request whose redirect_uri differs
+      // from the registration, so DCR reuse compares this against the current
+      // flow callback and re-registers on mismatch. Null for manual clients and
+      // for DCR rows written before this column existed — treated as matching,
+      // since re-registering every legacy client on upgrade would churn
+      // providers for the majority whose callback never changed.
+      origin_redirect_uri: nullableTextColumn("origin_redirect_uri"),
+      // The space-delimited scopes a DCR registration asked for (RFC 7591
+      // `scope`); empty when it sent none. Reuse picks a client only when the
+      // scopes it asked for cover the request, so a server that has since
+      // added scopes gets a new registration rather than refusing every
+      // reconnect through the old client. Null for manual clients and for DCR
+      // rows written before this column existed: unlike the redirect URI, a
+      // missing record is not treated as covering.
+      origin_requested_scopes: nullableTextColumn("origin_requested_scopes"),
+      // The space-delimited scopes the server registered the client for, from
+      // the registration response's `scope` (RFC 7591 §3.2.1; the server may
+      // narrow what was asked for). A server may refuse an authorize request
+      // for a scope outside them, so start never asks for more. Null when the
+      // response did not say, for manual clients and for older rows.
+      origin_scopes: nullableTextColumn("origin_scopes"),
       created_at: dateColumn("created_at"),
     },
     ["tenant", "owner", "subject", "slug"],
@@ -262,7 +363,12 @@ export const coreTables = defineTables({
       integration: keyColumn("integration"),
       connection: keyColumn("connection"),
       plugin_id: textColumn("plugin_id"),
-      name: keyColumn("name"),
+      // text, NOT keyColumn: $def names exceed 255 chars in production (deep
+      // OpenAPI component paths), and the live cloud column has been TEXT
+      // since the baseline was patched for it. A varchar(255) here re-emits a
+      // narrowing ALTER on every drizzle-kit generate, which fails on real
+      // rows (22001) — that drift broke cloud migration 0013 once already.
+      name: textColumn("name"),
       schema: jsonColumn("schema"),
       created_at: dateColumn("created_at"),
     },
@@ -277,6 +383,47 @@ export const coreTables = defineTables({
       pattern: textColumn("pattern"),
       action: textColumn("action"),
       position: textColumn("position"),
+      created_at: dateColumn("created_at"),
+      updated_at: dateColumn("updated_at"),
+    },
+    ["tenant", "owner", "subject", "id"],
+  ),
+
+  // A saved generative-UI artifact — the JSX source a model produced, kept so
+  // it can be re-rendered later and matched by title/description from any MCP
+  // client. Owner-scoped like every other personal row: artifacts are created
+  // at the `user` tier, and the `org` tier the table already carries is what
+  // sharing will use later without new machinery.
+  artifact: ownedExecutorTable(
+    "artifact",
+    {
+      id: keyColumn("id"),
+      title: textColumn("title"),
+      // Model-supplied prose the agent matches against ("my active users
+      // dashboard"). Nullable: the title alone is enough to save one.
+      description: nullableTextColumn("description"),
+      // The JSX source. Free-form TEXT, never indexed.
+      code: textColumn("code"),
+      // `role -> { integration, owner, connection }`: which connection each
+      // integration role in `code` resolves to. Artifact source addresses
+      // integrations, not connections (`tools.vercel.domains.getDomains`), so
+      // the account identity lives HERE, out of the source, where rebinding a
+      // shared artifact is a row update rather than a rewrite.
+      //
+      // Nullable for the artifacts saved before this contract existed: their
+      // code carries full five-segment paths and runs as written. See
+      // `resolveCallAddress` in `@executor-js/host-mcp`.
+      bindings: nullableJsonColumn("bindings"),
+      // What the gallery shows instead of a schematic: sanitized markup from
+      // the create-time smoke render, or a raster snapshot captured once the
+      // artifact has been opened and settled. Discriminated by shape — a data
+      // URL is the image, anything else is markup. See `artifact-preview.ts`
+      // for the sanitizer and for why the markup carries no live data.
+      //
+      // Nullable, and every reader falls back: artifacts saved before this
+      // column existed have none, and so does one whose render was too large,
+      // failed open, or has never been opened.
+      preview: nullableTextColumn("preview"),
       created_at: dateColumn("created_at"),
       updated_at: dateColumn("updated_at"),
     },
@@ -310,6 +457,7 @@ export const coreSchema = coreTables;
 export type CoreSchema = typeof coreTables;
 
 export type IntegrationRow = FumaRow<CoreSchema["integration"]>;
+export type SubjectRow = FumaRow<CoreSchema["subject"]>;
 export type ConnectionRow = FumaRow<CoreSchema["connection"]>;
 export type OAuthClientRow = FumaRow<CoreSchema["oauth_client"]>;
 export type OAuthSessionRow = FumaRow<CoreSchema["oauth_session"]>;
@@ -335,6 +483,29 @@ export const TOOL_INVOCATION_COLUMNS = [
 ] as const satisfies readonly (keyof ToolRow)[];
 export type DefinitionRow = FumaRow<CoreSchema["definition"]>;
 export type ToolPolicyRow = FumaRow<CoreSchema["tool_policy"]>;
+export type ArtifactRow = FumaRow<CoreSchema["artifact"]>;
+/**
+ * The columns a list projects — everything except the JSX source, which only a
+ * full read needs.
+ *
+ * `preview` is here on purpose, and it is the one heavy-ish column that earns
+ * its place: the gallery IS the list, so a preview fetched anywhere else would
+ * be a second round trip per card to render the thing the card is made of.
+ * It is bounded at
+ * {@link ARTIFACT_PREVIEW_MARKUP_LIMIT} precisely so this projection stays
+ * affordable — `code` has no such bound, which is why it stays out.
+ */
+export const ARTIFACT_SUMMARY_COLUMNS = [
+  "owner",
+  "id",
+  "title",
+  "description",
+  "preview",
+  "created_at",
+  "updated_at",
+] as const satisfies readonly (keyof ArtifactRow)[];
+/** The artifact-row projection {@link ARTIFACT_SUMMARY_COLUMNS} selects. */
+export type ArtifactSummaryRow = Pick<ArtifactRow, (typeof ARTIFACT_SUMMARY_COLUMNS)[number]>;
 export type PluginStorageRow = FumaRow<CoreSchema["plugin_storage"]>;
 export type BlobRow = FumaRow<CoreSchema["blob"]>;
 

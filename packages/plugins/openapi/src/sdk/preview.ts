@@ -1,10 +1,48 @@
 import { Effect, Option, Predicate } from "effect";
 import { Schema } from "effect";
 
+import {
+  HealthCheckCandidate,
+  compareHealthCheckCandidates,
+  projectResponseFields,
+} from "@executor-js/sdk/core";
+
 import { parse, resolveSpecText, type ParsedDocument } from "./parse";
-import { extract } from "./extract";
+import {
+  extract,
+  streamOutputSchemas,
+  streamPreviewOperations,
+  type StreamedPreviewOperation,
+} from "./extract";
+import { compileToolDefinitions } from "./definitions";
+import { normalizeOpenApiRefs } from "./backing";
+import { OpenApiExtractionError } from "./errors";
 import { DocResolver } from "./openapi-utils";
-import { HttpMethod, ServerInfo, type ExtractionResult } from "./types";
+import {
+  collectReferencedSchemas,
+  indexSchemas,
+  structuralSplit,
+  type KeepPathItem,
+} from "./split";
+import { HttpMethod, ServerInfo, type ExtractedOperation, type ExtractionResult } from "./types";
+import { getHealthCheckParameters } from "./health-check-operation";
+
+// Keep potentially mutating methods ranked below ordinary reads. This mirrors
+// REQUIRE_APPROVAL without importing the HTTP execution path into the browser.
+const DESTRUCTIVE_METHODS = new Set(["post", "put", "patch", "delete"]);
+
+// Cap on health-check candidate METADATA carried in the preview, so the add
+// screen's operation picker can search the whole spec (not just a top few).
+// Building this is cheap (the rank/sort already runs over every operation); only
+// the payload grows, so the cap bounds Graph-sized specs (16k+ ops) to the
+// top-ranked 1000. Beyond that, the picker stays freeform (type an exact op).
+const MAX_PREVIEW_CANDIDATES = 1000;
+
+// Cap on how many carried candidates get their response schema WALKED for the
+// typed identity picker. Walking is the only expensive part, so it stays small:
+// the top-ranked survivors get typed identity fields; the long tail is
+// metadata-only and its identity picker falls back to a freeform dot-path.
+const MAX_PREVIEW_RESPONSE_FIELD_CANDIDATES = 50;
 
 // ---------------------------------------------------------------------------
 // OAuth 2.0 flows — one entry per supported grant type
@@ -84,6 +122,9 @@ export const HeaderPreset = Schema.Struct({
   headers: Schema.Record(Schema.String, Schema.NullOr(Schema.String)),
   /** Which headers should be stored as secrets */
   secretHeaders: Schema.Array(Schema.String),
+  /** Query parameters the strategy sends the secret in (apiKey in=query,
+   *  e.g. Viator's legacy `?apiKey=`). Absent on older stored previews. */
+  secretQueryParams: Schema.optional(Schema.Array(Schema.String)),
 });
 export type HeaderPreset = typeof HeaderPreset.Type;
 
@@ -102,6 +143,8 @@ export const OAuth2Preset = Schema.Struct({
   authorizationUrl: Schema.OptionFromOptional(Schema.String),
   /** Token endpoint to exchange the code / refresh. */
   tokenUrl: Schema.String,
+  /** RFC 8707 resource indicator discovered from protected-resource metadata. */
+  resource: Schema.OptionFromOptional(Schema.String),
   /** Optional refresh endpoint if the spec declares one separately. */
   refreshUrl: Schema.OptionFromOptional(Schema.String),
   /** Declared scopes for this flow: `{ scope: description }`. */
@@ -112,11 +155,13 @@ export const OAuth2Preset = Schema.Struct({
     Schema.Literal(false),
     Schema.Array(Schema.String),
   ]),
+  /** Provider metadata advertised Client ID Metadata Document support. */
+  supportsClientIdMetadataDocument: Schema.optional(Schema.Boolean),
 });
 export type OAuth2Preset = typeof OAuth2Preset.Type;
 
 // ---------------------------------------------------------------------------
-// Preview operation — lightweight shape for the add-source UI list
+// Preview operation — lightweight shape for the add-integration UI list
 // ---------------------------------------------------------------------------
 
 export const PreviewOperation = Schema.Struct({
@@ -141,7 +186,7 @@ export const SpecPreview = Schema.Struct({
   /** Reuses ServerInfo from extraction */
   servers: Schema.Array(ServerInfo),
   operationCount: Schema.Number,
-  /** Lightweight operation list for the add-source UI */
+  /** Lightweight operation list for the add-integration UI */
   operations: Schema.Array(PreviewOperation),
   tags: Schema.Array(Schema.String),
   securitySchemes: Schema.Array(SecurityScheme),
@@ -151,6 +196,9 @@ export const SpecPreview = Schema.Struct({
   headerPresets: Schema.Array(HeaderPreset),
   /** OAuth2 presets — one per (oauth2 scheme × supported flow) combination */
   oauth2Presets: Schema.Array(OAuth2Preset),
+  /** Top-ranked health-check candidates (bounded), so the add screen can offer a
+   *  typed operation + identity picker before the integration is registered. */
+  healthCheckCandidates: Schema.Array(HealthCheckCandidate),
 });
 export type SpecPreview = typeof SpecPreview.Type;
 
@@ -168,6 +216,7 @@ export const SpecPreviewSummary = Schema.Struct({
   authStrategies: Schema.Array(AuthStrategy),
   headerPresets: Schema.Array(HeaderPreset),
   oauth2Presets: Schema.Array(OAuth2Preset),
+  healthCheckCandidates: Schema.Array(HealthCheckCandidate),
 });
 export type SpecPreviewSummary = typeof SpecPreviewSummary.Type;
 
@@ -183,6 +232,7 @@ export const specPreviewSummary = (preview: SpecPreview): SpecPreviewSummary =>
     authStrategies: preview.authStrategies,
     headerPresets: preview.headerPresets,
     oauth2Presets: preview.oauth2Presets,
+    healthCheckCandidates: preview.healthCheckCandidates,
   });
 
 // ---------------------------------------------------------------------------
@@ -300,6 +350,7 @@ const buildHeaderPresets = (
 
     const headers: Record<string, string | null> = {};
     const secretHeaders: string[] = [];
+    const secretQueryParams: string[] = [];
     const labelParts: string[] = [];
 
     for (const scheme of resolved) {
@@ -316,8 +367,16 @@ const buildHeaderPresets = (
         headers[headerName] = null;
         secretHeaders.push(headerName);
         labelParts.push(scheme.name);
+      } else if (scheme.type === "apiKey" && Option.getOrElse(scheme.in, () => "") === "query") {
+        secretQueryParams.push(Option.getOrElse(scheme.headerName, () => scheme.name));
+        labelParts.push(`${scheme.name} (query)`);
       } else if (scheme.type === "apiKey") {
-        labelParts.push(`${scheme.name} (${Option.getOrElse(scheme.in, () => "unknown")})`);
+        // Cookie (and unknown) locations are not renderable as a stored
+        // method — auth placements carry header|query — and a cookie scheme
+        // is usually the vendor console's own session, not a mintable
+        // credential. Contributing a label here used to produce a method
+        // with zero placements: an empty, unfillable card in the add flow.
+        continue;
       } else if (scheme.type === "oauth2" || scheme.type === "openIdConnect") {
         return [];
       } else {
@@ -325,21 +384,16 @@ const buildHeaderPresets = (
       }
     }
 
-    if (Object.keys(headers).length === 0 && resolved.length > 0) {
-      return [
-        HeaderPreset.make({
-          label: labelParts.join(" + "),
-          headers: {},
-          secretHeaders: [],
-        }),
-      ];
-    }
+    // A strategy in which nothing is renderable (cookie-only, or an exotic
+    // scheme type) yields no preset rather than an empty one.
+    if (secretHeaders.length === 0 && secretQueryParams.length === 0) return [];
 
     return [
       HeaderPreset.make({
         label: labelParts.join(" + "),
         headers,
         secretHeaders,
+        ...(secretQueryParams.length > 0 ? { secretQueryParams } : {}),
       }),
     ];
   });
@@ -365,6 +419,7 @@ const buildOAuth2Presets = (schemes: readonly SecurityScheme[]): OAuth2Preset[] 
           flow: "authorizationCode",
           authorizationUrl: Option.some(flow.authorizationUrl),
           tokenUrl: flow.tokenUrl,
+          resource: Option.none(),
           refreshUrl: flow.refreshUrl,
           scopes: flow.scopes,
           identityScopes: "auto",
@@ -381,6 +436,7 @@ const buildOAuth2Presets = (schemes: readonly SecurityScheme[]): OAuth2Preset[] 
           flow: "clientCredentials",
           authorizationUrl: Option.none(),
           tokenUrl: flow.tokenUrl,
+          resource: Option.none(),
           refreshUrl: flow.refreshUrl,
           scopes: flow.scopes,
           identityScopes: false,
@@ -401,6 +457,75 @@ const collectTags = (result: ExtractionResult): string[] => {
     for (const tag of op.tags) tagSet.add(tag);
   }
   return [...tagSet].sort();
+};
+
+// ---------------------------------------------------------------------------
+// Health-check candidates (bounded) for the add screen
+// ---------------------------------------------------------------------------
+
+/**
+ * Project the top-ranked health-check candidates from a parsed doc + its
+ * extracted operations, so the add screen can offer a typed operation/identity
+ * picker before registration.
+ *
+ * Tool paths are computed on the FULL operation set (`compileToolDefinitions`
+ * collision resolution is stateful, so they must match the paths the operations
+ * get at registration). Candidates are ranked, sliced to `MAX_PREVIEW_CANDIDATES`
+ * (enough for the operation picker to search the whole spec), and only the
+ * top `MAX_PREVIEW_RESPONSE_FIELD_CANDIDATES` get their response schema walked for
+ * the typed identity field; the rest stay metadata-only (freeform identity).
+ */
+const buildPreviewHealthCheckCandidates = (
+  doc: ParsedDocument,
+  operations: readonly ExtractedOperation[],
+): HealthCheckCandidate[] => {
+  if (operations.length === 0) return [];
+
+  const definitions = compileToolDefinitions(operations);
+
+  const ranked = definitions
+    .map((def): HealthCheckCandidate => {
+      const op = def.operation;
+      const method = op.method.toLowerCase();
+      const parameters = getHealthCheckParameters(op);
+      return {
+        operation: def.toolPath,
+        method,
+        requiredArgCount: parameters.filter((parameter) => parameter.required).length,
+        destructive: DESTRUCTIVE_METHODS.has(method),
+        summary:
+          Option.getOrUndefined(op.summary) ??
+          Option.getOrUndefined(op.description) ??
+          `${method.toUpperCase()} ${op.pathTemplate}`,
+        ...(parameters.length > 0 ? { parameters } : {}),
+      };
+    })
+    .sort(compareHealthCheckCandidates)
+    .slice(0, MAX_PREVIEW_CANDIDATES);
+
+  // Walk response schemas only for the top survivors (the realistic health-check
+  // picks). `outputSchema` is NOT pre-normalized; the hoisted `$defs` ARE, so
+  // normalize the schema first. The rest are returned metadata-only so the
+  // operation picker still lists them while keeping schema walking bounded.
+  const hoistedDefs: Record<string, unknown> = {};
+  const rawSchemas = doc.components?.schemas;
+  if (rawSchemas) {
+    for (const [name, schema] of Object.entries(rawSchemas)) {
+      hoistedDefs[name] = normalizeOpenApiRefs(schema);
+    }
+  }
+  const operationByToolPath = new Map(definitions.map((def) => [def.toolPath, def.operation]));
+
+  return ranked.map((candidate, index): HealthCheckCandidate => {
+    if (index >= MAX_PREVIEW_RESPONSE_FIELD_CANDIDATES) return candidate;
+    const op = operationByToolPath.get(candidate.operation);
+    if (!op) return candidate;
+    const responseFields = projectResponseFields(
+      normalizeOpenApiRefs(Option.getOrUndefined(op.outputSchema)),
+      hoistedDefs,
+    );
+    return responseFields.length > 0 ? { ...candidate, responseFields } : candidate;
+  });
 };
 
 // ---------------------------------------------------------------------------
@@ -448,6 +573,147 @@ export const previewSpecText = Effect.fn("OpenApi.previewSpecText")(function* (s
     authStrategies,
     headerPresets: buildHeaderPresets(securitySchemes, authStrategies),
     oauth2Presets: buildOAuth2Presets(securitySchemes),
+    healthCheckCandidates: buildPreviewHealthCheckCandidates(doc, result.operations),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Streaming preview (spec-format selections over Graph-sized specs)
+// ---------------------------------------------------------------------------
+
+const streamedCandidate = (op: StreamedPreviewOperation): HealthCheckCandidate => {
+  const method = op.method.toLowerCase();
+  const parameters = [
+    ...op.parameters,
+    ...(op.requestBodyRequired === undefined
+      ? []
+      : [{ name: "body", location: "body", required: op.requestBodyRequired }]),
+  ];
+  return {
+    operation: op.toolPath,
+    method,
+    requiredArgCount: parameters.filter((parameter) => parameter.required).length,
+    destructive: DESTRUCTIVE_METHODS.has(method),
+    summary: op.summary ?? op.description ?? `${method.toUpperCase()} ${op.pathTemplate}`,
+    ...(parameters.length > 0 ? { parameters } : {}),
+  };
+};
+
+/**
+ * Streaming twin of `previewSpecText` for spec-format selections (Microsoft
+ * Graph): never parses the document whole. The whole-document parse of the 43MB
+ * Graph source builds a ~300MB tree that kills a 128MB Workers isolate — the
+ * add/update path already streams via `structuralSplit`, and this brings the
+ * preview path onto the same primitive: head + schema-free components parse
+ * small; path-items parse one at a time (through `keepPathItem`, so the preview
+ * matches what registration persists); and only the top-ranked candidates get
+ * their response schema walked, against the transitive `$ref` closure rather
+ * than the full schema map.
+ */
+export const previewSpecTextStreaming = Effect.fn("OpenApi.previewSpecTextStreaming")(function* (
+  specText: string,
+  keepPathItem?: KeepPathItem,
+) {
+  const structure = structuralSplit(specText);
+  if (!structure) {
+    return yield* new OpenApiExtractionError({
+      message:
+        "OpenAPI spec is not in the streamable block-YAML profile (no top-level `paths:` block); cannot stream-preview a spec this large in-band.",
+    });
+  }
+
+  const { head, components, servers, operations } = streamPreviewOperations(
+    structure,
+    keepPathItem,
+  );
+
+  // oxlint-disable-next-line executor/no-double-cast -- boundary: schema-free resolver doc (head + small components, empty paths), read only for `$ref` resolution into components.
+  const resolverDoc = { ...head, paths: {}, components } as unknown as ParsedDocument;
+  const resolver = new DocResolver(resolverDoc);
+  const rawSchemes =
+    components.securitySchemes && typeof components.securitySchemes === "object"
+      ? (components.securitySchemes as Record<string, unknown>)
+      : {};
+  const securitySchemes = extractSecuritySchemes(rawSchemes, resolver);
+
+  const rawSecurity = (Array.isArray(head.security) ? head.security : []) as Array<
+    Record<string, unknown>
+  >;
+  const declaredStrategies = rawSecurity.map((entry) =>
+    AuthStrategy.make({ schemes: Object.keys(entry) }),
+  );
+  const authStrategies =
+    declaredStrategies.length > 0
+      ? declaredStrategies
+      : securitySchemes.map((scheme) => AuthStrategy.make({ schemes: [scheme.name] }));
+
+  // Rank all kept operations, keep candidate metadata for the top slice, and
+  // walk response schemas only for the top survivors — same caps and ranking as
+  // the whole-document path.
+  const ranked = operations
+    .map((op) => ({ operationIndex: op.operationIndex, candidate: streamedCandidate(op) }))
+    .sort((a, b) => compareHealthCheckCandidates(a.candidate, b.candidate))
+    .slice(0, MAX_PREVIEW_CANDIDATES);
+
+  const fieldCandidates = ranked.slice(0, MAX_PREVIEW_RESPONSE_FIELD_CANDIDATES);
+  const outputSchemas = streamOutputSchemas(
+    structure,
+    new Set(fieldCandidates.map((entry) => entry.operationIndex)),
+    keepPathItem,
+  );
+  // Hoisted `$defs` restricted to the transitive `$ref` closure of the walked
+  // output schemas — `projectResponseFields` resolves within this map, and the
+  // closure guarantees every reachable ref is present.
+  const hoistedDefs: Record<string, unknown> = {};
+  for (const [name, schema] of Object.entries(
+    collectReferencedSchemas(structure, indexSchemas(structure), [...outputSchemas.values()]),
+  )) {
+    hoistedDefs[name] = normalizeOpenApiRefs(schema);
+  }
+  const healthCheckCandidates = ranked.map(({ operationIndex, candidate }, index) => {
+    if (index >= MAX_PREVIEW_RESPONSE_FIELD_CANDIDATES) return candidate;
+    const outputSchema = outputSchemas.get(operationIndex);
+    if (outputSchema === undefined) return candidate;
+    const responseFields = projectResponseFields(normalizeOpenApiRefs(outputSchema), hoistedDefs);
+    return responseFields.length > 0 ? { ...candidate, responseFields } : candidate;
+  });
+
+  const info =
+    head.info && typeof head.info === "object" && !Array.isArray(head.info)
+      ? (head.info as Record<string, unknown>)
+      : {};
+  const infoString = (key: string): string | undefined => {
+    const value = info[key];
+    return typeof value === "string" ? value : undefined;
+  };
+
+  const tagSet = new Set<string>();
+  for (const op of operations) {
+    for (const tag of op.tags) tagSet.add(tag);
+  }
+
+  return SpecPreview.make({
+    title: Option.fromNullishOr(infoString("title")),
+    description: Option.fromNullishOr(infoString("description")),
+    version: Option.fromNullishOr(infoString("version")),
+    servers,
+    operationCount: operations.length,
+    operations: operations.map((op) =>
+      PreviewOperation.make({
+        operationId: op.operationId,
+        method: op.method,
+        path: op.pathTemplate,
+        summary: Option.fromNullishOr(op.summary),
+        tags: op.tags,
+        deprecated: op.deprecated,
+      }),
+    ),
+    tags: [...tagSet].sort(),
+    securitySchemes,
+    authStrategies,
+    headerPresets: buildHeaderPresets(securitySchemes, authStrategies),
+    oauth2Presets: buildOAuth2Presets(securitySchemes),
+    healthCheckCandidates,
   });
 });
 

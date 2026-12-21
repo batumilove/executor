@@ -1,6 +1,6 @@
 {
   "name": "@executor-js/cloudflare",
-  "version": "0.0.17",
+  "version": "0.0.53",
   "private": true,
   "type": "module",
   "exports": {
@@ -8,29 +8,29 @@
       "types": "./src/blob-store.ts",
       "default": "./src/blob-store.ts"
     },
-    "./mcp/worker-transport": {
-      "types": "./src/mcp/worker-transport.ts",
-      "default": "./src/mcp/worker-transport.ts"
-    },
     "./mcp/do-headers": {
       "types": "./src/mcp/do-headers.ts",
       "default": "./src/mcp/do-headers.ts"
     },
-    "./mcp/response-peek": {
-      "types": "./src/mcp/response-peek.ts",
-      "default": "./src/mcp/response-peek.ts"
+    "./mcp/agent-durable-object": {
+      "types": "./src/mcp/agent-session-durable-object.ts",
+      "default": "./src/mcp/agent-session-durable-object.ts"
     },
-    "./mcp/session-store": {
-      "types": "./src/mcp/session-store.ts",
-      "default": "./src/mcp/session-store.ts"
+    "./mcp/role-metadata": {
+      "types": "./src/mcp/role-metadata.ts",
+      "default": "./src/mcp/role-metadata.ts"
     },
-    "./mcp/durable-object": {
-      "types": "./src/mcp/session-durable-object.ts",
-      "default": "./src/mcp/session-durable-object.ts"
+    "./mcp/durable-object-errors": {
+      "types": "./src/mcp/durable-object-errors.ts",
+      "default": "./src/mcp/durable-object-errors.ts"
     },
-    "./mcp/request-id-queue": {
-      "types": "./src/mcp/request-id-queue.ts",
-      "default": "./src/mcp/request-id-queue.ts"
+    "./mcp/execution-owner-directory": {
+      "types": "./src/mcp/execution-owner-directory.ts",
+      "default": "./src/mcp/execution-owner-directory.ts"
+    },
+    "./mcp/session-stub": {
+      "types": "./src/mcp/session-stub.ts",
+      "default": "./src/mcp/session-stub.ts"
     }
   },
   "scripts": {
@@ -44,7 +44,7 @@
     "@executor-js/host-mcp": "workspace:*",
     "@executor-js/sdk": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "agents": "^0.10.0",
+    "agents": "0.17.3",
     "effect": "catalog:"
   },
   "devDependencies": {
@@ -53,6 +53,7 @@
     "@types/node": "catalog:",
     "bun-types": "catalog:",
     "typescript": "catalog:",
+    "urlpattern-polyfill": "^10.1.0",
     "vitest": "catalog:"
   }
 }

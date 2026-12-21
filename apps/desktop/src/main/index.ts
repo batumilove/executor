@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   app,
+  autoUpdater as nativeAutoUpdater,
   BrowserWindow,
   dialog,
   ipcMain,
@@ -34,7 +35,9 @@ import {
   initErrorReporting,
   reportAProblem,
 } from "./diagnostics";
-import { sidecarCrashHtml } from "./crash-screen";
+import { sidecarCrashHtml, startupWindowHtml } from "./crash-screen";
+import { isExpectedNavigationAbort } from "./navigation-errors";
+import { isAppQuitting } from "./app-quit";
 import { replaceSupervisedDaemonForDesktop } from "./supervised-connection";
 import {
   bundledExecutorPath,
@@ -55,6 +58,20 @@ import {
   type DesktopServerConnection,
   type DesktopServerSettings,
 } from "../shared/server-settings";
+import {
+  type DesktopUpdateStatus,
+  UPDATE_INSTALL_CHANNEL,
+  UPDATE_STATUS_CHANNEL,
+  UPDATE_STATUS_GET_CHANNEL,
+} from "../shared/update";
+import {
+  planCompletedUpdateCheck,
+  planDownloadedUpdate,
+  planFatalAutoInstallOnQuit,
+  planUpdateCheck,
+  statusAfterUpdateError,
+  type UpdateCheckTrigger,
+} from "./updater-state";
 
 // Pin userData to a friendly app-name-scoped dir BEFORE app.ready so every
 // Electron-side consumer (electron-store, electron-log, window-state) lands
@@ -62,7 +79,13 @@ import {
 // executor.jsonc plugin manifest) is pinned separately to ~/.executor in
 // main/sidecar.ts — that path matches the CLI's default.
 app.setName("Executor");
-app.setPath("userData", join(app.getPath("appData"), "Executor"));
+// A dev run must not collide with an installed Executor: userData also holds
+// Electron's single-instance lock, so sharing it makes the second process quit
+// silently at startup. `EXECUTOR_DESKTOP_USER_DATA` gives a dev run its own.
+app.setPath(
+  "userData",
+  process.env.EXECUTOR_DESKTOP_USER_DATA ?? join(app.getPath("appData"), "Executor"),
+);
 
 log.initialize({ preload: true });
 log.transports.file.level = "info";
@@ -131,6 +154,40 @@ const webUrlForConnection = (conn: SidecarConnection): string => {
   return url.toString();
 };
 
+const htmlDataUrl = (html: string): string =>
+  `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+
+/**
+ * True when a `loadURL` rejection is just Chromium cancelling a navigation
+ * whose window went away — the window closing mid-load is a race we cause, not
+ * a failure to reach the server.
+ */
+const isTeardownNavigationError = (error: unknown, window: BrowserWindow): boolean =>
+  isExpectedNavigationAbort({
+    // oxlint-disable-next-line executor/no-instanceof-error, executor/no-unknown-error-message -- boundary: Electron rejects loadURL with a plain Node Error carrying the net error name
+    message: error instanceof Error ? error.message : String(error),
+    windowDestroyed: window.isDestroyed(),
+    appQuitting: isAppQuitting(),
+  });
+
+/**
+ * Fire-and-forget navigation. The caller has no way to react to a failure, so
+ * an uncaught rejection here would only reach the main-process unhandled
+ * rejection handler; log it instead, quietly when it is teardown noise.
+ */
+const loadWindowUrl = async (window: BrowserWindow, url: string): Promise<void> => {
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: Electron navigation rejects; there is no caller left to surface it to
+  try {
+    await window.loadURL(url);
+  } catch (error) {
+    if (isTeardownNavigationError(error, window)) {
+      log.info("Navigation aborted while the window was closing");
+      return;
+    }
+    log.error("Failed to load window URL", error);
+  }
+};
+
 // The supervised daemon (and the desktop sidecar) own this data dir — the same
 // path the CLI's `executor web`/daemon uses, so desktop and CLI share state.
 const DESKTOP_DATA_DIR = join(homedir(), ".executor");
@@ -190,6 +247,13 @@ const waitForSupervisedAttach = async (
 };
 
 const confirmEnableBackgroundService = async (): Promise<boolean> => {
+  // EXECUTOR_TEST_AUTO_CONFIRM_BACKGROUND_SERVICE skips the modal, the same seam
+  // as confirmResetState. Native dialogs are unreachable from CDP/Playwright, so
+  // a first-run boot under automation otherwise blocks here forever with no way
+  // to answer. "1" keeps the background service; any other value declines and
+  // falls back to the managed sidecar.
+  const autoConfirm = process.env.EXECUTOR_TEST_AUTO_CONFIRM_BACKGROUND_SERVICE;
+  if (autoConfirm !== undefined) return autoConfirm === "1";
   const { response } = await dialog.showMessageBox({
     type: "question",
     title: "Keep Executor running in the background?",
@@ -203,6 +267,40 @@ const confirmEnableBackgroundService = async (): Promise<boolean> => {
   return response === 0;
 };
 
+const acceptSupervisedConnection = async (
+  attached: SidecarConnection,
+): Promise<SidecarConnection | null> => {
+  if (!shouldReplaceDaemonForDesktop(attached)) return attached;
+  const settings = getServerSettings();
+  return replaceSupervisedDaemonForDesktop(attached, {
+    install: () =>
+      installSupervisedService({
+        port: settings.port,
+        dataDir: DESKTOP_DATA_DIR,
+      }),
+    waitForAttach: () => waitForSupervisedAttach(30_000, { port: settings.port }),
+    attach: attachToSupervisedDaemon,
+    onInstallFailure: (error) => {
+      log.warn("Failed to replace older supervised daemon; re-checking before falling back", error);
+    },
+  });
+};
+
+const installSupervisedAndWait = async (reason: string): Promise<SidecarConnection | null> => {
+  const settings = getServerSettings();
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: install failure falls back to managed-spawn so the app still launches
+  try {
+    await installSupervisedService({
+      port: settings.port,
+      dataDir: DESKTOP_DATA_DIR,
+    });
+  } catch (error) {
+    log.warn(`Failed to install supervised service after ${reason}; using managed sidecar`, error);
+    return null;
+  }
+  return waitForSupervisedAttach(15_000, { port: settings.port });
+};
+
 /**
  * Resolve a connection to the OS-supervised daemon, installing it on first run
  * (with consent). Returns null when supervision is unavailable or the user
@@ -212,54 +310,54 @@ const ensureSupervisedConnection = async (): Promise<SidecarConnection | null> =
   // 1. Already running → attach.
   const attached = await attachToSupervisedDaemon();
   if (attached) {
-    if (!shouldReplaceDaemonForDesktop(attached)) return attached;
-    const settings = getServerSettings();
-    return replaceSupervisedDaemonForDesktop(attached, {
-      install: () =>
-        installSupervisedService({
-          port: settings.port,
-          dataDir: DESKTOP_DATA_DIR,
-        }),
-      waitForAttach: () => waitForSupervisedAttach(30_000, { port: settings.port }),
-      attach: attachToSupervisedDaemon,
-      onInstallFailure: (error) => {
-        log.warn(
-          "Failed to replace older supervised daemon; re-checking before falling back",
-          error,
-        );
-      },
-    });
+    return acceptSupervisedConnection(attached);
   }
+
+  // Headless/e2e: the first-run background-service prompt and the systemd/
+  // launchd install both need a user (and a real session bus) present. With
+  // this set, fall straight through to managed-spawn after the attach attempt
+  // so the packaged app can be driven without a window server. Mirrors
+  // EXECUTOR_TEST_AUTO_CONFIRM_RESET in reset-state.ts.
+  if (process.env.EXECUTOR_TEST_SKIP_BACKGROUND_SERVICE === "1") return null;
 
   const status = await supervisedServiceStatus();
   if (!status.supported) return null;
 
-  // 2. Registered but not currently serving → kick it and wait.
+  // 2. Registered and running, but the first attach missed it. Kick once and
+  // wait only when the kick command succeeds.
   if (status.registered) {
-    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a restart failure just falls through to managed-spawn
+    if (status.running) {
+      const attachedAfterStatus = await attachToSupervisedDaemon();
+      if (attachedAfterStatus) return acceptSupervisedConnection(attachedAfterStatus);
+      // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: a restart failure just falls through to managed-spawn
+      try {
+        await restartSupervisedService();
+      } catch (error) {
+        log.warn(
+          "Failed to restart running supervised service after attach failed; using managed sidecar",
+          error,
+        );
+        return null;
+      }
+      return waitForSupervisedAttach(15_000);
+    }
+
+    // 3. Registered but not running usually means a stale plist/unit/task. Try
+    // restart first, then reinstall the service if the OS manager cannot start it.
+    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: restart failure triggers supervised service self-heal
     try {
       await restartSupervisedService();
     } catch (error) {
-      log.warn("Failed to kickstart supervised service", error);
+      log.warn("Failed to restart registered supervised service; reinstalling", error);
+      return installSupervisedAndWait("registered service restart failure");
     }
     return waitForSupervisedAttach(15_000);
   }
 
-  // 3. First run → ask, then install + start. The unit carries no secret; the
+  // 4. First run → ask, then install + start. The unit carries no secret; the
   // supervised daemon mints/loads its bearer from auth.json under DESKTOP_DATA_DIR.
   if (!(await confirmEnableBackgroundService())) return null;
-  const settings = getServerSettings();
-  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: install failure falls back to managed-spawn so the app still launches
-  try {
-    await installSupervisedService({
-      port: settings.port,
-      dataDir: DESKTOP_DATA_DIR,
-    });
-  } catch (error) {
-    log.error("Failed to install supervised service; using managed sidecar", error);
-    return null;
-  }
-  return waitForSupervisedAttach(15_000);
+  return installSupervisedAndWait("first-run prompt");
 };
 
 // Crash monitor for the supervised daemon: the OS service manager restarts it
@@ -288,8 +386,7 @@ const armSupervisedMonitor = () => {
         if (supervisedMonitorMisses < SUPERVISED_MONITOR_MISSES_BEFORE_DOWN) return;
         if (!supervisedDaemonDown && window) {
           supervisedDaemonDown = true;
-          const html = sidecarCrashHtml({ reported: errorReportingEnabled });
-          void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+          showCrashScreen(window);
         }
         return;
       }
@@ -298,7 +395,7 @@ const armSupervisedMonitor = () => {
         supervisedDaemonDown = false;
         connection = live;
         installBearerAuthHeader(live.baseUrl, live.authToken);
-        if (window) void window.loadURL(webUrlForConnection(live));
+        if (window) void loadWindowUrl(window, webUrlForConnection(live));
       }
     })();
   }, 10_000);
@@ -388,13 +485,11 @@ const installDockIcon = () => {
   log.info(`[dock-icon] set to ${iconPath} (${image.getSize().width}×${image.getSize().height})`);
 };
 
-const createWindow = async (conn: SidecarConnection) => {
+const createMainBrowserWindow = (options: { readonly show: boolean }): BrowserWindow => {
   const windowState = windowStateKeeper({
     defaultWidth: 1280,
     defaultHeight: 800,
   });
-
-  installBearerAuthHeader(conn.baseUrl, conn.authToken);
 
   const linuxIcon = resolveLinuxIcon();
 
@@ -403,9 +498,15 @@ const createWindow = async (conn: SidecarConnection) => {
     y: windowState.y,
     width: windowState.width,
     height: windowState.height,
-    minWidth: 720,
+    // Keep the window at or above the responsive layout's mobile breakpoint
+    // (Tailwind `md` = 768px). Below it the web shell switches to the mobile
+    // header, whose far-left hamburger would render under the native macOS
+    // traffic lights (issue #1125). Staying >= 768 means the desktop always
+    // renders the sidebar layout, so the lights only ever sit over the sidebar
+    // header, which is offset to clear them (.desktop-macos-titlebar).
+    minWidth: 768,
     minHeight: 480,
-    show: false,
+    show: options.show,
     backgroundColor: "#0a0a0a",
     autoHideMenuBar: true,
     ...(process.platform === "darwin"
@@ -462,15 +563,54 @@ const createWindow = async (conn: SidecarConnection) => {
     return { action: "deny" };
   });
 
+  return window;
+};
+
+const showStartupWindow = async (): Promise<void> => {
+  const window = liveMainWindow() ?? createMainBrowserWindow({ show: true });
+  if (window.isMinimized()) window.restore();
+  if (!window.isVisible()) window.show();
+  window.focus();
+
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: local startup HTML should not block service startup
+  try {
+    await window.loadURL(htmlDataUrl(startupWindowHtml()));
+  } catch (error) {
+    log.warn("Failed to load startup window", error);
+  }
+};
+
+const showCrashScreen = (
+  window: BrowserWindow | null = liveMainWindow(),
+  options: { readonly reported: boolean } = { reported: errorReportingEnabled },
+): void => {
+  if (!window) return;
+  const html = sidecarCrashHtml({ reported: options.reported && errorReportingEnabled });
+  void loadWindowUrl(window, htmlDataUrl(html));
+};
+
+const createWindow = async (conn: SidecarConnection) => {
+  installBearerAuthHeader(conn.baseUrl, conn.authToken);
+
+  const existingWindow = liveMainWindow();
+  const window = existingWindow ?? createMainBrowserWindow({ show: false });
+
   // A supervised daemon can pass the health probe and still disappear before
   // navigation begins. Treat that as a failed connection instead of leaving the
   // user with a visible BrowserWindow that only shows the black background.
   // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: Electron navigation rejects when the sidecar vanishes during startup
   try {
     await window.loadURL(webUrlForConnection(conn));
+    if (!window.isDestroyed() && !window.isVisible()) window.show();
   } catch (error) {
+    // The window was closed (or the app is quitting) while this navigation was
+    // in flight. Nothing failed — there is just nowhere left to navigate.
+    if (isTeardownNavigationError(error, window)) {
+      log.info("Executor web UI load aborted while the window was closing");
+      return;
+    }
     log.error("Failed to load Executor web UI", error);
-    destroyWindow(window);
+    if (!existingWindow) destroyWindow(window);
     // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: caller decides whether to fall back or surface startup failure
     throw error;
   }
@@ -491,6 +631,17 @@ const showPortInUseDialog = async (port: number) => {
 // user-facing dialog instead of letting the app vanish without a window.
 let lastSidecarStartError: unknown = null;
 
+// A spawn aborts with this when another local server already owns ~/.executor:
+// the bundled `executor daemon run` (packaged) or assertNoOtherLocalServerOwner
+// (dev) both phrase it the same way. Treated as fatal historically, which
+// wedged the app into the crash screen whenever a CLI `executor daemon run`
+// (or a daemon a prior run left behind) held the data dir.
+const isScopeOwnershipConflict = (error: unknown): boolean => {
+  // oxlint-disable-next-line executor/no-instanceof-error, executor/no-unknown-error-message -- boundary: spawn-conflict failures arrive as plain Node errors from startSidecar; classified by message text
+  const message = error instanceof Error ? error.message : String(error);
+  return /already running|owns the current data directory/i.test(message);
+};
+
 const startWithCurrentSettings = async (): Promise<SidecarConnection | null> => {
   // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: bind failures surface as a user-facing dialog
   try {
@@ -500,6 +651,21 @@ const startWithCurrentSettings = async (): Promise<SidecarConnection | null> => 
     if (error instanceof SidecarPortInUseError) {
       await showPortInUseDialog(error.port);
       return null;
+    }
+    // The data dir is already owned by another local daemon. If it's a healthy
+    // cli-daemon, adopt it instead of failing — the same handoff boot() does up
+    // front, applied here so the fallback and restart paths recover from a
+    // mid-session daemon takeover. Poll briefly to ride out an owner that's
+    // alive but still finishing its own startup (the health-probe vs.
+    // scope-lock race that left the app wedged on the crash screen).
+    if (isScopeOwnershipConflict(error)) {
+      const adopted = await waitForSupervisedAttach(10_000);
+      if (adopted) {
+        log.info(
+          "Adopted the local daemon that owns the data dir instead of spawning a second one",
+        );
+        return adopted;
+      }
     }
     lastSidecarStartError = error;
     log.error("Failed to start executor sidecar", error);
@@ -537,6 +703,12 @@ const restartSidecarAndReload = async (): Promise<DesktopServerConnection> => {
     throw new Error("Sidecar failed to restart — see Settings");
   }
   connection = next;
+  // A restart can adopt a daemon that already owns the data dir (the
+  // attach-on-conflict fallback). An adopted daemon has no child process, so
+  // onUnexpectedSidecarExit can't see it die — watch it with the supervised
+  // monitor instead. A freshly spawned sidecar keeps the child-exit path.
+  if (next.supervisedDaemon) armSupervisedMonitor();
+  else stopSupervisedMonitor();
   installBearerAuthHeader(next.baseUrl, next.authToken);
   const window = liveMainWindow();
   if (window) await window.loadURL(webUrlForConnection(next));
@@ -626,7 +798,22 @@ const registerIpcHandlers = () => {
   // Crash-screen escape hatch: a recurring sidecar crash may already be
   // fixed upstream. Reuses the menu flow — staged updates prompt to install,
   // "no updates" / failures surface in their own dialogs.
-  ipcMain.handle("executor:updates:check", () => runUpdateCheck({ alertOnFail: true }));
+  ipcMain.handle("executor:updates:check", () =>
+    runUpdateCheck({ alertOnFail: true, trigger: "manual" }),
+  );
+  ipcMain.handle(UPDATE_STATUS_GET_CHANNEL, (): DesktopUpdateStatus => updateStatus);
+  ipcMain.handle(UPDATE_INSTALL_CHANNEL, async (): Promise<void> => {
+    const version = "version" in updateStatus ? updateStatus.version : "";
+    // Outside a packaged build there is no real bundle to swap, and quitting
+    // would tear down the e2e harness — reflect "installing" so the renderer
+    // can prove the wiring instead.
+    setUpdateStatus({ state: "installing", version });
+    if (!app.isPackaged) return;
+    // Squirrel.Mac only validates the staged bundle now; the sidecar is torn
+    // down in 'before-quit-for-update' once it has accepted the update, so a
+    // rejected zip leaves the app usable and surfaces via the 'error' handler.
+    autoUpdater.quitAndInstall(false, true);
+  });
   // Crash-screen last resort for damaged state: confirm, move the data dir
   // aside (never delete), then restart the sidecar against the fresh dir.
   // Returns false when the user cancelled.
@@ -671,7 +858,64 @@ const registerIpcHandlers = () => {
 // ──────────────────────────────────────────────────────────────────────
 
 let downloadedUpdateVersion: string | null = null;
+let declinedUpdateVersion: string | null = null;
 let updateDialogOpen = false;
+
+// Renderer-facing auto-update status. The web shell renders a desktop-native
+// "Restart to update" card from this (in place of its npm card) — see
+// ../shared/update.ts and packages/react/.../hooks/desktop-update.ts.
+let updateStatus: DesktopUpdateStatus = { state: "idle" };
+let pendingUpdateVersion: string | null = null;
+
+type ProgressInfo = { readonly percent: number };
+
+const broadcastUpdateStatus = () => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(UPDATE_STATUS_CHANNEL, updateStatus);
+  }
+};
+
+const setUpdateStatus = (status: DesktopUpdateStatus) => {
+  updateStatus = status;
+  broadcastUpdateStatus();
+};
+
+// Dev/e2e seam: a packaged build is required for a REAL electron-updater
+// release, so `EXECUTOR_DESKTOP_FAKE_UPDATE` (JSON like
+// `{"state":"downloaded","version":"99.0.0"}`) seeds a status to exercise the
+// renderer card and the install handler without one. Ignored in production.
+const applyFakeUpdateFromEnv = () => {
+  // Never honor the fake seam in a packaged build: a stray env var would seed a
+  // phantom "downloaded" update whose install quits the app against nothing.
+  if (app.isPackaged) return;
+  const raw = process.env.EXECUTOR_DESKTOP_FAKE_UPDATE?.trim();
+  if (!raw) return;
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: dev-only env override is untrusted text; a malformed value is logged and ignored, not fatal
+  try {
+    // oxlint-disable-next-line executor/no-json-parse -- boundary: dev-only env override, shape-checked below
+    const parsed = JSON.parse(raw) as { readonly state?: string; readonly version?: string };
+    const version = typeof parsed.version === "string" ? parsed.version : "0.0.0";
+    const state = parsed.state ?? "downloaded";
+    if (
+      state === "available" ||
+      state === "downloaded" ||
+      state === "downloading" ||
+      state === "error" ||
+      state === "installing"
+    ) {
+      if (state === "downloaded") downloadedUpdateVersion = version;
+      setUpdateStatus(
+        state === "downloading"
+          ? { state, version, percent: 100 }
+          : state === "error"
+            ? { state, version, message: "Update failed" }
+            : { state, version },
+      );
+    }
+  } catch (error) {
+    log.warn("[updater] bad EXECUTOR_DESKTOP_FAKE_UPDATE", error);
+  }
+};
 
 const promptInstallUpdate = async (version: string) => {
   if (updateDialogOpen) return;
@@ -688,14 +932,11 @@ const promptInstallUpdate = async (version: string) => {
       cancelId: 1,
     });
     if (response.response === 0) {
-      // Stop the sidecar cleanly before Squirrel.Mac swaps the bundle. A
-      // supervised daemon is left running — it's independent of this bundle.
-      if (connection) {
-        await stopConnection(connection);
-        connection = null;
-      }
+      setUpdateStatus({ state: "installing", version });
       autoUpdater.quitAndInstall(false, true);
+      return;
     }
+    declinedUpdateVersion = version;
   } finally {
     updateDialogOpen = false;
   }
@@ -711,26 +952,68 @@ const setupAutoUpdater = () => {
   autoUpdater.logger = log;
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = false;
+  // Fired by Electron's native updater once Squirrel.Mac has downloaded and
+  // validated the bundle and is about to quit for the swap. Stop a spawned
+  // sidecar here rather than before quitAndInstall: if Squirrel rejects the
+  // update (bad signature, corrupt zip) nothing has been torn down. A
+  // supervised daemon is left running — it's independent of this bundle.
+  nativeAutoUpdater.on("before-quit-for-update", () => {
+    stopSupervisedMonitor();
+    if (connection) {
+      void stopConnection(connection);
+      connection = null;
+    }
+  });
 
+  autoUpdater.on("update-available", (info: UpdateInfo) => {
+    pendingUpdateVersion = info.version;
+    setUpdateStatus({ state: "available", version: info.version });
+  });
+  autoUpdater.on("download-progress", (progress: ProgressInfo) => {
+    if (pendingUpdateVersion) {
+      setUpdateStatus({
+        state: "downloading",
+        version: pendingUpdateVersion,
+        percent: Math.round(progress.percent ?? 0),
+      });
+    }
+  });
   autoUpdater.on("update-downloaded", (info: UpdateInfo) => {
-    downloadedUpdateVersion = info.version;
-    void promptInstallUpdate(info.version);
+    const decision = planDownloadedUpdate({
+      stagedVersion: downloadedUpdateVersion,
+      declinedVersion: declinedUpdateVersion,
+      incomingVersion: info.version,
+      trigger: "boot",
+    });
+    downloadedUpdateVersion = decision.stagedVersion;
+    declinedUpdateVersion = decision.declinedVersion;
+    setUpdateStatus(decision.status);
+    if (decision.promptVersion) void promptInstallUpdate(decision.promptVersion);
   });
   autoUpdater.on("error", (err: Error) => {
     log.warn("[updater] error", err);
+    setUpdateStatus(
+      statusAfterUpdateError(updateStatus, "Update failed. Check again from the menu."),
+    );
+    pendingUpdateVersion = null;
   });
 
   setInterval(() => {
-    if (downloadedUpdateVersion) return; // already staged; waiting on the user
-    void runUpdateCheck({ alertOnFail: false });
+    void runUpdateCheck({ alertOnFail: false, trigger: "interval" });
   }, UPDATE_POLL_INTERVAL_MS);
 };
 
 interface UpdateCheckOptions {
   readonly alertOnFail: boolean;
+  readonly trigger: UpdateCheckTrigger;
 }
 
-const runUpdateCheck = async ({ alertOnFail }: UpdateCheckOptions) => {
+type UpdateCheckResult = {
+  readonly isUpdateAvailable?: boolean;
+  readonly updateInfo?: { readonly version?: string };
+};
+
+const runUpdateCheck = async ({ alertOnFail, trigger }: UpdateCheckOptions) => {
   if (!app.isPackaged) {
     if (alertOnFail) {
       await dialog.showMessageBox({
@@ -741,14 +1024,23 @@ const runUpdateCheck = async ({ alertOnFail }: UpdateCheckOptions) => {
     }
     return;
   }
-  if (downloadedUpdateVersion) {
-    await promptInstallUpdate(downloadedUpdateVersion);
-    return;
-  }
+  const checkPlan = planUpdateCheck({ stagedVersion: downloadedUpdateVersion, trigger });
+  if (!checkPlan.check) return;
   // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: surface network/update failures only when the user asked
   try {
-    const result = await autoUpdater.checkForUpdates();
+    const result = (await autoUpdater.checkForUpdates()) as UpdateCheckResult | null;
     const newer = result?.isUpdateAvailable === true;
+    const promptAfterCheck = planCompletedUpdateCheck({
+      stagedVersion: checkPlan.promptVersionAfterCheck,
+      trigger,
+      updateAvailable: newer,
+      availableVersion:
+        typeof result?.updateInfo?.version === "string" ? result.updateInfo.version : null,
+    }).promptVersion;
+    if (promptAfterCheck) {
+      await promptInstallUpdate(promptAfterCheck);
+      return;
+    }
     if (!alertOnFail) return;
     if (newer) return; // 'update-downloaded' handler will fire the install dialog
     await dialog.showMessageBox({
@@ -758,6 +1050,9 @@ const runUpdateCheck = async ({ alertOnFail }: UpdateCheckOptions) => {
     });
   } catch (error) {
     log.warn("[updater] check failed", error);
+    setUpdateStatus(
+      statusAfterUpdateError(updateStatus, "Update failed. Check again from the menu."),
+    );
     if (!alertOnFail) return;
     await dialog.showMessageBox({
       type: "error",
@@ -775,12 +1070,17 @@ const runUpdateCheck = async ({ alertOnFail }: UpdateCheckOptions) => {
 // here, the boot-time update check never runs (it sits after a successful
 // sidecar start), so a broken app could never self-update its way out.
 const handleFatalSidecarFailure = async (error: unknown) => {
+  showCrashScreen();
   if (app.isPackaged) {
     // Install whatever finishes downloading by the time the user quits the
     // failure dialog; if it downloads while the dialog is open, the regular
     // 'update-downloaded' prompt offers an immediate restart instead.
-    autoUpdater.autoInstallOnAppQuit = true;
-    void runUpdateCheck({ alertOnFail: false });
+    const autoInstallPlan = planFatalAutoInstallOnQuit({
+      packaged: true,
+      retryAfterReset: false,
+    });
+    if (autoInstallPlan.enableDuringFailure) autoUpdater.autoInstallOnAppQuit = true;
+    void runUpdateCheck({ alertOnFail: false, trigger: "boot" });
   }
   // oxlint-disable-next-line executor/no-instanceof-error, executor/no-unknown-error-message -- boundary: sidecar startup failures arrive as plain Node errors and render in a native dialog
   const detail = error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -796,7 +1096,13 @@ const handleFatalSidecarFailure = async (error: unknown) => {
   // Damaged executor state (failed migration, corrupt SQLite) makes startup
   // fail forever — updating can't fix it. Offer the move-aside reset and one
   // immediate retry. Returns true when boot should be attempted again.
-  if (response === 1 && (await confirmResetState())) {
+  const retryAfterReset = response === 1 && (await confirmResetState());
+  const autoInstallPlan = planFatalAutoInstallOnQuit({
+    packaged: app.isPackaged,
+    retryAfterReset,
+  });
+  if (retryAfterReset) {
+    if (autoInstallPlan.restoreAfterRecovery) autoUpdater.autoInstallOnAppQuit = false;
     const { backupDir } = resetExecutorState();
     await announceBackup(backupDir);
     return true;
@@ -812,7 +1118,7 @@ const installApplicationMenu = () => {
       { role: "about" },
       {
         label: "Check for Updates…",
-        click: () => void runUpdateCheck({ alertOnFail: true }),
+        click: () => void runUpdateCheck({ alertOnFail: true, trigger: "manual" }),
       },
       {
         label: "Export Diagnostics…",
@@ -821,6 +1127,10 @@ const installApplicationMenu = () => {
       {
         label: "Report a Problem…",
         click: () => void reportAProblem(),
+      },
+      {
+        label: "Documentation",
+        click: () => void shell.openExternal("https://executor.sh/docs"),
       },
       { type: "separator" },
       ...(isMac
@@ -836,11 +1146,52 @@ const installApplicationMenu = () => {
       { role: "quit" },
     ],
   };
+  // The close-window accelerator (Cmd+W on macOS, Ctrl+W elsewhere) lives on
+  // the `close` role, which the File menu carries. The Window menu's role only
+  // provides Minimize/Zoom/Front, so without an explicit File menu nothing
+  // binds Cmd+W and the window can't be closed from the keyboard.
+  const fileMenu: MenuItemConstructorOptions = {
+    label: "File",
+    submenu: [{ role: "close" }],
+  };
+  // The web shell navigates with browser history (TanStack Router pushState),
+  // but Electron binds none of the history shortcuts by default and the menu is
+  // built from roles, none of which carry Back/Forward. So the standard macOS
+  // Cmd+[ / Cmd+] (Ctrl+[ / Ctrl+] elsewhere) are dead keys inside the desktop
+  // window, with no browser chrome to fall back on. Bind them here, driving the
+  // focused window's navigation history. canGo* guards keep the keys no-ops at
+  // the ends of the stack, matching how they behave in a browser.
+  const navigateHistory = (direction: "back" | "forward") => {
+    const nav = BrowserWindow.getFocusedWindow()?.webContents.navigationHistory;
+    if (!nav) return;
+    if (direction === "back") {
+      if (nav.canGoBack()) nav.goBack();
+    } else if (nav.canGoForward()) {
+      nav.goForward();
+    }
+  };
+  const historyMenu: MenuItemConstructorOptions = {
+    label: "History",
+    submenu: [
+      {
+        label: "Back",
+        accelerator: "CmdOrCtrl+[",
+        click: () => navigateHistory("back"),
+      },
+      {
+        label: "Forward",
+        accelerator: "CmdOrCtrl+]",
+        click: () => navigateHistory("forward"),
+      },
+    ],
+  };
   Menu.setApplicationMenu(
     Menu.buildFromTemplate([
       appMenu,
+      fileMenu,
       { role: "editMenu" },
       { role: "viewMenu" },
+      historyMenu,
       { role: "windowMenu" },
     ]),
   );
@@ -849,20 +1200,22 @@ const installApplicationMenu = () => {
 const boot = async () => {
   installDockIcon();
   installApplicationMenu();
+  await showStartupWindow();
   setupAutoUpdater();
+  applyFakeUpdateFromEnv();
   registerIpcHandlers();
   // A sidecar that dies under a live window would leave the web UI failing
   // every request with no explanation. Swap in the crash screen — its
   // buttons drive the regular preload bridge (restart / export diagnostics).
-  onUnexpectedSidecarExit(() => {
-    const window = liveMainWindow();
-    if (!window) return;
-    const html = sidecarCrashHtml({ reported: errorReportingEnabled });
-    void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+  onUnexpectedSidecarExit((notice) => {
+    // An expected shutdown (an interrupt aimed at the app) still leaves the web
+    // UI dead, so the screen is the same — it just must not claim a crash
+    // report was sent when none was.
+    showCrashScreen(liveMainWindow(), { reported: notice.reported });
     // A crashing sidecar may be a broken release — quietly stage any
     // available update so the install prompt appears on its own (same
     // self-heal as the fatal startup path).
-    void runUpdateCheck({ alertOnFail: false });
+    void runUpdateCheck({ alertOnFail: false, trigger: "boot" });
   });
   // Prefer an OS-supervised daemon: attach to one that's running, kick one
   // that's installed, or offer to install on first run. Quitting the app then
@@ -878,7 +1231,7 @@ const boot = async () => {
       try {
         await createWindow(supervised);
         armSupervisedMonitor();
-        void runUpdateCheck({ alertOnFail: false });
+        void runUpdateCheck({ alertOnFail: false, trigger: "boot" });
         return;
       } catch (error) {
         log.warn("Failed to load supervised daemon; falling back to managed sidecar", error);
@@ -910,6 +1263,11 @@ const boot = async () => {
   // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: renderer navigation failure must show the startup recovery dialog, not a black window
   try {
     await createWindow(connection);
+    // The fallback can adopt a daemon that owns the data dir instead of
+    // spawning (attach-on-conflict). Like the primary supervised path, watch an
+    // adopted daemon with the supervised monitor — it has no child process for
+    // onUnexpectedSidecarExit to observe.
+    if (connection.supervisedDaemon) armSupervisedMonitor();
   } catch (error) {
     log.error("Failed to load managed sidecar web UI", error);
     const failedConnection = connection;
@@ -948,7 +1306,7 @@ const boot = async () => {
   // Check at boot. If an update is available, autoDownload pulls it and
   // the 'update-downloaded' handler fires the install dialog. Silent on
   // no-update / failure so we don't bother users on every launch.
-  void runUpdateCheck({ alertOnFail: false });
+  void runUpdateCheck({ alertOnFail: false, trigger: "boot" });
 };
 
 if (ensureSingleInstance()) {

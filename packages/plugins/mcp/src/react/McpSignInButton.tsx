@@ -12,6 +12,7 @@ import { connectionsAllAtom } from "@executor-js/react/api/atoms";
 import { AddAccountModal } from "@executor-js/react/components/add-account-modal";
 import { OAuthSignInButton } from "@executor-js/react/plugins/oauth-sign-in";
 import type { AuthMethod } from "@executor-js/react/lib/auth-placements";
+import { useCanCreateWorkspaceConnections } from "@executor-js/react/multiplayer/use-admin-nav";
 
 import { mcpServerAtom } from "./atoms";
 import type { McpAuthMethod } from "../sdk/types";
@@ -28,12 +29,13 @@ import type { McpAuthMethod } from "../sdk/types";
 // a non-org host like local), never read from an ambient owner.
 // ---------------------------------------------------------------------------
 
-export default function McpSignInButton(props: { sourceId: string; owner?: Owner }) {
-  const slug = IntegrationSlug.make(props.sourceId);
+export default function McpSignInButton(props: { integrationId: string; owner?: Owner }) {
+  const slug = IntegrationSlug.make(props.integrationId);
   const targetOwner: Owner = props.owner ?? "org";
   const serverResult = useAtomValue(mcpServerAtom(slug));
   const connectionsResult = useAtomValue(connectionsAllAtom);
   const [modalOpen, setModalOpen] = useState(false);
+  const canCreateWorkspaceConnections = useCanCreateWorkspaceConnections();
 
   const server = AsyncResult.isSuccess(serverResult) ? serverResult.value : null;
   const remote = server !== null && server.config.transport === "remote" ? server.config : null;
@@ -77,7 +79,9 @@ export default function McpSignInButton(props: { sourceId: string; owner?: Owner
     [modalOpen, oauthMethod, server, slug, targetOwner],
   );
 
-  if (oauthMethod === null) return null;
+  if (oauthMethod === null || (targetOwner === "org" && !canCreateWorkspaceConnections)) {
+    return null;
+  }
 
   return (
     <>

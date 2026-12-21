@@ -13,9 +13,9 @@
 // ---------------------------------------------------------------------------
 
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Predicate, Schema } from "effect";
+import { Effect, Option, Predicate, Schema } from "effect";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/unstable/httpapi";
-import { FetchHttpClient, HttpServerRequest } from "effect/unstable/http";
+import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 
 import {
   createExecutor,
@@ -24,6 +24,7 @@ import {
   IntegrationAlreadyExistsError,
   IntegrationSlug,
   ToolAddress,
+  makeInMemoryBlobStore,
 } from "@executor-js/sdk";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +34,7 @@ import {
   makeTestConfig,
   makeTestWorkspaceHarness,
   memoryCredentialsPlugin,
+  serveTestHttpApp,
   typeCheckOutputTypeScript,
 } from "@executor-js/sdk/testing";
 
@@ -40,8 +42,10 @@ import { openApiPlugin } from "./plugin";
 import { type AuthenticationInput } from "./types";
 import {
   addOpenApiTestConnection,
-  makeOpenApiHttpApiTestSourceConfig,
+  makeOpenApiHttpApiTestIntegrationConfig,
+  makeOpenApiTestSpecJson,
   serveMutableOpenApiSpecTestServer,
+  serveOpenApiEchoTestServer,
   serveOpenApiHttpApiTestServer,
   unwrapInvocation,
 } from "../testing";
@@ -51,6 +55,21 @@ const TOOL_ERROR_TYPESCRIPT =
 
 const testPlugins = (httpClientLayer = FetchHttpClient.layer) =>
   [openApiPlugin({ httpClientLayer }), memoryCredentialsPlugin()] as const;
+
+const recordingBlobStore = () => {
+  const base = makeInMemoryBlobStore();
+  let writes = 0;
+  return {
+    store: {
+      ...base,
+      put: (namespace: string, key: string, value: string) =>
+        Effect.sync(() => {
+          writes += 1;
+        }).pipe(Effect.andThen(base.put(namespace, key, value))),
+    },
+    writeCount: () => writes,
+  };
+};
 
 // ---------------------------------------------------------------------------
 // Define a test API with Effect HttpApi
@@ -103,7 +122,7 @@ const ItemsGroup = HttpApiGroup.make("items")
 const TestApi = HttpApi.make("testApi").add(ItemsGroup);
 
 const testApiSpecText = () => {
-  const spec = makeOpenApiHttpApiTestSourceConfig(TestApi, {}).spec;
+  const spec = makeOpenApiHttpApiTestIntegrationConfig(TestApi, {}).spec;
   if (spec.kind === "blob") return spec.value;
   return spec.url;
 };
@@ -257,6 +276,40 @@ const servePluginTestApi = () =>
     handlersLayer: ItemsGroupLive,
   });
 
+const recordValue = (value: unknown): Record<string, unknown> | undefined =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value))
+    : undefined;
+
+const withEchoCookieParameter = (spec: Record<string, unknown>): Record<string, unknown> => {
+  const paths = recordValue(spec.paths);
+  const pathItem = recordValue(paths?.["/echo-headers"]);
+  const get = recordValue(pathItem?.get);
+  if (!paths || !pathItem || !get) return spec;
+  const parameters = Array.isArray(get.parameters) ? get.parameters : [];
+  return {
+    ...spec,
+    paths: {
+      ...paths,
+      "/echo-headers": {
+        ...pathItem,
+        get: {
+          ...get,
+          parameters: [
+            ...parameters,
+            {
+              name: "sessionId",
+              in: "cookie",
+              required: true,
+              schema: { type: "string" },
+            },
+          ],
+        },
+      },
+    },
+  };
+};
+
 // An apiKey auth template that places the connection value into `x-api-key`.
 const apiKeyTemplate: AuthenticationInput = {
   slug: AuthTemplateSlug.make("apiKey"),
@@ -272,6 +325,63 @@ const oauthTemplate: AuthenticationInput = {
   tokenUrl: "https://auth.example.test/token",
   scopes: ["read"],
 };
+
+const serveOAuthDiscoverableOpenApiSpec = () =>
+  Effect.gen(function* () {
+    let baseUrl = "";
+    const server = yield* serveTestHttpApp((request) => {
+      if (request.url.includes("/api/schema")) {
+        return Effect.succeed(
+          HttpServerResponse.jsonUnsafe({
+            openapi: "3.0.0",
+            info: { title: "PostHog-like API", version: "1.0.0" },
+            paths: {
+              "/api/projects/": {
+                get: {
+                  operationId: "projects_list",
+                  security: [{ PersonalAPIKeyAuth: ["project:read", "wizard_session:write"] }],
+                  responses: { "200": { description: "OK" } },
+                },
+              },
+            },
+            components: {
+              securitySchemes: {
+                PersonalAPIKeyAuth: { type: "http", scheme: "bearer" },
+              },
+            },
+          }),
+        );
+      }
+      if (request.url.includes("/.well-known/oauth-protected-resource")) {
+        return Effect.succeed(
+          HttpServerResponse.jsonUnsafe({
+            resource: baseUrl,
+            authorization_servers: [baseUrl],
+            scopes_supported: ["project:read"],
+          }),
+        );
+      }
+      if (request.url.includes("/.well-known/oauth-authorization-server")) {
+        return Effect.succeed(
+          HttpServerResponse.jsonUnsafe({
+            issuer: baseUrl,
+            authorization_endpoint: `${baseUrl}/oauth/authorize/`,
+            token_endpoint: `${baseUrl}/oauth/token/`,
+            registration_endpoint: `${baseUrl}/oauth/register/`,
+            client_id_metadata_document_supported: true,
+            response_types_supported: ["code"],
+            grant_types_supported: ["authorization_code"],
+            code_challenge_methods_supported: ["S256"],
+            token_endpoint_auth_methods_supported: ["none"],
+            scopes_supported: ["project:read"],
+          }),
+        );
+      }
+      return Effect.succeed(HttpServerResponse.text("not found", { status: 404 }));
+    });
+    baseUrl = server.baseUrl;
+    return server;
+  });
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -289,6 +399,57 @@ describe("OpenAPI Plugin", () => {
 
         expect(preview.operationCount).toBeGreaterThanOrEqual(2);
         expect(preview.servers).toBeDefined();
+      }),
+    ),
+  );
+
+  it.effect("previewSpec discovers OAuth metadata from a URL-hosted bearer spec", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* serveOAuthDiscoverableOpenApiSpec();
+        const executor = yield* createExecutor(
+          makeTestConfig({ plugins: testPlugins(server.httpClientLayer) }),
+        );
+
+        const preview = yield* executor.openapi.previewSpec(server.url("/api/schema/"));
+
+        expect(preview.headerPresets.map((preset) => preset.label)).toContain("Bearer Token");
+        expect(preview.oauth2Presets).toHaveLength(1);
+        const oauth = preview.oauth2Presets[0]!;
+        expect(oauth.securitySchemeName).toBe("DiscoveredOAuth2");
+        expect(oauth.flow).toBe("authorizationCode");
+        expect(oauth.tokenUrl).toBe(`${server.baseUrl}/oauth/token/`);
+        expect(Option.getOrNull(oauth.resource)).toBe(server.baseUrl);
+        expect(oauth.supportsClientIdMetadataDocument).toBe(true);
+        expect(oauth.scopes).toEqual({ "project:read": "" });
+
+        yield* executor.openapi.addSpec({
+          spec: { kind: "url", url: server.url("/api/schema/") },
+          slug: "posthog_like",
+          baseUrl: server.baseUrl,
+        });
+        const config = yield* executor.openapi.getConfig("posthog_like");
+        expect(
+          (config?.authenticationTemplate ?? []).map((template) => ({
+            slug: String(template.slug),
+            kind: template.kind,
+            ...(template.kind === "oauth2"
+              ? {
+                  resource: template.resource ?? null,
+                  supportsClientIdMetadataDocument:
+                    template.supportsClientIdMetadataDocument === true,
+                }
+              : {}),
+          })),
+        ).toEqual([
+          { slug: "apikey-0", kind: "apikey" },
+          {
+            slug: "oauth-DiscoveredOAuth2",
+            kind: "oauth2",
+            resource: server.baseUrl,
+            supportsClientIdMetadataDocument: true,
+          },
+        ]);
       }),
     ),
   );
@@ -350,6 +511,56 @@ describe("OpenAPI Plugin", () => {
       expect(integration?.slug).toBe(IntegrationSlug.make("runtime"));
       expect((yield* executor.integrations.list()).map((i) => String(i.slug))).toContain("runtime");
     }),
+  );
+
+  it.effect("invokes static updateSpec through executor.execute", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const specServer = yield* serveMutableOpenApiSpecTestServer({ initialApi: TestApi });
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+        yield* executor.openapi.addSpec({
+          spec: { kind: "url", url: specServer.specUrl },
+          slug: "runtime_update",
+          baseUrl: specServer.baseUrl,
+          authenticationTemplate: [apiKeyTemplate],
+        });
+        yield* executor.connections.create({
+          owner: "org",
+          name: ConnectionName.make("main"),
+          integration: IntegrationSlug.make("runtime_update"),
+          template: AuthTemplateSlug.make("apiKey"),
+          value: "secret-key-123",
+        });
+
+        const EvolvedItems = HttpApiGroup.make("items").add(
+          HttpApiEndpoint.get("listItems", "/items", { success: Schema.Array(Item) }),
+        );
+        const Widgets = HttpApiGroup.make("widgets").add(
+          HttpApiEndpoint.get("listWidgets", "/widgets", { success: Schema.Array(Item) }),
+        );
+        yield* specServer.setApi(HttpApi.make("testApi").add(EvolvedItems).add(Widgets));
+
+        const result = unwrapInvocation(
+          yield* executor.execute(ToolAddress.make("executor.openapi.updateSpec"), {
+            slug: "runtime_update",
+          }),
+        ).data as {
+          slug: string;
+          toolCount: number;
+          addedTools: readonly string[];
+          removedTools: readonly string[];
+        };
+
+        expect(result.slug).toBe("runtime_update");
+        expect(result.addedTools).toEqual(["widgets.listWidgets"]);
+        expect(result.removedTools).toContain("items.queryRows");
+
+        const toolNames = (yield* executor.tools.list()).map((item) => String(item.name));
+        expect(toolNames).toContain("widgets.listWidgets");
+        expect(toolNames).not.toContain("items.queryRows");
+      }),
+    ),
   );
 
   it.effect("static previewSpec returns actionable tool failures", () =>
@@ -456,6 +667,106 @@ describe("OpenAPI Plugin", () => {
     ),
   );
 
+  it.effect("rejects invalid args before raising the approval elicitation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* servePluginTestApi();
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+        const conn = yield* addOpenApiTestConnection(executor, server, { slug: "test" });
+        const calls = { count: 0 };
+        // createItem requires approval (POST) and a request body. Omitting
+        // the body must fail pre-flight validation WITHOUT consuming an
+        // approval: the user would otherwise approve a call that can only
+        // fail.
+        const failure = yield* executor
+          .execute(
+            conn.address("items.createItem"),
+            {},
+            {
+              onElicitation: () =>
+                Effect.sync(() => {
+                  calls.count++;
+                  return { action: "accept" as const, content: {} };
+                }),
+            },
+          )
+          .pipe(Effect.flip);
+
+        expect(calls.count).toBe(0);
+        expect(Predicate.isTagged(failure, "ToolInvocationError")).toBe(true);
+        // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: asserts the exact caller-facing message the pre-flight failure carries
+        expect((failure as { message: string }).message).toBe("Missing required request body");
+      }),
+    ),
+  );
+
+  it.effect("rejects unknown args before raising the approval elicitation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* servePluginTestApi();
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+        const conn = yield* addOpenApiTestConnection(executor, server, { slug: "test" });
+        const calls = { count: 0 };
+        const failure = yield* executor
+          .execute(
+            conn.address("items.createItem"),
+            { body: { name: "New item" }, doesNotExist: "nope" },
+            {
+              onElicitation: () =>
+                Effect.sync(() => {
+                  calls.count++;
+                  return { action: "accept" as const, content: {} };
+                }),
+            },
+          )
+          .pipe(Effect.flip);
+
+        expect(calls.count).toBe(0);
+        expect(Predicate.isTagged(failure, "ToolInvocationError")).toBe(true);
+        // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: asserts the exact caller-facing message the pre-flight failure carries
+        const message = (failure as { message: string }).message;
+        expect(message).toContain('Unknown argument "doesNotExist".');
+        expect(message).toContain("This operation accepts:");
+        expect(message).toContain("body");
+      }),
+    ),
+  );
+
+  it.effect("redirects requestBody callers to the accepted body argument", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* servePluginTestApi();
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+        const conn = yield* addOpenApiTestConnection(executor, server, { slug: "test" });
+        const calls = { count: 0 };
+        const failure = yield* executor
+          .execute(
+            conn.address("items.createItem"),
+            { requestBody: { name: "New item" } },
+            {
+              onElicitation: () =>
+                Effect.sync(() => {
+                  calls.count++;
+                  return { action: "accept" as const, content: {} };
+                }),
+            },
+          )
+          .pipe(Effect.flip);
+
+        expect(calls.count).toBe(0);
+        expect(Predicate.isTagged(failure, "ToolInvocationError")).toBe(true);
+        // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: asserts the exact caller-facing message the pre-flight failure carries
+        const message = (failure as { message: string }).message;
+        expect(message).toContain('Unknown argument "requestBody".');
+        expect(message).toContain("This operation accepts:");
+        expect(message).toContain("body");
+      }),
+    ),
+  );
+
   it.effect("describes OpenAPI invocation results payload-first with http meta beside data", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -514,6 +825,128 @@ describe("OpenAPI Plugin", () => {
     ),
   );
 
+  it.effect("rejects unknown GET arguments locally", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* servePluginTestApi();
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+        const conn = yield* addOpenApiTestConnection(executor, server, { slug: "test" });
+        const failure = yield* executor
+          .execute(conn.address("items.getItem"), {
+            itemId: "2",
+            doesNotExist: "nope",
+          })
+          .pipe(Effect.flip);
+
+        expect(Predicate.isTagged(failure, "ToolInvocationError")).toBe(true);
+        // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: asserts the exact caller-facing message the pre-flight failure carries
+        const message = (failure as { message: string }).message;
+        expect(message).toContain('Unknown argument "doesNotExist".');
+        expect(message).toContain("This operation accepts:");
+        expect(message).toContain("itemId");
+      }),
+    ),
+  );
+
+  it.effect("accepts the server selector for multi-server operations", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* servePluginTestApi();
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+        const multiServer = {
+          ...server,
+          specJson: makeOpenApiTestSpecJson(TestApi, {
+            transformSpec: (spec) => ({
+              ...spec,
+              servers: [{ url: "https://unused.example" }, { url: server.baseUrl }],
+            }),
+          }),
+        };
+
+        const conn = yield* addOpenApiTestConnection(
+          executor,
+          multiServer,
+          { slug: "multi_server", baseUrl: null },
+          { value: "token" },
+        );
+        const result = unwrapInvocation(
+          yield* executor.execute(conn.address("items.getItem"), {
+            itemId: "2",
+            server: { url: server.baseUrl },
+          }),
+        );
+
+        expect(result.error).toBeNull();
+        expect(result.data).toEqual({ id: 2, name: "Gadget" });
+      }),
+    ),
+  );
+
+  it.effect("serializes cookie parameters and container aliases after configured cookies", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* serveOpenApiEchoTestServer({
+          transformSpec: withEchoCookieParameter,
+        });
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+        const conn = yield* addOpenApiTestConnection(executor, server, {
+          slug: "cookie_params",
+          headers: { Cookie: "configured=yes" },
+        });
+        yield* server.clearRequests;
+
+        const result = unwrapInvocation(
+          yield* executor.execute(conn.address("items.echoHeaders"), {
+            sessionId: "session-123",
+          }),
+        );
+        const aliasResult = unwrapInvocation(
+          yield* executor.execute(conn.address("items.echoHeaders"), {
+            cookies: { sessionId: "session-456" },
+          }),
+        );
+        const requests = yield* server.requests;
+
+        expect(result.error).toBeNull();
+        expect(aliasResult.error).toBeNull();
+        expect(requests).toHaveLength(2);
+        expect(requests[0]?.headers.cookie).toBe("configured=yes; sessionId=session-123");
+        expect(requests[1]?.headers.cookie).toBe("configured=yes; sessionId=session-456");
+      }),
+    ),
+  );
+
+  it.effect("rejects only unknown arguments beside declared cookie parameters", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const server = yield* serveOpenApiEchoTestServer({
+          transformSpec: withEchoCookieParameter,
+        });
+        const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+        const conn = yield* addOpenApiTestConnection(executor, server, {
+          slug: "cookie_unknown",
+        });
+        yield* server.clearRequests;
+
+        const failure = yield* executor
+          .execute(conn.address("items.echoHeaders"), {
+            sessionId: "session-123",
+            doesNotExist: "nope",
+          })
+          .pipe(Effect.flip);
+        const requests = yield* server.requests;
+
+        expect(Predicate.isTagged(failure, "ToolInvocationError")).toBe(true);
+        // oxlint-disable-next-line executor/no-unknown-error-message -- boundary: asserts the exact caller-facing message the pre-flight failure carries
+        const message = (failure as { message: string }).message;
+        expect(message).toMatch(/^Unknown argument "doesNotExist"\./);
+        expect(message).toContain("sessionId");
+        expect(requests).toEqual([]);
+      }),
+    ),
+  );
+
   it.effect("surfaces structured validation errors from OpenAPI tool calls", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -525,9 +958,6 @@ describe("OpenAPI Plugin", () => {
         const result = unwrapInvocation(
           yield* executor.execute(conn.address("items.queryRows"), {
             entryTypeId: "18538",
-            query: JSON.stringify([{ DisplayName: "Example" }]),
-            limit: 10,
-            skip: 0,
           }),
         );
 
@@ -935,6 +1365,33 @@ paths:
         expect(connections.map((c) => String(c.name))).toEqual(["main"]);
       }),
     ),
+  );
+
+  it.effect("denies member updateSpec before writing an org blob", () =>
+    Effect.gen(function* () {
+      const blobs = recordingBlobStore();
+      const config = makeTestConfig({ plugins: testPlugins() });
+      const admin = yield* createExecutor({ ...config, blobs: blobs.store });
+      yield* admin.openapi.addSpec({
+        spec: { kind: "blob", value: testApiSpecText() },
+        slug: "guarded-update",
+      });
+      const writesBeforeDeniedUpdate = blobs.writeCount();
+      const member = yield* createExecutor({
+        ...config,
+        blobs: blobs.store,
+        orgWrites: "denied",
+      });
+
+      const error = yield* member.openapi
+        .updateSpec("guarded-update", {
+          spec: { kind: "blob", value: testApiSpecText() },
+        })
+        .pipe(Effect.flip);
+
+      expect(Predicate.isTagged(error, "OrgWriteDeniedError")).toBe(true);
+      expect(blobs.writeCount()).toBe(writesBeforeDeniedUpdate);
+    }),
   );
 
   it.effect("updateSpec accepts new inline content for blob-sourced integrations", () =>

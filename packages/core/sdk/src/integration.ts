@@ -1,4 +1,5 @@
 import type { IntegrationSlug } from "./ids";
+import type { EnterpriseIdentityProviderDescriptor } from "./oauth-client";
 
 /* Core knows only an integration's catalog identity — slug + description + which
  * plugin (`kind`) owns it. The type-specific shape (openapi auth templates + spec,
@@ -22,12 +23,15 @@ import type { IntegrationSlug } from "./ids";
 export interface IntegrationDisplayDescriptor {
   /** Non-secret URL suitable for display metadata such as favicons. */
   readonly url?: string;
+  /** Catalog family derived from plugin config for grouped display. */
+  readonly family?: string;
 }
 
-/** Where a credential value is carried on the outbound request. Mirrors the
- *  client's `Placement`. */
+/** Where a credential value is carried. `header`/`query` place it on an
+ *  outbound HTTP request (mirrors the client's `Placement`); `env` injects it
+ *  as an environment variable for a stdio (subprocess) integration. */
 export interface AuthPlacementDescriptor {
-  readonly carrier: "header" | "query";
+  readonly carrier: "header" | "query" | "env";
   readonly name: string;
   /** Literal prepended to the value (e.g. `"Bearer "`). Empty when bare. */
   readonly prefix: string;
@@ -51,11 +55,23 @@ export interface AuthMethodOAuthDescriptor {
   readonly discoveryUrl?: string;
   readonly authorizationUrl?: string;
   readonly tokenUrl?: string;
+  readonly resource?: string | null;
   readonly scopes?: readonly string[];
   readonly registrationEndpoint?: string;
   /** True when the integration is known to support RFC 7591 dynamic client
    *  registration (drives the transparent auto-register connect flow). */
   readonly supportsDynamicRegistration?: boolean;
+  /** True when the authorization server supports Client ID Metadata Document
+   *  clients. The UI can create a local public OAuth client using this host's
+   *  metadata-document URL as `client_id`, with no provider app registration. */
+  readonly supportsClientIdMetadataDocument?: boolean;
+  /** The enterprise identity provider this integration is configured to obtain
+   *  identity assertions from (MCP Enterprise-Managed Authorization). Present
+   *  only when the deployment has declared one for this integration; the
+   *  connect path still verifies at discovery time that the server advertises
+   *  the ID-JAG grant profile, and falls back to the interactive flow when it
+   *  does not. */
+  readonly enterpriseIdentityProvider?: EnterpriseIdentityProviderDescriptor;
 }
 
 /** A single declared auth method on an integration's catalog response. */
@@ -94,6 +110,8 @@ export interface Integration {
   /** Non-secret display URL derived by the owning plugin from opaque config.
    *  Used for catalog favicons; never includes credentials or plugin config. */
   readonly displayUrl?: string;
+  /** Catalog family derived by the owning plugin from opaque config. */
+  readonly family?: string;
 }
 
 /** Plugin-owned, opaque-to-core configuration stored on the integration row. The
@@ -141,6 +159,20 @@ export const mergeAuthTemplates = <T extends { readonly slug: string }>(
   }
   return result;
 };
+
+/**
+ * A durable change to the integration catalog, emitted through
+ * `ExecutorConfig.onIntegrationChange`: a row was created (`added` — upsert
+ * re-registers of an existing slug do not fire) or removed. The hook is a
+ * neutral notification seam — hosts decide what to do with it (the non-cloud
+ * hosts feed product analytics); core carries no analytics vocabulary.
+ */
+export interface IntegrationChangeEvent {
+  readonly kind: "added" | "removed";
+  /** The owning plugin's id (`openapi`, `mcp`, `graphql`, ...). */
+  readonly pluginKey: string;
+  readonly slug: IntegrationSlug;
+}
 
 /** What a plugin's extension method passes to `ctx.core.integrations.register`.
  *  The v2 analog of v1's `SourceInput`, minus the per-source tool list (tools are

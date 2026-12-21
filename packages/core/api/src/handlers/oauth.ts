@@ -18,6 +18,7 @@ import {
   OAuthSessionNotFoundError,
   OAuthStartError,
   OAuthState,
+  isUserActionableError,
   type Connection,
   type ConnectResult,
 } from "@executor-js/sdk";
@@ -45,6 +46,7 @@ const connectionToResponse = (c: Connection) => ({
   oauthClient: c.oauthClient ?? null,
   oauthClientOwner: c.oauthClientOwner ?? null,
   oauthScope: c.oauthScope ?? null,
+  missingOAuthScopes: c.missingOAuthScopes ?? [],
 });
 
 const startResultToResponse = (result: ConnectResult) =>
@@ -56,7 +58,8 @@ const startResultToResponse = (result: ConnectResult) =>
         state: result.state,
       };
 
-const toPopupErrorMessage = (error: unknown): PopupErrorMessage => {
+/** What the OAuth popup shows for a failed callback. Exported for its test. */
+export const toPopupErrorMessage = (error: unknown): PopupErrorMessage => {
   const completeError = decodeOAuthCompleteError(error);
   if (Option.isSome(completeError))
     return {
@@ -85,6 +88,11 @@ const toPopupErrorMessage = (error: unknown): PopupErrorMessage => {
       details: `State: ${sessionNotFound.value.state}`,
     };
 
+  // A refusal the user can act on (connecting needs a workspace admin, or the
+  // host has paused changes to the workspace) says why.
+  if (isUserActionableError(error))
+    return { short: "Could not complete authentication", details: error.userMessage };
+
   return { short: "Authentication failed" };
 };
 
@@ -102,7 +110,9 @@ export const OAuthHandlers = HttpApiBuilder.group(ExecutorApi, "oauth", (handler
             grant: payload.grant,
             clientId: payload.clientId,
             clientSecret: payload.clientSecret,
+            tokenEndpointAuthMethod: payload.tokenEndpointAuthMethod,
             resource: payload.resource ?? null,
+            origin: { kind: "manual", integration: payload.originIntegration ?? null },
           });
           return { client };
         }),
@@ -115,6 +125,7 @@ export const OAuthHandlers = HttpApiBuilder.group(ExecutorApi, "oauth", (handler
           const client = yield* executor.oauth.registerDynamicClient({
             owner: payload.owner,
             slug: payload.slug,
+            issuer: payload.issuer ?? null,
             registrationEndpoint: payload.registrationEndpoint,
             authorizationUrl: payload.authorizationUrl,
             tokenUrl: payload.tokenUrl,
@@ -158,7 +169,12 @@ export const OAuthHandlers = HttpApiBuilder.group(ExecutorApi, "oauth", (handler
             integration: payload.integration,
             template: payload.template,
             identityLabel: payload.identityLabel,
+            newConnection: payload.newConnection,
             redirectUri: payload.redirectUri,
+            // Enterprise-managed authorization inputs. Ignored by every other
+            // grant, and REQUIRED by `id_jag` — the identity assertion is held
+            // by the caller, never by the server.
+            enterprise: payload.enterprise,
           });
           return startResultToResponse(result);
         }),
@@ -203,13 +219,16 @@ export const OAuthHandlers = HttpApiBuilder.group(ExecutorApi, "oauth", (handler
           const html = yield* runOAuthCallback({
             complete: ({ state, code, callbackDomain }) =>
               executor.oauth
-                .complete({
-                  // `runOAuthCallback`'s `state` is a raw string from the URL;
-                  // the SDK speaks the branded `OAuthState` (nominal brand).
-                  state: OAuthState.make(state),
-                  code: code ?? "",
-                  callbackDomain,
-                })
+                .complete(
+                  {
+                    // `runOAuthCallback`'s `state` is a raw string from the URL;
+                    // the SDK speaks the branded `OAuthState` (nominal brand).
+                    state: OAuthState.make(state),
+                    code: code ?? "",
+                    callbackDomain,
+                  },
+                  { toolSync: "background" },
+                )
                 .pipe(
                   Effect.tapError((cause: unknown) =>
                     Effect.logError("OAuth callback completion failed", cause),

@@ -4,6 +4,7 @@ import * as Exit from "effect/Exit";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import { Check, ExternalLink, Loader2, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { offeredPersistence } from "@executor-js/sdk";
 import { ToolAddress } from "@executor-js/sdk/shared";
 
 import { pausedExecutionAtom, resumeExecution, toolSchemaAtom } from "../api/atoms";
@@ -11,6 +12,8 @@ import { trackEvent } from "../api/analytics";
 import { Button } from "../components/button";
 import { CopyButton } from "../components/copy-button";
 import { type ElicitationAction, useElicitationApproval } from "../components/elicitation-approval";
+import { Label } from "../components/label";
+import { NativeSelect, NativeSelectOption } from "../components/native-select";
 import { Skeleton } from "../components/skeleton";
 import {
   argumentDescription,
@@ -105,6 +108,16 @@ type PausedInteractionView = {
   readonly url: string | null;
   readonly requestedSchema: unknown;
   readonly address: string | null;
+  /** Scopes the upstream offers to remember an approval for; empty when
+   *  accepting is one-time and there is nothing to choose. */
+  readonly offeredPersistence: readonly string[];
+};
+
+/** Labels for the persistence scopes Codex plugins use. An unfamiliar scope
+ *  is shown as the upstream spelled it rather than hidden. */
+const persistenceLabel: Record<string, string> = {
+  session: "For this session",
+  always: "Always",
 };
 
 const decodeJsonPreview = Schema.decodeUnknownOption(Schema.UnknownFromJsonString);
@@ -116,6 +129,7 @@ const PausedInteractionInfo = Schema.Struct({
   requestedSchema: Schema.optional(Schema.Unknown),
   address: Schema.optional(Schema.String),
   toolId: Schema.optional(Schema.String),
+  meta: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 });
 const PausedStructured = Schema.Struct({
   executionId: Schema.optional(Schema.String),
@@ -168,6 +182,7 @@ const interactionFromPausedInfo = (paused: PausedExecutionInfo): PausedInteracti
     url: interaction.url ?? null,
     requestedSchema: interaction.requestedSchema,
     address,
+    offeredPersistence: offeredPersistence(interaction.meta),
   };
 };
 
@@ -179,10 +194,18 @@ export function ResumeApprovalPage(props: { executionId: string }) {
   const doResume = useAtomSet(resumeExecution, { mode: "promiseExit" });
 
   const resume = useCallback(
-    (executionId: string, action: ElicitationAction, content?: Record<string, unknown>) =>
+    (
+      executionId: string,
+      action: ElicitationAction,
+      content?: Record<string, unknown>,
+      persist?: string,
+    ) =>
       doResume({
         params: { executionId },
-        payload: action === "accept" ? { action, content: content ?? {} } : { action },
+        payload:
+          action === "accept"
+            ? { action, content: content ?? {}, ...(persist === undefined ? {} : { persist }) }
+            : { action },
       }),
     [doResume],
   );
@@ -197,6 +220,7 @@ export function ResumeApprovalPageView(props: {
     executionId: string,
     action: ElicitationAction,
     content?: Record<string, unknown>,
+    persist?: string,
   ) => Promise<Exit.Exit<ResumeExecutionResult, unknown>>;
   unavailableMessage?: string;
 }) {
@@ -204,6 +228,9 @@ export function ResumeApprovalPageView(props: {
   const [status, setStatus] = useState<ResumeStatus>({ state: "idle" });
   const [currentExecutionId, setCurrentExecutionId] = useState(executionId);
   const [nextPaused, setNextPaused] = useState<PausedExecutionInfo | null>(null);
+  // "" is the one-time approval; anything else is a scope the upstream
+  // offered. Reset with the execution, since the next pause may offer none.
+  const [persist, setPersist] = useState("");
   const displayedPaused = nextPaused ?? (AsyncResult.isSuccess(paused) ? paused.value : null);
   const approval = useElicitationApproval(requestedSchemaFromPausedInfo(displayedPaused));
   const interaction = displayedPaused ? interactionFromPausedInfo(displayedPaused) : null;
@@ -220,6 +247,7 @@ export function ResumeApprovalPageView(props: {
   useEffect(() => {
     setCurrentExecutionId(executionId);
     setNextPaused(null);
+    setPersist("");
     setStatus({ state: "idle" });
   }, [executionId]);
 
@@ -237,7 +265,12 @@ export function ResumeApprovalPageView(props: {
       if (content === null) return;
 
       setStatus({ state: "submitting", action });
-      const exit = await resume(currentExecutionId, action, content);
+      const exit = await resume(
+        currentExecutionId,
+        action,
+        content,
+        action === "accept" && persist !== "" ? persist : undefined,
+      );
 
       if (Exit.isFailure(exit)) {
         trackEvent("resume_approval_submitted", {
@@ -274,6 +307,7 @@ export function ResumeApprovalPageView(props: {
         });
         setCurrentExecutionId(nextExecutionId);
         setNextPaused({ text: exit.value.text, structured: exit.value.structured });
+        setPersist("");
         setStatus({ state: "idle" });
         return;
       }
@@ -290,12 +324,13 @@ export function ResumeApprovalPageView(props: {
         text: exit.value.text || "The paused execution has been resumed.",
       });
     },
-    [approval, currentExecutionId, interaction, resume],
+    [approval, currentExecutionId, interaction, persist, resume],
   );
 
   const busy = status.state === "submitting";
   const done = status.state === "done";
   const canSubmit = Boolean(displayedPaused) && !busy && !done;
+  const unavailable = !nextPaused && AsyncResult.isFailure(paused);
 
   return (
     <main className="flex min-h-full items-center justify-center bg-background px-4 py-8">
@@ -306,10 +341,14 @@ export function ResumeApprovalPageView(props: {
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-xs font-medium uppercase tracking-wider text-muted-foreground">
-              {header.eyebrow}
+              {unavailable ? "Resume execution" : header.eyebrow}
             </p>
-            <h1 className="mt-1 text-xl font-semibold text-foreground">{header.title}</h1>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">{header.description}</p>
+            <h1 className="mt-1 text-xl font-semibold text-foreground">
+              {unavailable ? "Resume execution" : header.title}
+            </h1>
+            {!unavailable && (
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">{header.description}</p>
+            )}
           </div>
         </div>
 
@@ -319,6 +358,8 @@ export function ResumeApprovalPageView(props: {
               interaction={interaction}
               approvalFields={approval.fields}
               variant={variant}
+              persist={persist}
+              onPersistChange={setPersist}
             />
           ) : (
             AsyncResult.match(paused, {
@@ -340,6 +381,8 @@ export function ResumeApprovalPageView(props: {
                   interaction={interaction}
                   approvalFields={approval.fields}
                   variant={variant}
+                  persist={persist}
+                  onPersistChange={setPersist}
                 />
               ),
             })
@@ -366,7 +409,11 @@ export function ResumeApprovalPageView(props: {
             <span className="text-xs font-medium text-muted-foreground">Request ID </span>
             <code className="break-all font-mono text-xs text-foreground">{shortExecutionId}</code>
           </div>
-          {done ? (
+          {unavailable ? (
+            <Button type="button" asChild>
+              <a href="/">Go home</a>
+            </Button>
+          ) : done ? (
             <CopyButton
               value={returnPromptFor(variant, status.action)}
               label="Copy prompt"
@@ -421,10 +468,14 @@ function PendingRequestDetails({
   interaction,
   approvalFields,
   variant,
+  persist,
+  onPersistChange,
 }: {
   interaction: PausedInteractionView | null;
   approvalFields: ReactNode;
   variant: RequestVariant;
+  persist: string;
+  onPersistChange: (persist: string) => void;
 }) {
   if (!interaction) {
     return <div className="text-sm text-muted-foreground">No pending request details found.</div>;
@@ -498,6 +549,24 @@ function PendingRequestDetails({
           </div>
           <div className="rounded-md border border-border bg-muted/30 p-3">{approvalFields}</div>
         </section>
+      )}
+
+      {interaction.offeredPersistence.length > 0 && (
+        <div className="space-y-1.5">
+          <Label htmlFor="resume-approval-persist">Remember this approval</Label>
+          <NativeSelect
+            id="resume-approval-persist"
+            value={persist}
+            onChange={(event) => onPersistChange(event.target.value)}
+          >
+            <NativeSelectOption value="">Just this once</NativeSelectOption>
+            {interaction.offeredPersistence.map((scope) => (
+              <NativeSelectOption key={scope} value={scope}>
+                {persistenceLabel[scope] ?? scope}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
       )}
 
       <TechnicalDetails

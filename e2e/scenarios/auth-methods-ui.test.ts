@@ -15,6 +15,7 @@ import { makeGreetingMcpServer, serveMcpServer } from "@executor-js/plugin-mcp/t
 
 import { scenario } from "../src/scenario";
 import { Browser, Target } from "../src/services";
+import { visit } from "../src/surfaces/browser";
 
 scenario(
   "Auth methods · the add flow declares an API key alongside the detected method",
@@ -34,16 +35,18 @@ scenario(
 
       yield* browser.session(identity, async ({ page, step }) => {
         await step("Open the add-MCP flow pointed at the server", async () => {
-          await page.goto(`/integrations/add/mcp?url=${encodeURIComponent(server.endpoint)}`, {
-            waitUntil: "networkidle",
-          });
+          await visit(page, `/integrations/add/mcp?url=${encodeURIComponent(server.endpoint)}`);
           // The URL auto-probes (debounced); the method list appears once
-          // the probe lands.
-          await page.getByText("How does this server authenticate?").waitFor();
+          // the probe lands. Generous timeout: the probe request can queue
+          // behind a busy dev server under CI load, and there is no clean
+          // client-side re-trigger to poke mid-flight (the debounced probe
+          // only re-fires on a URL change, and "Try again" only appears
+          // after the probe has already failed).
+          await page.getByText("How does this server authenticate?").waitFor({ timeout: 90_000 });
         });
 
         await step("The probe seeded the detected method", async () => {
-          await page.getByText("Method 1 · Detected").waitFor();
+          await page.getByText("No authentication · Detected").waitFor();
         });
 
         await step("Declare an API key method alongside it", async () => {
@@ -55,8 +58,8 @@ scenario(
           await headerName.waitFor();
         });
 
-        await step("Add the source with both methods", async () => {
-          await page.getByRole("button", { name: "Add source" }).click();
+        await step("Add the integration with both methods", async () => {
+          await page.getByRole("button", { name: "Add integration" }).click();
           // onComplete routes to the new integration's detail hub.
           await page.waitForURL(/\/integrations\/(?!add\b)[^/?]+$/, { timeout: 30_000 });
           await page.getByText("Connections").first().waitFor();

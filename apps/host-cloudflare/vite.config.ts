@@ -1,12 +1,23 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { tanstackRouter } from "@tanstack/router-plugin/vite";
 import executorVitePlugin from "@executor-js/vite-plugin";
+import { innerRendererPlugin, mcpAppsShellAsset } from "@executor-js/mcp-apps-shell/vite";
 
 import { routes } from "./tsr.routes";
+
+// The real release version (matches the published `executor` dist-tags the
+// update card compares against). A placeholder here made the card read as
+// permanently "behind".
+// oxlint-disable-next-line executor/no-json-parse -- boundary: Vite config reads the version from package.json at build time
+const cliPackage = JSON.parse(
+  readFileSync(new URL("../cli/package.json", import.meta.url), "utf8"),
+) as { version?: string };
+const EXECUTOR_VERSION = cliPackage.version;
 
 // ---------------------------------------------------------------------------
 // Cloudflare web SPA. The SAME shared @executor-js/react shell + pages as cloud
@@ -36,8 +47,13 @@ export default defineConfig({
     dedupe: ["react", "react-dom"],
   },
   define: {
-    "import.meta.env.VITE_APP_VERSION": JSON.stringify("0.0.0-cloudflare"),
-    "import.meta.env.VITE_GITHUB_URL": JSON.stringify("https://github.com/RhysSullivan/executor"),
+    "import.meta.env.VITE_APP_VERSION": JSON.stringify(EXECUTOR_VERSION ?? "0.0.0"),
+    // Cloudflare upgrades by redeploying the Worker (wrangler deploy), not npm,
+    // so the update card links to the upgrade guide instead of a command.
+    "import.meta.env.VITE_UPGRADE_HINT": JSON.stringify("cloudflare"),
+    "import.meta.env.VITE_GITHUB_URL": JSON.stringify(
+      "https://github.com/UsefulSoftwareCo/executor",
+    ),
     "process.env.NODE_ENV": JSON.stringify(process.env.NODE_ENV ?? "production"),
   },
   server: {
@@ -45,6 +61,12 @@ export default defineConfig({
   },
   plugins: [
     tailwindcss(),
+    // The artifact page hosts the MCP-Apps shell as a sandboxed iframe over the
+    // MCP-Apps protocol: `mcpAppsShellAsset` emits the built shell document and
+    // hands the page its URL, and `innerRendererPlugin` inlines the shell's own
+    // sandboxed inner frame from `virtual:executor-inner-renderer`.
+    mcpAppsShellAsset() as Plugin,
+    innerRendererPlugin(),
     executorVitePlugin({
       configPath: fileURLToPath(new URL("./executor.config.ts", import.meta.url)),
     }),

@@ -2,7 +2,9 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useAtomValue, useAtomSet, useAtomRefresh } from "@effect/atom-react";
 import * as Exit from "effect/Exit";
+import { toast } from "sonner";
 import { trackEvent } from "../api/analytics";
+import { messageFromExit } from "../api/error-reporting";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import {
   AuthTemplateSlug,
@@ -11,8 +13,10 @@ import {
   effectivePolicyFromSorted,
   type Connection,
   type Owner,
+  type ToolPolicyAction,
 } from "@executor-js/sdk/shared";
 import {
+  checkConnectionHealth,
   connectionsAllAtom,
   integrationToolsAllAtom,
   integrationsOptimisticAtom,
@@ -21,7 +25,11 @@ import {
   refreshConnection,
   removeIntegrationOptimistic,
 } from "../api/atoms";
-import { connectionWriteKeys, integrationWriteKeys } from "../api/reactivity-keys";
+import {
+  connectionCheckKeys,
+  connectionWriteKeys,
+  integrationWriteKeys,
+} from "../api/reactivity-keys";
 import { ToolTree } from "../components/tool-tree";
 import { ToolDetail, ToolDetailEmpty } from "../components/tool-detail";
 import type { ToolSummary } from "../components/tool-tree";
@@ -30,9 +38,21 @@ import { IntegrationEditSheet } from "../components/metadata-edit-sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/tabs";
 import { authMethodsFromDescriptors, type AuthMethod } from "../lib/auth-placements";
 import { usePolicyActions } from "../hooks/use-policy-actions";
+import { WorkspaceAdminHint } from "../components/workspace-admin-hint";
+import { useCanCreateWorkspaceConnections } from "../multiplayer/use-admin-nav";
 import { useIntegrationPlugins, type IntegrationAccountHandoff } from "@executor-js/sdk/client";
 import { Button } from "../components/button";
 import { Skeleton } from "../components/skeleton";
+import { useExecutorDocumentTitle } from "../lib/document-title";
+import { ErrorState } from "../components/error-state";
+import { isAsyncResultLoading } from "../lib/async-result";
+import { useConnectionsHealth } from "../lib/use-connection-health";
+import { accountPolicyPattern } from "../lib/policy-pattern";
+import {
+  integrationDetailInternalTabFromSearch,
+  type IntegrationDetailInternalTab,
+  type IntegrationDetailSearchTab,
+} from "../lib/integration-detail-tabs";
 
 // v2: the route's `namespace` param is the integration slug. Tools belong to
 // the integration's per-owner connections; a tool's policy id is
@@ -49,7 +69,14 @@ type ToolRow = {
   readonly static?: boolean;
 };
 
-export function IntegrationDetailPage(props: { namespace: string }) {
+export function IntegrationDetailPage(props: {
+  namespace: string;
+  tab?: IntegrationDetailSearchTab;
+  /** Route-validated `addAccount=1`: open the add-connection flow on arrival.
+   *  Set by the `/connect/<slug>` deep link, which navigates client-side and so
+   *  cannot rely on the raw location search below. */
+  addAccount?: boolean;
+}) {
   const { namespace } = props;
   const slug = IntegrationSlug.make(namespace);
   const integrationPlugins = useIntegrationPlugins();
@@ -61,8 +88,13 @@ export function IntegrationDetailPage(props: { namespace: string }) {
   const connectionsResult = useAtomValue(connectionsAllAtom);
   const refreshIntegrations = useAtomRefresh(integrationsOptimisticAtom);
   const refreshTools = useAtomRefresh(integrationToolsAllAtom(slug));
-  const doRemove = useAtomSet(removeIntegrationOptimistic, { mode: "promiseExit" });
+  const doRemove = useAtomSet(removeIntegrationOptimistic, {
+    mode: "promiseExit",
+  });
   const doRefresh = useAtomSet(refreshConnection, { mode: "promiseExit" });
+  const doCheckHealth = useAtomSet(checkConnectionHealth, {
+    mode: "promiseExit",
+  });
   // Policies are owner-partitioned on write; the integration policy menu writes
   // Workspace (org) rules, preserving the prior default behavior.
   const policyActions = usePolicyActions("org");
@@ -85,8 +117,13 @@ export function IntegrationDetailPage(props: { namespace: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [retryingTools, setRetryingTools] = useState(false);
   const [editSheetOpen, setEditSheetOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<"accounts" | "tools">("accounts");
+  const [activeTab, setActiveTab] = useState<IntegrationDetailInternalTab>(() =>
+    integrationDetailInternalTabFromSearch(props.tab),
+  );
+  const [manualAccountHandoff, setManualAccountHandoff] =
+    useState<IntegrationAccountHandoff | null>(null);
   const [locationSearch] = useState(() =>
     typeof window === "undefined" ? "" : window.location.search,
   );
@@ -96,15 +133,36 @@ export function IntegrationDetailPage(props: { namespace: string }) {
     setEditSheetOpen(false);
   }, [namespace]);
 
+  useEffect(() => {
+    setActiveTab(integrationDetailInternalTabFromSearch(props.tab));
+  }, [namespace, props.tab]);
+
   const integrationData = AsyncResult.isSuccess(integration) ? integration.value : null;
+  useExecutorDocumentTitle(integrationData?.name || namespace);
   const isBuiltInIntegration = namespace === "executor" || integrationData?.kind === "built-in";
   const currentTab = isBuiltInIntegration ? "tools" : activeTab;
+  // Integrations are workspace-owned; the server refuses catalog mutations
+  // (update/remove) from non-admin members, so disable the controls for them.
+  const canMutateIntegration = useCanCreateWorkspaceConnections();
+  // Tool policies on this tab are workspace rules (`usePolicyActions("org")`),
+  // which the server refuses for non-admin members. Offer the menus only to
+  // those who can actually write them.
+  const canSetPolicy = canMutateIntegration;
+  const onSetPolicy = canSetPolicy
+    ? (pattern: string, action: ToolPolicyAction) => void policyActions.set(pattern, action)
+    : undefined;
+  const onClearPolicy = canSetPolicy
+    ? (pattern: string, policyId?: string) => void policyActions.clear(pattern, policyId)
+    : undefined;
+  const canEdit = !isBuiltInIntegration && integrationData !== null;
   const canRefresh = integrationData?.canRefresh ?? false;
   const canRemove = integrationData?.canRemove ?? false;
-  const accountHandoff = useMemo<IntegrationAccountHandoff | null>(() => {
-    if (locationSearch.length === 0) return null;
+  const urlAccountHandoff = useMemo<IntegrationAccountHandoff | null>(() => {
     const search = new URLSearchParams(locationSearch);
-    if (search.get("addAccount") !== "1") return null;
+    // The route-validated flag and the raw `addAccount=1` are the same request;
+    // either one opens the flow. The extra prefill fields below are read from
+    // the raw search, which is populated on the full page loads that carry them.
+    if (!props.addAccount && search.get("addAccount") !== "1") return null;
     const owner = search.get("owner");
     const template = search.get("template");
     const label = search.get("label");
@@ -129,13 +187,14 @@ export function IntegrationDetailPage(props: { namespace: string }) {
       };
     })();
     return {
-      key: locationSearch,
+      key: `${String(props.addAccount)}:${locationSearch}`,
       ...(owner === "org" || owner === "user" ? { owner } : {}),
       ...(template != null && template.length > 0 ? { template } : {}),
       ...(label != null && label.length > 0 ? { label } : {}),
       ...(oauthClient !== undefined ? { oauthClient } : {}),
     };
-  }, [locationSearch]);
+  }, [locationSearch, props.addAccount]);
+  const accountHandoff = manualAccountHandoff ?? urlAccountHandoff;
 
   useEffect(() => {
     if (accountHandoff && !isBuiltInIntegration) {
@@ -215,6 +274,25 @@ export function IntegrationDetailPage(props: { namespace: string }) {
     );
   }, [connectionsResult, slug]);
 
+  const healthProbeFor = useConnectionsHealth(integrationConnections);
+  const toolsHealthIssue = useMemo(() => {
+    const issues = integrationConnections
+      .map((connection) => ({ connection, probe: healthProbeFor(connection) }))
+      .filter(
+        (
+          entry,
+        ): entry is {
+          connection: Connection;
+          probe: NonNullable<ReturnType<typeof healthProbeFor>>;
+        } => entry.probe?.status === "expired" || entry.probe?.status === "degraded",
+      )
+      .sort((a, b) => {
+        const rank = (status: string): number => (status === "expired" ? 0 : 1);
+        return rank(a.probe.status) - rank(b.probe.status);
+      });
+    return issues[0] ?? null;
+  }, [healthProbeFor, integrationConnections]);
+
   // Account-grouped tool rows for the Tools tab. NOT deduped across
   // connections: one row per (owner, connection, tool). The leaf's `name` is the
   // policy id `<integration>.<tool>` so leaf policy patterns stay correct, while
@@ -235,6 +313,7 @@ export function IntegrationDetailPage(props: { namespace: string }) {
         policy: effectivePolicyFromSorted(matchId, policyList, t.requiresApproval),
         owner: t.owner,
         connection: t.connection,
+        integration: t.integration,
       };
     });
   }, [tools, policyList]);
@@ -254,6 +333,17 @@ export function IntegrationDetailPage(props: { namespace: string }) {
   const selection = selectedToolId ? (selectionById.get(selectedToolId) ?? null) : null;
   const selectedAddress = selection?.address ?? null;
   const selectedBareName = selection?.bareName ?? null;
+  const connectedEmptyTools =
+    !isBuiltInIntegration && integrationConnections.length > 0 && integrationTools.length === 0;
+  const hasToolSyncIssue = connectedEmptyTools && toolsHealthIssue !== null;
+  const emptyToolsTitle = toolsHealthIssue
+    ? toolsHealthIssue.probe.status === "expired"
+      ? "Connection rejected"
+      : "Tool sync failed"
+    : "Checking connection";
+  const emptyToolsDescription =
+    toolsHealthIssue?.probe.detail ??
+    "Checking whether this connection can load the GraphQL schema.";
 
   // Declared auth methods — derived server-side from the owning plugin's config
   // and carried on the integration catalog response. This is authoritative even
@@ -322,7 +412,11 @@ export function IntegrationDetailPage(props: { namespace: string }) {
       if (connection.integration !== slug) continue;
       connectionCount++;
       const refreshExit = await doRefresh({
-        params: { owner: connection.owner, integration: slug, name: connection.name },
+        params: {
+          owner: connection.owner,
+          integration: slug,
+          name: connection.name,
+        },
         reactivityKeys: connectionWriteKeys,
       });
       refreshExits.push(Exit.isSuccess(refreshExit));
@@ -333,6 +427,73 @@ export function IntegrationDetailPage(props: { namespace: string }) {
       success: connectionCount > 0 && refreshExits.every(Boolean),
     });
     setRefreshing(false);
+  };
+
+  const handleRetryTools = async () => {
+    if (retryingTools) return;
+    setRetryingTools(true);
+    let refreshedAny = false;
+    // The first still-unhealthy verdict (or failed call) explains why nothing
+    // synced; without it the button spins and stops with no visible change.
+    let firstProblem: string | null = null;
+    for (const connection of integrationConnections) {
+      const ref = {
+        owner: connection.owner,
+        integration: slug,
+        name: connection.name,
+      };
+      const health = await doCheckHealth({
+        params: ref,
+        query: {},
+        reactivityKeys: connectionCheckKeys,
+      });
+      if (Exit.isFailure(health)) {
+        firstProblem ??= messageFromExit(health, "Health check failed");
+        continue;
+      }
+      if (health.value.status !== "healthy") {
+        firstProblem ??= health.value.detail ?? "The connection is still unhealthy.";
+        continue;
+      }
+      const refreshed = await doRefresh({
+        params: ref,
+        reactivityKeys: connectionWriteKeys,
+      });
+      if (Exit.isFailure(refreshed)) {
+        firstProblem ??= messageFromExit(refreshed, "Tool sync failed");
+        continue;
+      }
+      refreshedAny = true;
+    }
+    trackEvent("integration_refreshed", {
+      integration_slug: String(slug),
+      connection_count: integrationConnections.length,
+      success: refreshedAny,
+    });
+    if (refreshedAny) {
+      refreshTools();
+      toast.success("Tools synced");
+    } else {
+      toast.error(firstProblem ?? "No connections to sync");
+    }
+    setRetryingTools(false);
+  };
+
+  const handleOpenAddConnection = () => {
+    setActiveTab("accounts");
+    setManualAccountHandoff({ key: `manual:${String(slug)}:${Date.now()}` });
+  };
+
+  const handleTabChange = (value: string) => {
+    const nextTab = value === "tools" ? "tools" : "accounts";
+    setActiveTab(nextTab);
+    void navigate({
+      to: "/{-$orgSlug}/integrations/$namespace",
+      params: { namespace },
+      search: {
+        tab: nextTab,
+      },
+    });
   };
 
   return (
@@ -351,10 +512,17 @@ export function IntegrationDetailPage(props: { namespace: string }) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {!confirmDelete && !isBuiltInIntegration && integrationData && (
-            <Button variant="outline" size="sm" onClick={() => setEditSheetOpen(true)}>
-              Edit
-            </Button>
+          {!confirmDelete && canEdit && (
+            <WorkspaceAdminHint allowed={canMutateIntegration}>
+              <Button
+                disabled={!canMutateIntegration}
+                variant="outline"
+                size="sm"
+                onClick={() => setEditSheetOpen(true)}
+              >
+                Edit
+              </Button>
+            </WorkspaceAdminHint>
           )}
 
           {canRefresh && (
@@ -383,27 +551,30 @@ export function IntegrationDetailPage(props: { namespace: string }) {
                   variant="destructive"
                   size="sm"
                   onClick={() => void handleDelete()}
-                  disabled={deleting}
+                  disabled={deleting || !canMutateIntegration}
                 >
                   {deleting ? "Deleting..." : "Confirm Delete"}
                 </Button>
               </div>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setConfirmDelete(true)}
-                className="border-destructive/30 text-destructive hover:bg-destructive/10"
-              >
-                Delete
-              </Button>
+              <WorkspaceAdminHint allowed={canMutateIntegration}>
+                <Button
+                  disabled={!canMutateIntegration}
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setConfirmDelete(true)}
+                  className="border-destructive/30 text-destructive hover:bg-destructive/10"
+                >
+                  Delete
+                </Button>
+              </WorkspaceAdminHint>
             ))}
         </div>
       </div>
 
       <Tabs
         value={currentTab}
-        onValueChange={(value: string) => setActiveTab(value as "accounts" | "tools")}
+        onValueChange={handleTabChange}
         className="min-h-0 flex-1 gap-0 overflow-hidden"
       >
         <div className="shrink-0 border-b border-border/60 px-4 py-2">
@@ -421,7 +592,7 @@ export function IntegrationDetailPage(props: { namespace: string }) {
             {editPlugin?.accounts ? (
               <Suspense fallback={<AccountsSkeleton />}>
                 <editPlugin.accounts
-                  sourceId={namespace}
+                  integrationId={namespace}
                   integrationName={integrationData?.name || namespace}
                   accountHandoff={accountHandoff}
                 />
@@ -444,52 +615,89 @@ export function IntegrationDetailPage(props: { namespace: string }) {
           value="tools"
           className="flex min-h-0 flex-col overflow-hidden data-[state=inactive]:hidden"
         >
-          {AsyncResult.match(tools, {
-            onInitial: () => <IntegrationDetailSkeleton />,
-            onFailure: () => (
-              <div className="p-6 text-sm text-destructive">Failed to load tools</div>
-            ),
-            onSuccess: () => (
-              <div className="flex min-h-0 flex-1 overflow-hidden">
-                {/* Left: tool tree */}
-                <div className="flex w-72 shrink-0 flex-col border-r border-border/60 lg:w-80 xl:w-[22rem]">
-                  <ToolTree
-                    tools={integrationTools}
-                    selectedToolId={selectedToolId}
-                    onSelect={setSelectedToolId}
-                    onSetPolicy={(pattern, action) => void policyActions.set(pattern, action)}
-                    onClearPolicy={(pattern) => void policyActions.clear(pattern)}
-                    policies={sortedPolicies}
-                    groupByConnection={!isBuiltInIntegration}
-                  />
+          {isAsyncResultLoading(tools) ? (
+            <IntegrationDetailSkeleton />
+          ) : (
+            AsyncResult.match(tools, {
+              onInitial: () => <IntegrationDetailSkeleton />,
+              onFailure: () => (
+                <div className="p-6">
+                  <ErrorState message="Failed to load tools" onRetry={refreshTools} />
                 </div>
-
-                {/* Right: tool detail with Schema · TypeScript · Run tabs */}
-                <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                  {selectedTool && selectedAddress && selectedBareName ? (
-                    <ToolDetail
-                      address={selectedAddress}
-                      toolName={selectedTool.name}
-                      staticTool={selection?.static}
-                      policy={selectedTool.policy}
-                      onSetPolicy={(pattern, action) => void policyActions.set(pattern, action)}
-                      onClearPolicy={(pattern) => void policyActions.clear(pattern)}
-                      {...(!selection?.static && selectedBareName
-                        ? {
-                            integration: slug,
-                            runToolName: selectedBareName,
-                            connections: integrationConnections,
-                            initialConnectionName: selection?.connection ?? null,
-                          }
-                        : {})}
+              ),
+              onSuccess: () => (
+                <div className="flex min-h-0 flex-1 overflow-hidden">
+                  {/* Left: tool tree */}
+                  <div className="flex w-72 shrink-0 flex-col border-r border-border/60 lg:w-80 xl:w-[22rem]">
+                    <ToolTree
+                      tools={integrationTools}
+                      selectedToolId={selectedToolId}
+                      onSelect={setSelectedToolId}
+                      onSetPolicy={onSetPolicy}
+                      onClearPolicy={onClearPolicy}
+                      policies={sortedPolicies}
+                      groupByConnection={!isBuiltInIntegration}
+                      emptyLabel={hasToolSyncIssue ? emptyToolsTitle : undefined}
                     />
-                  ) : (
-                    <ToolDetailEmpty hasTools={integrationTools.length > 0} />
-                  )}
+                  </div>
+
+                  {/* Right: tool detail with Schema · TypeScript · Run tabs */}
+                  <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                    {selectedTool && selectedAddress && selectedBareName ? (
+                      <ToolDetail
+                        address={selectedAddress}
+                        toolName={selectedTool.name}
+                        staticTool={selection?.static}
+                        policy={selectedTool.policy}
+                        onSetPolicy={onSetPolicy}
+                        onClearPolicy={onClearPolicy}
+                        // The header badge must write and look up the SAME
+                        // account-pinned pattern the tree row under this
+                        // account uses, or it cannot recognize its own rule.
+                        patternForDisplay={
+                          selection && !selection.static
+                            ? accountPolicyPattern(selection.owner, selection.connection)
+                            : undefined
+                        }
+                        {...(!selection?.static && selectedBareName
+                          ? {
+                              integration: slug,
+                              runToolName: selectedBareName,
+                              connections: integrationConnections,
+                              initialConnectionName: selection?.connection ?? null,
+                            }
+                          : {})}
+                      />
+                    ) : !isBuiltInIntegration && integrationConnections.length === 0 ? (
+                      <NoConnectionToolsEmptyState
+                        onAddConnection={handleOpenAddConnection}
+                        canAddConnection={accountsMethods.length > 0}
+                      />
+                    ) : hasToolSyncIssue ? (
+                      <ToolDetailEmpty
+                        hasTools={false}
+                        title={emptyToolsTitle}
+                        description={emptyToolsDescription}
+                        action={
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void handleRetryTools()}
+                            disabled={retryingTools}
+                          >
+                            {retryingTools ? "Checking…" : "Check and sync tools"}
+                          </Button>
+                        }
+                      />
+                    ) : (
+                      <ToolDetailEmpty hasTools={integrationTools.length > 0} />
+                    )}
+                  </div>
                 </div>
-              </div>
-            ),
-          })}
+              ),
+            })
+          )}
         </TabsContent>
       </Tabs>
 
@@ -501,6 +709,27 @@ export function IntegrationDetailPage(props: { namespace: string }) {
         {...(editPlugin?.editSheet ? { pluginSection: editPlugin.editSheet } : {})}
         onOpenChange={setEditSheetOpen}
       />
+    </div>
+  );
+}
+
+function NoConnectionToolsEmptyState(props: {
+  readonly onAddConnection: () => void;
+  readonly canAddConnection: boolean;
+}) {
+  return (
+    <div className="flex h-full items-center justify-center">
+      <div className="max-w-sm text-center">
+        <p className="text-sm font-medium text-foreground">No tools yet</p>
+        <p className="mt-1.5 text-sm text-muted-foreground">
+          Add a connection to unlock this integration's tools.
+        </p>
+        {props.canAddConnection ? (
+          <Button type="button" size="sm" className="mt-4" onClick={props.onAddConnection}>
+            Add connection
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

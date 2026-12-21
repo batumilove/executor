@@ -1,6 +1,6 @@
 import { Option, Schema } from "effect";
 
-import { McpToolAnnotations } from "./types";
+import { McpToolAnnotations, McpToolMeta } from "./types";
 
 // ---------------------------------------------------------------------------
 // Output types
@@ -13,6 +13,8 @@ export interface McpToolManifestEntry {
   readonly inputSchema?: unknown;
   readonly outputSchema?: unknown;
   readonly annotations?: McpToolAnnotations;
+  /** The tool's reserved MCP `_meta` map, carried through verbatim. */
+  readonly _meta?: McpToolMeta;
 }
 
 export interface McpServerMetadata {
@@ -38,22 +40,48 @@ const ListedTool = Schema.Struct({
   parameters: Schema.optional(Schema.Unknown),
   outputSchema: Schema.optional(Schema.Unknown),
   annotations: Schema.optional(McpToolAnnotations),
+  // `_meta` is opaque and entirely server-controlled, so it stays `Unknown`
+  // here and is narrowed to the spec's map shape per entry. Declaring the map
+  // inline would make one server's malformed `_meta` fail the whole-list
+  // decode and drop every tool it advertises.
+  _meta: Schema.optional(Schema.Unknown),
 });
 
 const ListToolsResult = Schema.Struct({
   tools: Schema.Array(ListedTool),
 });
 
+// One page of a paginated `tools/list` response. Entries stay opaque here so a
+// page with foreign tool shapes still pages correctly; per-entry decoding
+// happens in `extractManifestFromListToolsResult` over the merged list.
+const ListToolsPage = Schema.Struct({
+  tools: Schema.Array(Schema.Unknown),
+  nextCursor: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+export interface McpListToolsPage {
+  readonly tools: readonly unknown[];
+  readonly nextCursor?: string | null;
+}
+
 const ServerInfo = Schema.Struct({
   name: Schema.optional(Schema.String),
   version: Schema.optional(Schema.String),
 });
 
+const decodeMcpToolMeta = Schema.decodeUnknownOption(McpToolMeta);
+
+/** Narrow a listed tool's `_meta` to the spec's map shape, dropping anything
+ *  else. The contents stay unknown and uninterpreted. */
+const readToolMeta = (value: unknown): McpToolMeta | undefined =>
+  value === undefined ? undefined : Option.getOrUndefined(decodeMcpToolMeta(value));
+
 const decodeListToolsResult = Schema.decodeUnknownOption(ListToolsResult);
+const decodeListToolsPageOption = Schema.decodeUnknownOption(ListToolsPage);
 const decodeServerInfo = Schema.decodeUnknownOption(ServerInfo);
 
-export const isListToolsResult = (value: unknown): boolean =>
-  Option.isSome(decodeListToolsResult(value));
+export const decodeListToolsPage = (value: unknown): Option.Option<McpListToolsPage> =>
+  decodeListToolsPageOption(value);
 
 // ---------------------------------------------------------------------------
 // Tool ID sanitization
@@ -116,6 +144,7 @@ export const extractManifestFromListToolsResult = (
         inputSchema: tool.inputSchema ?? tool.parameters,
         outputSchema: tool.outputSchema,
         annotations: tool.annotations,
+        _meta: readToolMeta(tool._meta),
       },
     ];
   });

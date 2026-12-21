@@ -7,6 +7,19 @@ import {
   ToolName,
   ToolResult,
   authToolFailure,
+  classifyProbeResponse,
+  detectInsufficientScope,
+  sortHealthCheckCandidatesByIdentity,
+  extractIdentity,
+  extractResponseFields,
+  pathNamesASecret,
+  projectResponseFields,
+  REDACTED_SAMPLE_VALUE,
+  type HealthCheckCandidate,
+  type HealthCheckResponseField,
+  type HealthCheckResult,
+  type HealthCheckSpec,
+  type IntegrationRecord,
   type PluginCtx,
   type ResolveToolsResult,
   type StorageFailure,
@@ -20,19 +33,27 @@ import {
   requiredTemplateVariables,
   type OpenApiIntegrationConfig,
 } from "./config";
-import { OpenApiExtractionError, OpenApiParseError } from "./errors";
+import { OpenApiExtractionError, OpenApiInvocationError, OpenApiParseError } from "./errors";
 import {
   buildInputSchema,
   extract,
+  outputSchemaFromResponseBody,
   streamOperationBindings,
   streamOperationBindingsFromStructure,
 } from "./extract";
 import { compileToolDefinitions, type ToolDefinition } from "./definitions";
-import { annotationsForOperation, invokeWithLayer } from "./invoke";
+import {
+  annotationsForOperation,
+  buildRequest,
+  invokeWithLayer,
+  REQUIRE_APPROVAL,
+  type InvokeOptions,
+} from "./invoke";
 import { parse, type ParsedDocument } from "./parse";
 import { parseEntry, structuralSplit, type KeepPathItem, type SpecStructure } from "./split";
 import { type OpenapiStore, type StoredOperation } from "./store";
 import { OperationBinding } from "./types";
+import { getHealthCheckParameters } from "./health-check-operation";
 
 const STRINGIFIED_BODY_CAP = 1024;
 const UpstreamMessageBody = Schema.Struct({ message: Schema.String });
@@ -125,7 +146,7 @@ const openApiAuthToolFailure = (failure: {
   authToolFailure({
     code: failure.code as Parameters<typeof authToolFailure>[0]["code"],
     message: failure.message,
-    source: { id: failure.integration, scope: failure.owner },
+    integration: { id: failure.integration, scope: failure.owner },
     credential: {
       kind: failure.credentialKind,
       ...(failure.credentialLabel ? { label: failure.credentialLabel } : {}),
@@ -180,6 +201,9 @@ const toBinding = (def: ToolDefinition): OperationBinding =>
     parameters: [...def.operation.parameters],
     requestBody: def.operation.requestBody,
     responseBody: def.operation.responseBody,
+    ...(def.operation.requiredScopeAlternatives
+      ? { requiredScopeAlternatives: def.operation.requiredScopeAlternatives }
+      : {}),
   });
 
 const descriptionFor = (def: ToolDefinition): string => {
@@ -236,6 +260,56 @@ export const compileOpenApiSpec = (
   Effect.gen(function* () {
     const doc = yield* parse(specText);
     return yield* compileOpenApiDocument(doc);
+  });
+
+/**
+ * Bounded reuse of compiled specs for the serve-side fallback paths (health
+ * checks, candidate listing, tools/invoke legacy fallbacks). These paths run
+ * per request, and the UI auto-fires the health endpoints on every page mount,
+ * so recompiling a multi-MB spec on each call grows the dev server heap until
+ * the process hits the V8 limit. The stored spec is content-addressed: the
+ * config's `specHash` keys the blob the text is loaded from, so the hash is a
+ * free, already-computed identity (same hash means byte-identical text means
+ * identical compile output), and a spec update writes a new hash so stale
+ * entries age out naturally.
+ *
+ * An insertion-ordered Map serves as a tiny LRU: hits are re-inserted to
+ * refresh recency and the oldest entry is evicted past capacity. Capacity 4
+ * covers the handful of integrations a page's probes touch at once while
+ * keeping worst-case retention to a few compiled documents.
+ */
+const COMPILED_SPEC_CACHE_CAPACITY = 4;
+const compiledSpecCache = new Map<string, CompiledOpenApiSpec>();
+
+/** Test-only reset so unit tests can observe cold-cache behavior. */
+export const clearCompiledOpenApiSpecCache = (): void => {
+  compiledSpecCache.clear();
+};
+
+/** Compile through the module-level LRU. `specHash` is the content hash the
+ *  spec text was loaded by (`OpenApiIntegrationConfig.specHash`). A missing
+ *  hash (legacy config shape) bypasses the cache rather than paying to hash
+ *  multi-MB text on the request path. */
+export const compileOpenApiSpecCached = (
+  specHash: string | null | undefined,
+  specText: string,
+): Effect.Effect<CompiledOpenApiSpec, OpenApiParseError | OpenApiExtractionError> =>
+  Effect.gen(function* () {
+    if (specHash == null) return yield* compileOpenApiSpec(specText);
+    const hit = compiledSpecCache.get(specHash);
+    if (hit !== undefined) {
+      compiledSpecCache.delete(specHash);
+      compiledSpecCache.set(specHash, hit);
+      return hit;
+    }
+    const compiled = yield* compileOpenApiSpec(specText);
+    compiledSpecCache.set(specHash, compiled);
+    while (compiledSpecCache.size > COMPILED_SPEC_CACHE_CAPACITY) {
+      const oldest = compiledSpecCache.keys().next().value;
+      if (oldest === undefined) break;
+      compiledSpecCache.delete(oldest);
+    }
+    return compiled;
   });
 
 export const openApiToolDefsFromCompiled = (compiled: CompiledOpenApiSpec): readonly ToolDef[] =>
@@ -350,7 +424,7 @@ const toolDefFromStoredOperation = (op: StoredOperation): ToolDef => {
       : Option.match(binding.responseBody, {
           onNone: () => undefined,
           onSome: (responseBody) =>
-            normalizeOpenApiRefs(Option.getOrUndefined(responseBody.schema)),
+            normalizeOpenApiRefs(outputSchemaFromResponseBody(responseBody)),
         }),
     annotations: annotationsForOperation(binding.method, binding.pathTemplate),
   };
@@ -519,29 +593,58 @@ export const resolveOpenApiBackedTools = ({
   readonly storage: OpenapiStore;
 }): Effect.Effect<ResolveToolsResult, StorageFailure> =>
   Effect.gen(function* () {
+    const incomplete = (reason: string): ResolveToolsResult => ({
+      tools: [],
+      definitions: {},
+      incomplete: true,
+      incompleteReason: reason,
+    });
     const openApiConfig = decodeOpenApiIntegrationConfig(config);
     if (!openApiConfig) return { tools: [], definitions: {} };
     if (openApiConfig.specHash != null) {
-      const defsJson = yield* storage.getDefs(openApiConfig.specHash);
+      const defsJson = yield* storage
+        .getDefs(openApiConfig.specHash)
+        .pipe(Effect.catch(() => Effect.succeed(null)));
       if (defsJson != null) {
         const definitions = Option.getOrNull(decodeDefsJson(defsJson));
         if (definitions != null) {
-          const ops = yield* storage.listOperations(String(integration.slug));
+          const ops = yield* storage
+            .listOperations(String(integration.slug))
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          if (ops == null) return incomplete("OpenAPI operation bindings could not be loaded.");
           return { tools: ops.map(toolDefFromStoredOperation), definitions };
         }
       }
     }
-    const specText = yield* loadOpenApiSpecText(storage, openApiConfig);
-    if (specText == null) return { tools: [], definitions: {} };
-    const compiled = yield* compileOpenApiSpec(specText).pipe(
+    const specText = yield* loadOpenApiSpecText(storage, openApiConfig).pipe(
       Effect.catch(() => Effect.succeed(null)),
     );
-    if (!compiled) return { tools: [], definitions: {} };
+    if (specText == null) return incomplete("OpenAPI spec blob could not be loaded.");
+    const compiled = yield* compileOpenApiSpecCached(openApiConfig.specHash, specText).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    if (!compiled) return incomplete("OpenAPI spec could not be parsed.");
     return {
       tools: openApiToolDefsFromCompiled(compiled),
       definitions: compiled.hoistedDefs,
     };
   });
+
+// Transport failures used to escape as defects, which the hosts log with a
+// correlation id. As a typed tool failure nothing else records them, so log
+// and annotate the span with the sanitized classification operators need to
+// tell DNS from refused from TLS.
+const recordUpstreamUnreachable = (integration: string, error: OpenApiInvocationError) => {
+  const annotations = {
+    "plugin.openapi.integration": integration,
+    "plugin.openapi.upstream.host": error.upstreamHost ?? "unknown",
+    "plugin.openapi.upstream.transport_code": error.transportCode ?? "unknown",
+  };
+  return Effect.logWarning("OpenAPI upstream unreachable").pipe(
+    Effect.annotateLogs(annotations),
+    Effect.andThen(Effect.annotateCurrentSpan(annotations)),
+  );
+};
 
 export const invokeOpenApiBackedTool = (input: {
   readonly boundedMedia?: boolean;
@@ -550,6 +653,7 @@ export const invokeOpenApiBackedTool = (input: {
   readonly credential: ToolInvocationCredential;
   readonly args: unknown;
   readonly httpClientLayer: Layer.Layer<HttpClient.HttpClient, never, never>;
+  readonly invokeOptions?: InvokeOptions;
 }) =>
   Effect.gen(function* () {
     const integration = input.toolRow.integration;
@@ -568,7 +672,9 @@ export const invokeOpenApiBackedTool = (input: {
       const compiled =
         specText == null
           ? null
-          : yield* compileOpenApiSpec(specText).pipe(Effect.catch(() => Effect.succeed(null)));
+          : yield* compileOpenApiSpecCached(config.specHash, specText).pipe(
+              Effect.catch(() => Effect.succeed(null)),
+            );
       binding = compiled
         ? openApiStoredOperationsFromCompiled(integration, compiled).find(
             (op) => op.toolName === input.toolRow.name,
@@ -610,19 +716,104 @@ export const invokeOpenApiBackedTool = (input: {
       Object.assign(queryParams, rendered.queryParams);
     }
 
-    const result = yield* invokeWithLayer(
+    const invocation = yield* invokeWithLayer(
       binding,
       (input.args ?? {}) as Record<string, unknown>,
       config?.baseUrl ?? "",
       headers,
       queryParams,
       input.httpClientLayer,
-      input.boundedMedia,
+      {
+        ...input.invokeOptions,
+        ...(input.boundedMedia === undefined ? {} : { boundedMedia: input.boundedMedia }),
+      },
+    ).pipe(
+      Effect.map((result) => ({ ok: true as const, result })),
+      Effect.catchTag("OpenApiInvocationError", (error: OpenApiInvocationError) =>
+        error.reason === "response_headers_timeout"
+          ? Effect.succeed({
+              ok: false as const,
+              failure: ToolResult.fail({
+                code: "upstream_response_headers_timeout",
+                message: error.message,
+                details: error.cause ?? error,
+              }),
+            })
+          : error.reason === "response_body_timeout"
+            ? Effect.succeed({
+                ok: false as const,
+                failure: ToolResult.fail({
+                  code: "upstream_response_body_timeout",
+                  message: error.message,
+                  details: error.cause ?? error,
+                }),
+              })
+            : error.reason === "transport_error"
+              ? recordUpstreamUnreachable(integration, error).pipe(
+                  Effect.as({
+                    ok: false as const,
+                    failure: ToolResult.fail({
+                      code: "upstream_unreachable",
+                      // Executor sends the request, not the user's browser, so
+                      // point at what the user can act on: the configured
+                      // origin and the service behind it.
+                      message: `Could not reach the upstream server for "${integration}"${error.upstreamHost ? ` at ${error.upstreamHost}` : ""}. Verify the integration's base URL and that the service is online, then try again.`,
+                      // Unlike the timeout branches, `error.cause` is withheld:
+                      // the TransportError carries the whole request, including
+                      // resolved auth headers. Absent fields are dropped, not
+                      // `undefined`: the result must stay a JSON value.
+                      details: {
+                        ...(error.upstreamHost !== undefined ? { host: error.upstreamHost } : {}),
+                        ...(error.transportCode !== undefined ? { code: error.transportCode } : {}),
+                      },
+                    }),
+                  }),
+                )
+              : Effect.fail(error),
+      ),
     );
 
+    if (!invocation.ok) return invocation.failure;
+
+    const result = invocation.result;
     const ok = result.status >= 200 && result.status < 300;
     if (!ok) {
       if (result.status === 401 || result.status === 403) {
+        // A 403 naming a scope shortfall (RFC 6750 insufficient_scope,
+        // Google's ACCESS_TOKEN_SCOPE_INSUFFICIENT) cannot be fixed by
+        // re-running the same grant, so it gets its own code and recovery
+        // guidance instead of the re-authenticate loop.
+        const insufficientScope =
+          result.status === 403
+            ? detectInsufficientScope({ body: result.error, headers: result.headers })
+            : null;
+        if (insufficientScope) {
+          // Name the shortfall as precisely as the data allows: the scopes
+          // the upstream challenge asked for, else the operation's declared
+          // requirement (from the binding; alternatives joined with "or",
+          // since each Security Requirement Object is one acceptable set),
+          // plus what the connection's grant actually holds. Advisory only —
+          // the upstream made the call; this annotation tells the agent/user
+          // what to reconnect with.
+          const required =
+            insufficientScope.requiredScopes.length > 0
+              ? insufficientScope.requiredScopes.join(" ")
+              : (binding.requiredScopeAlternatives ?? [])
+                  .map((alternative) => alternative.join(" "))
+                  .join(", or ");
+          const granted = input.credential.grantedScopes;
+          return openApiAuthToolFailure({
+            code: "oauth_scope_insufficient",
+            status: result.status,
+            message: `The connection "${input.credential.connection}" for "${integration}" is authorized, but its grant${granted && granted.length > 0 ? ` (${granted.join(" ")})` : ""} does not cover the scope this operation requires${required.length > 0 ? ` (${required})` : ""}. Re-authenticating with the same grant will return the same error; reconnect with broader access.`,
+            owner: input.credential.owner,
+            integration,
+            connection: String(input.credential.connection),
+            credentialKind: "oauth",
+            credentialLabel: "Upstream authorization",
+            details: result.error,
+          });
+        }
         return openApiAuthToolFailure({
           code: "connection_rejected",
           status: result.status,
@@ -647,21 +838,288 @@ export const invokeOpenApiBackedTool = (input: {
     });
   });
 
+/** Pre-approval argument validation: run the exact request-building pass
+ *  `invoke` runs (path params, request body, base64 payloads) and discard the
+ *  built request. Fails with the same pre-flight OpenApiInvocationError the
+ *  real invocation would raise, so a call guaranteed to fail is rejected
+ *  before the executor pauses it for approval. Legacy rows without a
+ *  persisted binding skip validation (re-parsing the spec here would repeat
+ *  invokeTool's heavy fallback for no user-visible gain). */
+export const validateOpenApiBackedToolArgs = (input: {
+  readonly ctx: PluginCtx<OpenapiStore>;
+  readonly toolRow: { readonly integration: string; readonly name: string };
+  readonly args: unknown;
+}) =>
+  Effect.gen(function* () {
+    const operation = yield* input.ctx.storage.getOperation(
+      input.toolRow.integration,
+      input.toolRow.name,
+    );
+    if (!operation) return;
+    yield* buildRequest(operation.binding, (input.args ?? {}) as Record<string, unknown>, {});
+  });
+
 export const resolveOpenApiBackedAnnotations = (input: {
   readonly ctx: PluginCtx<OpenapiStore>;
   readonly integration: string;
   readonly toolRows: readonly { readonly name: string }[];
 }) =>
   Effect.gen(function* () {
-    const ops = yield* input.ctx.storage.listOperations(String(input.integration));
-    const byName = new Map<string, OperationBinding>();
-    for (const op of ops) byName.set(op.toolName, op.binding);
     const out: Record<string, ReturnType<typeof annotationsForOperation>> = {};
     for (const row of input.toolRows) {
-      const binding = byName.get(row.name);
-      if (binding) {
-        out[row.name] = annotationsForOperation(binding.method, binding.pathTemplate);
-      }
+      const operation = yield* input.ctx.storage.getOperation(input.integration, row.name);
+      if (!operation) continue;
+      out[row.name] = annotationsForOperation(
+        operation.binding.method,
+        operation.binding.pathTemplate,
+      );
     }
     return out;
+  });
+
+// ---------------------------------------------------------------------------
+// Health checks: the declared liveness/identity probe for a connection.
+// ---------------------------------------------------------------------------
+
+/** Resolve the invocation binding for a health-check operation. Unlike the tool
+ *  invoke path we do not need `responseBody` (the probe reads the raw response),
+ *  so the stored binding is enough; only recompile the spec when it is missing
+ *  (e.g. an operation added to the spec but not yet persisted). */
+const resolveHealthCheckBinding = (
+  ctx: PluginCtx<OpenapiStore>,
+  integration: string,
+  operation: string,
+  config: OpenApiIntegrationConfig | null,
+): Effect.Effect<OperationBinding | undefined, StorageFailure> =>
+  Effect.gen(function* () {
+    const stored = (yield* ctx.storage.getOperation(integration, operation))?.binding;
+    if (stored) return stored;
+    if (!config) return undefined;
+    const specText = yield* loadOpenApiSpecText(ctx.storage, config).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    if (specText == null) return undefined;
+    const compiled = yield* compileOpenApiSpecCached(config.specHash, specText).pipe(
+      Effect.catch(() => Effect.succeed(null)),
+    );
+    if (!compiled) return undefined;
+    return openApiStoredOperationsFromCompiled(integration, compiled).find(
+      (op) => op.toolName === operation,
+    )?.binding;
+  });
+
+/** Run the given probe against a resolved credential and classify the outcome.
+ *  The spec is resolved by CORE (its own storage) and passed in; this never
+ *  reads it from the plugin config. Never fails for credential/upstream
+ *  reasons: a rejected credential is a `HealthCheckResult` with
+ *  `status: "expired"`, not an error. */
+export const checkHealthOpenApi = (input: {
+  readonly ctx: PluginCtx<OpenapiStore>;
+  readonly integration: IntegrationRecord;
+  readonly credential: ToolInvocationCredential;
+  readonly spec?: HealthCheckSpec;
+  readonly httpClientLayer: Layer.Layer<HttpClient.HttpClient, never, never>;
+}): Effect.Effect<HealthCheckResult, StorageFailure> =>
+  Effect.gen(function* () {
+    const checkedAt = Date.now();
+    const config = decodeOpenApiIntegrationConfig(input.integration.config);
+    const spec = input.spec;
+    if (!spec) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: "No health check configured.",
+      } satisfies HealthCheckResult;
+    }
+
+    const integration = String(input.integration.slug);
+    const binding = yield* resolveHealthCheckBinding(
+      input.ctx,
+      integration,
+      spec.operation,
+      config,
+    );
+    if (!binding) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: `Health check operation "${spec.operation}" not found on "${integration}".`,
+      } satisfies HealthCheckResult;
+    }
+
+    // HTTP RPC reads can use POST; the editor warns users before enabling them.
+    if (
+      REQUIRE_APPROVAL.has(binding.method.toLowerCase()) &&
+      binding.method.toLowerCase() !== "post"
+    ) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: `Health check operation "${spec.operation}" uses ${binding.method.toUpperCase()} and is not supported for health checks. Pick a read-only operation.`,
+      } satisfies HealthCheckResult;
+    }
+
+    const headers: Record<string, string> = { ...(config?.headers ?? {}) };
+    const queryParams: Record<string, string> = { ...(config?.queryParams ?? {}) };
+
+    const template = (config?.authenticationTemplate ?? []).find(
+      (entry) => String(entry.slug) === String(input.credential.template),
+    );
+    if (template) {
+      const missing = requiredTemplateVariables(template).filter((name) => {
+        const value = input.credential.values[name];
+        return value == null || value === "";
+      });
+      if (missing.length > 0) {
+        return {
+          status: "expired",
+          checkedAt,
+          detail: `Connection "${input.credential.connection}" has no resolvable credential value.`,
+          reason: "credential_missing",
+        } satisfies HealthCheckResult;
+      }
+      const rendered = renderAuthTemplate(template, input.credential.values);
+      Object.assign(headers, rendered.headers);
+      Object.assign(queryParams, rendered.queryParams);
+    }
+
+    // `invokeWithLayer` fails only with the typed `OpenApiInvocationError`
+    // (transport / body-read failures before an HTTP status); fold it onto the
+    // success channel so a dead upstream reads as `degraded`, not a thrown error.
+    const probe = yield* invokeWithLayer(
+      binding,
+      { ...(spec.args ?? {}) } as Record<string, unknown>,
+      config?.baseUrl ?? "",
+      headers,
+      queryParams,
+      input.httpClientLayer,
+    ).pipe(
+      Effect.map((result) => ({ ok: true as const, result })),
+      Effect.catch((failure) => Effect.succeed({ ok: false as const, failure })),
+    );
+
+    // Upstream error text can echo the request back (URLs with query params,
+    // auth headers), so scrub every credential value out of anything that leaves
+    // as `detail` so a probe can never leak the secret it authenticated with.
+    const secretValues = Object.values(input.credential.values).filter(
+      (value): value is string => typeof value === "string" && value.length > 0,
+    );
+    const scrubSecrets = (text: string): string =>
+      secretValues.reduce((out, secret) => out.split(secret).join("[redacted]"), text);
+
+    if (!probe.ok) {
+      return {
+        status: "degraded",
+        checkedAt,
+        detail: scrubSecrets(`Health check request failed: ${probe.failure.message}`),
+        reason: "probe_failed",
+      } satisfies HealthCheckResult;
+    }
+
+    // Body-aware: a configuration 403 (Google accessNotConfigured /
+    // SERVICE_DISABLED) reads misconfigured, not expired.
+    const status = classifyProbeResponse(probe.result.status, probe.result.error);
+    const rawIdentity =
+      status === "healthy" ? extractIdentity(probe.result.data, spec.identityField) : undefined;
+    // The identity is read straight off the raw body, so unlike the sample it
+    // passes through neither redaction pass — and it is persisted to
+    // `connection.last_health` just the same. `identityField` is user-chosen
+    // from whatever the picker listed, which on a key-listing endpoint includes
+    // `api_keys.0.value`. Run both passes over it: the key reading first, then
+    // the known-value scrub.
+    const identity =
+      rawIdentity === undefined
+        ? undefined
+        : pathNamesASecret(spec.identityField ?? "")
+          ? REDACTED_SAMPLE_VALUE
+          : scrubSecrets(rawIdentity);
+    // Sample the returned body ONLY on a healthy probe: the sample exists to
+    // pick an identity field, and error bodies (upstream internals, auth error
+    // envelopes) have no business in the preview. Non-healthy runs carry the
+    // classified `detail` instead.
+    // Same scrub the `detail` branch below uses, for the same reason: a body
+    // can echo back the key it was authenticated with. `extractResponseFields`
+    // already redacts leaves whose KEY names a credential; this covers the
+    // other direction, a credential value under an innocent-looking key. It is
+    // handed to the walker rather than mapped over the result so it runs before
+    // the 120-char truncation, which would otherwise leave an unrecognisable —
+    // and unscrubbable — prefix of a long secret.
+    const responseSample =
+      status === "healthy" ? extractResponseFields(probe.result.data, { scrub: scrubSecrets }) : [];
+    return {
+      status,
+      httpStatus: probe.result.status,
+      ...(identity !== undefined ? { identity } : {}),
+      checkedAt,
+      ...(responseSample.length > 0 ? { responseSample } : {}),
+      ...(status === "healthy"
+        ? {}
+        : {
+            detail: scrubSecrets(
+              extractOpenApiUpstreamMessage(probe.result.error, probe.result.status),
+            ),
+            // Any non-healthy classification here came from the upstream's own
+            // HTTP verdict (2xx/401/403/other → classifyProbeResponse).
+            reason: "upstream_status" as const,
+          }),
+    } satisfies HealthCheckResult;
+  });
+
+/** List the operations a user can pick as the health check, ranked
+ *  non-destructive-first then fewest-required-args so the obvious "GET /me"
+ *  identity endpoint floats to the top. Recompiles the spec once (best-effort)
+ *  to recover human summaries the stored binding does not keep. */
+export const listHealthCheckCandidatesOpenApi = (input: {
+  readonly ctx: PluginCtx<OpenapiStore>;
+  readonly integration: IntegrationRecord;
+}): Effect.Effect<readonly HealthCheckCandidate[], StorageFailure> =>
+  Effect.gen(function* () {
+    const integration = String(input.integration.slug);
+    const operations = yield* input.ctx.storage.listOperations(integration);
+    const config = decodeOpenApiIntegrationConfig(input.integration.config);
+
+    const summaries = new Map<string, string>();
+    const responseFieldsByTool = new Map<string, readonly HealthCheckResponseField[]>();
+    if (config) {
+      const specText = yield* loadOpenApiSpecText(input.ctx.storage, config).pipe(
+        Effect.catch(() => Effect.succeed(null)),
+      );
+      const compiled =
+        specText == null
+          ? null
+          : yield* compileOpenApiSpecCached(config.specHash, specText).pipe(
+              Effect.catch(() => Effect.succeed(null)),
+            );
+      if (compiled) {
+        for (const def of compiled.definitions) {
+          const summary =
+            Option.getOrUndefined(def.operation.summary) ??
+            Option.getOrUndefined(def.operation.description);
+          if (summary) summaries.set(def.toolPath, summary);
+          // `outputSchema` is NOT pre-normalized; `hoistedDefs` ARE, so normalize
+          // the schema before walking refs against them.
+          const fields = projectResponseFields(
+            normalizeOpenApiRefs(Option.getOrUndefined(def.operation.outputSchema)),
+            compiled.hoistedDefs,
+          );
+          if (fields.length > 0) responseFieldsByTool.set(def.toolPath, fields);
+        }
+      }
+    }
+
+    const candidates = operations.map((op): HealthCheckCandidate => {
+      const method = op.binding.method.toLowerCase();
+      const parameters = getHealthCheckParameters(op.binding);
+      const responseFields = responseFieldsByTool.get(op.toolName);
+      return {
+        operation: op.toolName,
+        method,
+        requiredArgCount: parameters.filter((parameter) => parameter.required).length,
+        destructive: REQUIRE_APPROVAL.has(method),
+        summary: summaries.get(op.toolName) ?? `${method.toUpperCase()} ${op.binding.pathTemplate}`,
+        ...(parameters.length > 0 ? { parameters } : {}),
+        ...(responseFields && responseFields.length > 0 ? { responseFields } : {}),
+      };
+    });
+    return sortHealthCheckCandidatesByIdentity(candidates);
   });

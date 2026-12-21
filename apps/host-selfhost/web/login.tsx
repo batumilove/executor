@@ -1,28 +1,45 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 
 import { Button } from "@executor-js/react/components/button";
 import { Input } from "@executor-js/react/components/input";
 import { Label } from "@executor-js/react/components/label";
 
 import { authClient } from "./auth-client";
-import { safeReturnTo } from "../src/auth/return-to";
+import { fetchSsoProviders, type SsoProvider } from "./auth-config";
+import { AuthLayout } from "./auth-layout";
+import { postLoginTarget } from "../src/auth/return-to";
 
-// Self-host login: email + password sign-in via Better Auth. On success we
-// reload so the shared AuthProvider re-reads /account/me and the AuthGate swaps
-// in the app. (Cloud's equivalent is a WorkOS redirect — this is the
-// provider-specific piece injected into the shared shell.)
+// Self-host login: email + password sign-in via Better Auth, plus a provider
+// button per configured SSO provider (read from /api/auth-config). On
+// success we reload so the shared AuthProvider re-reads /account/me and the
+// AuthGate swaps in the app. (Cloud's equivalent is a WorkOS redirect — this is
+// the provider-specific piece injected into the shared shell.)
 //
 // There is no self-signup here: open registration is closed. New people join by
 // redeeming an invite — either the full /join/<code> link, or by entering the
 // code here ("Have an invite code?"), which forwards to the same join page.
 export const LoginPage = () => {
-  const returnTo = safeReturnTo(new URLSearchParams(window.location.search).get("returnTo")) ?? "/";
+  // Where to go after sign-in. The gate renders this page IN PLACE of the
+  // requested route without navigating, so the live location is what carries a
+  // deep link (`/connect/linear`) across sign-in — see `postLoginTarget`.
+  const postLogin = postLoginTarget(window.location);
   const [mode, setMode] = useState<"signin" | "code">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ssoProviders, setSsoProviders] = useState<readonly SsoProvider[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchSsoProviders().then((providers) => {
+      if (!cancelled) setSsoProviders(providers);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const signIn = async (event: FormEvent) => {
     event.preventDefault();
@@ -34,7 +51,23 @@ export const LoginPage = () => {
       setError(result.error.message ?? "Sign in failed");
       return;
     }
-    window.location.href = returnTo;
+    window.location.href = postLogin;
+  };
+
+  const signInWithSso = async (providerId: string) => {
+    setBusy(true);
+    setError(null);
+    // Better Auth redirects the browser to the IdP; on callback it lands on
+    // `callbackURL`, so the deep-link target survives the round trip the same
+    // way it does for the email form's post-login navigation.
+    const result = await authClient.signIn.oauth2({
+      providerId,
+      callbackURL: postLogin,
+    });
+    if (result.error) {
+      setBusy(false);
+      setError(result.error.message ?? "Sign in failed");
+    }
   };
 
   const redeem = (event: FormEvent) => {
@@ -46,12 +79,16 @@ export const LoginPage = () => {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background p-6">
+    <AuthLayout>
       <div className="w-full max-w-sm space-y-4 rounded-xl border border-border bg-card p-6 shadow-sm">
-        <div className="space-y-1 text-center">
-          <h1 className="font-display text-2xl tracking-tight text-foreground">Executor</h1>
+        <div className="space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            {mode === "signin" ? "Sign in" : "Join this instance"}
+          </h1>
           <p className="text-sm text-muted-foreground">
-            {mode === "signin" ? "Sign in to your instance" : "Join with your invite code"}
+            {mode === "signin"
+              ? "Welcome back. Use your instance account."
+              : "Enter the invite code you were given."}
           </p>
         </div>
 
@@ -86,6 +123,27 @@ export const LoginPage = () => {
             <Button type="submit" disabled={busy} className="w-full">
               {busy ? "…" : "Sign in"}
             </Button>
+            {ssoProviders.length > 0 && (
+              <>
+                <div className="flex items-center gap-3">
+                  <div className="h-px flex-1 bg-border" />
+                  <span className="text-xs text-muted-foreground">or</span>
+                  <div className="h-px flex-1 bg-border" />
+                </div>
+                {ssoProviders.map((provider) => (
+                  <Button
+                    key={provider.id}
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => void signInWithSso(provider.id)}
+                    className="w-full"
+                  >
+                    Continue with {provider.name}
+                  </Button>
+                ))}
+              </>
+            )}
           </form>
         ) : (
           <form onSubmit={redeem} className="space-y-4">
@@ -119,6 +177,6 @@ export const LoginPage = () => {
           </Button>
         </div>
       </div>
-    </div>
+    </AuthLayout>
   );
 };

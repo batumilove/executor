@@ -18,7 +18,12 @@ export {
   McpSessionStore,
   McpErrorReporter,
   McpErrorReporterNoop,
+  defaultMcpResource,
+  mcpResourceKey,
   principalOwns,
+  orgWriteAccessForPrincipal,
+  withOrgWriteAccess,
+  MCP_ORG_WRITE_ACCESS_HEADER,
   authenticated,
   unauthorized,
   forbidden,
@@ -31,6 +36,13 @@ export {
   type McpDiscoveryRoute,
   type McpDispatchInput,
   type McpDispatchResult,
+  type McpResource,
 } from "./seams";
 
-export { McpServingRoutes, jsonRpcErrorBody } from "./envelope";
+export {
+  McpServingRoutes,
+  McpDiscoveryRoutes,
+  jsonRpcErrorBody,
+  preInitializeMethodNotFound,
+  UNAVAILABLE_RETRY_AFTER_SECONDS,
+} from "./envelope";

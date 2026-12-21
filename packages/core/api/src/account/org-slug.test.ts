@@ -57,9 +57,75 @@ describe("isValidOrgSlug", () => {
   });
 
   it("reserves the segments routing depends on", () => {
-    for (const critical of ["api", "mcp", "integrations", "policies", "login", "cdn-cgi"]) {
+    for (const critical of [
+      "api",
+      "mcp",
+      "integrations",
+      "policies",
+      "login",
+      "cdn-cgi",
+      // The connect deep link's root. Cloud's post-auth callback reads the
+      // first path segment as an org selector, so leaving `connect` claimable
+      // made `/connect/<slug>` look like a request for an org named "connect"
+      // — which suppressed the active-membership fallback and could drop the
+      // deep link into org onboarding after sign-in.
+      "connect",
+      // The shared console's own root segments. Each one is a route the
+      // console links to at the top level, so an org holding the slug would
+      // shadow it for every member of that org: `/toolkits` would resolve to
+      // that org's console index instead of the shared toolkits page.
+      // `CONSOLE_ROUTE_PATHS` is the list these come from — the derived check
+      // that catches a NEW console route added without a reservation lives in
+      // `packages/react/src/console-routes.test.ts`, which is the package that
+      // can see both lists.
+      "users",
+      "toolkits",
+      "secrets",
+      "tools",
+      "resume",
+      "plugins",
+    ]) {
       expect(RESERVED_ORG_SLUGS.has(critical), critical).toBe(true);
     }
+  });
+
+  it("reserves the root segments the executor.sh edge gives to v2", () => {
+    // `/git/<owner>/<repo>` and the other forwarded or redirected roots would
+    // otherwise read as an org's console URL (`/<org>/...`).
+    for (const claimed of [
+      "git",
+      "apps",
+      "experiments",
+      "oauth",
+      "api",
+      "app",
+      "mcp",
+      "docs",
+      "sign-up",
+      "signup",
+      "pricing",
+      "blog",
+    ]) {
+      expect(isValidOrgSlug(claimed), claimed).toBe(false);
+    }
+    // Look-alikes stay claimable.
+    for (const lookalike of [
+      "gitlab",
+      "git-team",
+      "github",
+      "app-team",
+      "experiment",
+      "oauth-co",
+      "blogs",
+    ]) {
+      expect(isValidOrgSlug(lookalike), lookalike).toBe(true);
+    }
+  });
+
+  it("never mints a reserved edge slug for an org name", async () => {
+    const slug = await generateOrgSlug("Git", async () => false);
+    expect(slug).not.toBe("git");
+    expect(slug).toMatch(/^git-[a-z2-9]{4}$/);
   });
 });
 

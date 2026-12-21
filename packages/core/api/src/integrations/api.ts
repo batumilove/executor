@@ -11,11 +11,15 @@
 import { HttpApiEndpoint, HttpApiGroup } from "effect/unstable/httpapi";
 import { Schema } from "effect";
 import {
+  EnterpriseIdentityProviderDescriptorSchema,
+  HealthCheckCandidate,
+  HealthCheckSpec,
   IntegrationDetectionResult,
   IntegrationNotFoundError,
   IntegrationRemovalNotAllowedError,
   IntegrationSlug,
   InternalError,
+  OrgWriteDeniedError,
 } from "@executor-js/sdk/shared";
 
 // ---------------------------------------------------------------------------
@@ -31,7 +35,7 @@ const IntegrationParams = { slug: IntegrationSlug };
 /** Where a credential value is carried — mirrors the SDK's
  *  `AuthPlacementDescriptor`. */
 const PlacementDescriptor = Schema.Struct({
-  carrier: Schema.Literals(["header", "query"]),
+  carrier: Schema.Literals(["header", "query", "env"]),
   name: Schema.String,
   prefix: Schema.String,
   /** Input variable this placement renders from (absent ⇒ `token`). Without
@@ -47,9 +51,16 @@ const OAuthDescriptor = Schema.Struct({
   discoveryUrl: Schema.optional(Schema.String),
   authorizationUrl: Schema.optional(Schema.String),
   tokenUrl: Schema.optional(Schema.String),
+  resource: Schema.optional(Schema.NullOr(Schema.String)),
   scopes: Schema.optional(Schema.Array(Schema.String)),
   registrationEndpoint: Schema.optional(Schema.String),
   supportsDynamicRegistration: Schema.optional(Schema.Boolean),
+  supportsClientIdMetadataDocument: Schema.optional(Schema.Boolean),
+  /** MCP Enterprise-Managed Authorization: the registered OAuth app that mints
+   *  this integration's identity assertions. Present only when the deployment
+   *  declared one — the client names it on `oauth.start` alongside the
+   *  assertion it holds. The interactive flow stays available regardless. */
+  enterpriseIdentityProvider: Schema.optional(EnterpriseIdentityProviderDescriptorSchema),
 });
 
 /** A single declared auth method — mirrors the SDK's `AuthMethodDescriptor`. */
@@ -77,6 +88,8 @@ const IntegrationResponse = Schema.Struct({
   authMethods: Schema.Array(AuthMethodDescriptorSchema),
   /** Non-secret URL derived from opaque integration config for favicons. */
   displayUrl: Schema.optional(Schema.String),
+  /** Catalog family derived from opaque integration config for grouped display. */
+  family: Schema.optional(Schema.String),
 });
 
 const UpdateIntegrationPayload = Schema.Struct({
@@ -86,6 +99,12 @@ const UpdateIntegrationPayload = Schema.Struct({
 
 const DetectRequest = Schema.Struct({
   url: Schema.String.check(Schema.isMaxLength(2_048)),
+});
+
+// Set (or clear, with null) the integration's declared health check. The spec
+// lives inside the owning plugin's opaque config; core only routes it.
+const SetHealthCheckPayload = Schema.Struct({
+  spec: Schema.NullOr(HealthCheckSpec),
 });
 
 // ---------------------------------------------------------------------------
@@ -120,14 +139,14 @@ export const IntegrationsApi = HttpApiGroup.make("integrations")
       params: IntegrationParams,
       payload: UpdateIntegrationPayload,
       success: IntegrationResponse,
-      error: [InternalError, IntegrationNotFound],
+      error: [InternalError, IntegrationNotFound, OrgWriteDeniedError],
     }),
   )
   .add(
     HttpApiEndpoint.delete("remove", "/integrations/:slug", {
       params: IntegrationParams,
       success: Schema.Struct({ removed: Schema.Boolean }),
-      error: [InternalError, IntegrationRemovalNotAllowed],
+      error: [InternalError, IntegrationRemovalNotAllowed, OrgWriteDeniedError],
     }),
   )
   .add(
@@ -135,5 +154,31 @@ export const IntegrationsApi = HttpApiGroup.make("integrations")
       payload: DetectRequest,
       success: Schema.Array(IntegrationDetectionResult),
       error: InternalError,
+    }),
+  )
+  // The integration's currently declared health check (null when none is set).
+  .add(
+    HttpApiEndpoint.get("healthCheckGet", "/integrations/:slug/health-check", {
+      params: IntegrationParams,
+      success: Schema.NullOr(HealthCheckSpec),
+      error: InternalError,
+    }),
+  )
+  // Operations the user can pick as the health check, ranked non-destructive +
+  // fewest-required-args first so the obvious identity endpoint floats to the top.
+  .add(
+    HttpApiEndpoint.get("healthCheckCandidates", "/integrations/:slug/health-check/candidates", {
+      params: IntegrationParams,
+      success: Schema.Array(HealthCheckCandidate),
+      error: [InternalError, IntegrationNotFound],
+    }),
+  )
+  // Persist (or clear) the integration's health check.
+  .add(
+    HttpApiEndpoint.put("healthCheckSet", "/integrations/:slug/health-check", {
+      params: IntegrationParams,
+      payload: SetHealthCheckPayload,
+      success: Schema.Struct({ ok: Schema.Boolean }),
+      error: [InternalError, IntegrationNotFound, OrgWriteDeniedError],
     }),
   );

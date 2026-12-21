@@ -2,6 +2,8 @@ import * as React from "react";
 import { XIcon } from "lucide-react";
 import { Dialog as DialogPrimitive } from "radix-ui";
 
+import { useComposedRef } from "../lib/compose-refs";
+import { applyOutsideDismissPolicy } from "../lib/outside-dismiss";
 import { cn } from "../lib/utils";
 import { Button } from "./button";
 
@@ -41,15 +43,45 @@ function DialogContent({
   className,
   children,
   showCloseButton = true,
+  dismissOnOutsideClick,
+  onInteractOutside,
+  onPointerDownOutside,
+  forceOverlay = false,
+  ref,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean;
+  /** Whether a click outside the dialog closes it. Unset, the dialog decides
+   *  from its contents: it stays open while it holds a form field — a stray
+   *  click on the page behind a form must not discard what the user typed —
+   *  and closes when it has nothing to lose. Pass a boolean to override the
+   *  detection. Escape and the close button close either way. */
+  dismissOnOutsideClick?: boolean;
+  /** Pair with `<Dialog modal={false}>`: Radix renders no overlay in non-modal
+   *  mode, so this renders a plain dim layer instead. It still eats outside
+   *  clicks, so the dialog keeps its modal look while the wheel stays free for
+   *  portaled popups. */
+  forceOverlay?: boolean;
 }) {
+  const contentRef = React.useRef<React.ComponentRef<typeof DialogPrimitive.Content> | null>(null);
+  const composedRef = useComposedRef(ref, contentRef);
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay />
+      {forceOverlay ? (
+        <div aria-hidden data-slot="dialog-overlay" className="fixed inset-0 z-50 bg-black/50" />
+      ) : null}
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        ref={composedRef}
+        onPointerDownOutside={(event) => {
+          onPointerDownOutside?.(event);
+          applyOutsideDismissPolicy(event, dismissOnOutsideClick, contentRef.current);
+        }}
+        onInteractOutside={(event) => {
+          onInteractOutside?.(event);
+          applyOutsideDismissPolicy(event, dismissOnOutsideClick, contentRef.current);
+        }}
         className={cn(
           "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-lg border bg-background p-6 shadow-lg duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-w-lg",
           className,

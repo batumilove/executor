@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { convertGoogleDiscoveryBundleToOpenApi } from "@executor-js/plugin-openapi/providers/google";
 import { createEmulator } from "emulate-drive";
 import { makeCliSurface } from "../src/surfaces/cli";
 
@@ -79,6 +80,14 @@ it.live("Drive resumes the denied range and verifies the rest of the batch", () 
     );
     const bearer = credential.token;
     if (!bearer) throw new Error("No emulator token");
+    const discovery = yield* convertGoogleDiscoveryBundleToOpenApi({
+      documents: [
+        {
+          discoveryUrl: "https://www.googleapis.com/discovery/v1/apis/drive/v3/rest",
+          documentText: readFileSync(join(import.meta.dirname, "discovery.json"), "utf8"),
+        },
+      ],
+    });
     const api = async (path: string, payload: object) => {
       const response = await fetch(origin + "/api/" + path, {
         method: "POST",
@@ -110,14 +119,13 @@ it.live("Drive resumes the denied range and verifies the rest of the batch", () 
         expect(file.md5Checksum).toBe(digest(bytes, "md5"));
         files.push({ id: String(file.id), bytes });
       }
-      await api("google/bundles", {
+      await api("openapi/specs", {
         // Reduced Drive v3 discovery snapshot. All HTTP file requests still hit the emulator.
-        urls: [
-          "data:application/json;base64," +
-            readFileSync(join(import.meta.dirname, "discovery.json")).toString("base64"),
-        ],
+        spec: { kind: "blob", value: discovery.specText },
         slug: "drivecheck",
         baseUrl: google.url + "/drive/v3",
+        family: "google",
+        authenticationTemplate: discovery.authenticationTemplate,
       });
       await api("connections", {
         owner: "org",

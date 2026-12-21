@@ -1,6 +1,6 @@
 import { useReducer, useState } from "react";
 import { Exit, Match } from "effect";
-import { useAtomValue, useAtomSet } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue, useAtomSet } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import { toast } from "sonner";
 import { trackEvent } from "../api/analytics";
@@ -14,7 +14,18 @@ import {
   DialogFooter,
   DialogClose,
 } from "../components/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../components/alert-dialog";
 import { Button } from "../components/button";
+import { PageContainer, PageHeader } from "../components/page";
 import { Badge } from "../components/badge";
 import { Input } from "../components/input";
 import { Label } from "../components/label";
@@ -44,6 +55,10 @@ import {
   updateOrgName,
 } from "../api/account-atoms";
 import { useAuth } from "../multiplayer/auth-context";
+import { messageFromExit } from "../api/error-reporting";
+import { useExecutorDocumentTitle } from "../lib/document-title";
+import { ErrorState } from "../components/error-state";
+import { isAsyncResultLoading } from "../lib/async-result";
 
 // ---------------------------------------------------------------------------
 // Shared organization page — members + roles + invites + org name, over the
@@ -54,7 +69,7 @@ import { useAuth } from "../multiplayer/auth-context";
 
 type MemberData = {
   id: string;
-  email: string;
+  email: string | null;
   name: string | null;
   avatarUrl: string | null;
   role: string;
@@ -65,10 +80,30 @@ type MemberData = {
 
 type RoleData = { slug: string; name: string };
 
+/** What a member row is called: name, else email, else the one thing every
+ *  member has — a membership id — so a profile the host has not learned yet
+ *  still renders as a row an admin can act on. */
+const memberLabel = (member: MemberData): string => member.name ?? member.email ?? member.id;
+
+const memberInitials = (member: MemberData): string => {
+  if (member.name) {
+    return member.name
+      .split(" ")
+      .map((n: string) => n[0])
+      .join("")
+      .slice(0, 2)
+      .toUpperCase();
+  }
+  return (member.email?.[0] ?? "?").toUpperCase();
+};
+
 type InviteState = {
   email: string;
   roleSlug: string;
   status: "idle" | "sending" | "error";
+  // The reason the invite was refused, when the server gave one (e.g. the
+  // plan's member-seat limit). Undefined falls back to the generic message.
+  errorMessage?: string;
 };
 
 const initialInviteState: InviteState = {
@@ -81,7 +116,7 @@ type InviteAction =
   | { type: "setEmail"; email: string }
   | { type: "setRole"; roleSlug: string }
   | { type: "send" }
-  | { type: "error" }
+  | { type: "error"; message?: string }
   | { type: "reset" };
 
 function inviteReducer(state: InviteState, action: InviteAction): InviteState {
@@ -98,14 +133,19 @@ function inviteReducer(state: InviteState, action: InviteAction): InviteState {
       ...state,
       status: "sending" as const,
     })),
-    Match.discriminator("type")("error", () => ({
+    Match.discriminator("type")("error", (a) => ({
       ...state,
       status: "error" as const,
+      errorMessage: a.message,
     })),
     Match.discriminator("type")("reset", () => initialInviteState),
     Match.exhaustive,
   );
 }
+
+// Generic fallback when the server gave no typed reason (a transient failure
+// the admin genuinely can retry). A seat-limit refusal carries its own message.
+const GENERIC_INVITE_ERROR = "Failed to send invitation. Please try again.";
 
 function formatLastActive(lastActiveAt: string | null): string {
   if (!lastActiveAt) return "—";
@@ -120,16 +160,31 @@ function formatLastActive(lastActiveAt: string | null): string {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export function OrgPage(props: { domainsSection?: React.ReactNode }) {
+export function OrgPage(props: {
+  domainsSection?: React.ReactNode;
+  // Cloud injects the plan-upgrade call to action (a link to billing/plans).
+  // When set and the org is at its seat limit, clicking "Invite member" opens
+  // an upgrade prompt instead of the invite form. Self-host has no seat limit,
+  // so it never reaches this and can omit it.
+  upgradeAction?: React.ReactNode;
+  // Cloud injects a destructive "delete organization" section here. It hangs
+  // off the cloud-only `/auth/delete-organization` endpoint (WorkOS + billing
+  // teardown), so self-host omits it. Rendered last, below members.
+  dangerZoneSection?: React.ReactNode;
+}) {
+  useExecutorDocumentTitle("Organization");
   const auth = useAuth();
   const organizationName =
     auth.status === "authenticated" ? (auth.organization?.name ?? "Organization") : "Organization";
   const membersResult = useAtomValue(orgMembersAtom);
+  const refreshMembers = useAtomRefresh(orgMembersAtom);
   const rolesResult = useAtomValue(orgRolesAtom);
   const doRemove = useAtomSet(removeMember, { mode: "promiseExit" });
+  const [removingMember, setRemovingMember] = useState<{ id: string; name: string } | null>(null);
   const doUpdateRole = useAtomSet(updateMemberRole, { mode: "promiseExit" });
   const doUpdateOrgName = useAtomSet(updateOrgName, { mode: "promiseExit" });
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
   const [editName, setEditName] = useState(organizationName);
   const [savingName, setSavingName] = useState(false);
   const [search, setSearch] = useState("");
@@ -140,7 +195,19 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
     onSuccess: ({ value }) => value.roles,
   });
 
+  const seats = AsyncResult.match(membersResult, {
+    onInitial: () => undefined,
+    onFailure: () => undefined,
+    onSuccess: ({ value }) => value.seats,
+  });
+  // At the plan's member-seat limit, "Invite member" opens an upgrade prompt
+  // (when cloud provided one) instead of the invite form, so the admin gets a
+  // clear next step rather than a refused invite.
+  const atSeatLimit = !!seats && !seats.unlimited && seats.used >= seats.granted;
+  const showUpgradeOnInvite = atSeatLimit && !!props.upgradeAction;
+
   const handleRemove = async (membershipId: string, name: string) => {
+    setRemovingMember(null);
     const exit = await doRemove({
       params: { membershipId },
       reactivityKeys: orgMemberWriteKeys,
@@ -157,7 +224,10 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
       payload: { roleSlug },
       reactivityKeys: orgMemberWriteKeys,
     });
-    trackEvent("org_member_role_changed", { role: roleSlug, success: Exit.isSuccess(exit) });
+    trackEvent("org_member_role_changed", {
+      role: roleSlug,
+      success: Exit.isSuccess(exit),
+    });
     toast[Exit.isSuccess(exit) ? "success" : "error"](
       Exit.isSuccess(exit) ? `Role changed to ${roleName}` : "Failed to change role",
     );
@@ -185,58 +255,67 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl px-6 py-10 lg:px-8 lg:py-14">
-        <div className="mb-8">
-          <h1 className="font-display text-[2rem] tracking-tight text-foreground">Organization</h1>
-        </div>
+    <PageContainer>
+      <PageHeader title="Organization" />
 
-        <section className="mb-10">
-          <div className="flex items-end gap-3">
-            <div className="min-w-0 flex-1">
-              <Label htmlFor="org-name" className="text-sm font-medium text-foreground">
-                Organization name
-              </Label>
-              <Input
-                id="org-name"
-                value={editName}
-                onChange={(e) => setEditName((e.target as HTMLInputElement).value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleSaveName();
-                }}
-                className="mt-1.5 h-9 text-sm"
-              />
-            </div>
-            {editName.trim() !== organizationName && editName.trim() !== "" && (
-              <Button size="sm" onClick={handleSaveName} disabled={savingName}>
-                {savingName ? "Saving…" : "Save"}
-              </Button>
-            )}
+      <section className="mb-10">
+        <div className="flex items-end gap-3">
+          <div className="min-w-0 flex-1">
+            <Label htmlFor="org-name" className="text-sm font-medium text-foreground">
+              Organization name
+            </Label>
+            <Input
+              id="org-name"
+              value={editName}
+              onChange={(e) => setEditName((e.target as HTMLInputElement).value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") handleSaveName();
+              }}
+              className="mt-1.5 h-9 text-sm"
+            />
           </div>
-        </section>
-        {props.domainsSection && props.domainsSection}
-
-        <section className="mb-10">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-sm font-medium text-foreground">Members</h2>
-              <p className="mt-0.5 text-sm text-muted-foreground">
-                People with access to this Executor instance.
-              </p>
-            </div>
-            <Button size="sm" className="min-w-32" onClick={() => setInviteOpen(true)}>
-              Invite member
+          {editName.trim() !== organizationName && editName.trim() !== "" && (
+            <Button size="sm" onClick={handleSaveName} disabled={savingName}>
+              {savingName ? "Saving…" : "Save"}
             </Button>
-          </div>
-          <Input
-            type="text"
-            placeholder="Search by name or email..."
-            value={search}
-            onChange={(e) => setSearch((e.target as HTMLInputElement).value)}
-            className="mb-3 h-9 text-sm"
-          />
+          )}
+        </div>
+      </section>
+      {props.domainsSection && props.domainsSection}
 
-          {AsyncResult.match(membersResult, {
+      <section className="mb-10">
+        <div className="flex items-center justify-between mb-4">
+          <div>
+            <h2 className="text-sm font-medium text-foreground">Members</h2>
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              People with access to this Executor instance.
+              {seats && !seats.unlimited && ` ${seats.used} of ${seats.granted} seats used.`}
+            </p>
+          </div>
+          <Button
+            size="sm"
+            className="min-w-32"
+            onClick={() => (showUpgradeOnInvite ? setUpgradeOpen(true) : setInviteOpen(true))}
+          >
+            Invite member
+          </Button>
+        </div>
+        <Input
+          type="text"
+          placeholder="Search by name or email..."
+          value={search}
+          onChange={(e) => setSearch((e.target as HTMLInputElement).value)}
+          className="mb-3 h-9 text-sm"
+        />
+
+        {isAsyncResultLoading(membersResult) ? (
+          <div className="space-y-2">
+            {[1, 2, 3].map((i) => (
+              <div key={i} className="h-14 animate-pulse rounded-lg bg-muted" />
+            ))}
+          </div>
+        ) : (
+          AsyncResult.match(membersResult, {
             onInitial: () => (
               <div className="space-y-2">
                 {[1, 2, 3].map((i) => (
@@ -245,16 +324,14 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
               </div>
             ),
             onFailure: () => (
-              <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3">
-                <p className="text-sm text-destructive">Failed to load members</p>
-              </div>
+              <ErrorState message="Failed to load members" onRetry={refreshMembers} />
             ),
             onSuccess: ({ value }) => {
               const members = value.members;
               const filtered = search
                 ? members.filter(
                     (m: MemberData) =>
-                      m.email.toLowerCase().includes(search.toLowerCase()) ||
+                      (m.email?.toLowerCase().includes(search.toLowerCase()) ?? false) ||
                       (m.name?.toLowerCase().includes(search.toLowerCase()) ?? false),
                   )
                 : members;
@@ -278,32 +355,23 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
                         <img src={member.avatarUrl} alt="" className="size-8 rounded-full" />
                       ) : (
                         <div className="flex size-8 items-center justify-center rounded-full bg-muted text-xs font-semibold text-muted-foreground">
-                          {member.name
-                            ? member.name
-                                .split(" ")
-                                .map((n: string) => n[0])
-                                .join("")
-                                .slice(0, 2)
-                                .toUpperCase()
-                            : member.email[0]!.toUpperCase()}
+                          {memberInitials(member)}
                         </div>
                       )}
 
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
                           <p className="truncate text-sm font-medium text-foreground leading-none">
-                            {member.name ?? member.email}
+                            {memberLabel(member)}
                           </p>
                           {member.isCurrentUser && (
                             <Badge className="bg-muted text-muted-foreground">You</Badge>
                           )}
                           {member.status === "pending" && (
-                            <Badge className="bg-amber-500/10 text-amber-600 dark:text-amber-400">
-                              Invited
-                            </Badge>
+                            <Badge className="bg-muted text-muted-foreground">Invited</Badge>
                           )}
                         </div>
-                        {member.name && (
+                        {member.name && member.email && (
                           <p className="mt-0.5 truncate text-xs text-muted-foreground leading-none">
                             {member.email}
                           </p>
@@ -360,7 +428,12 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
                             )}
                             <DropdownMenuItem
                               className="text-destructive focus:text-destructive text-sm"
-                              onClick={() => handleRemove(member.id, member.name ?? member.email)}
+                              onClick={() =>
+                                setRemovingMember({
+                                  id: member.id,
+                                  name: memberLabel(member),
+                                })
+                              }
                             >
                               Remove member
                             </DropdownMenuItem>
@@ -374,12 +447,84 @@ export function OrgPage(props: { domainsSection?: React.ReactNode }) {
                 </div>
               );
             },
-          })}
-        </section>
+          })
+        )}
+      </section>
 
-        <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} roles={roles} />
-      </div>
-    </div>
+      {props.dangerZoneSection}
+
+      <AlertDialog
+        open={removingMember !== null}
+        onOpenChange={(open: boolean) => {
+          if (!open) setRemovingMember(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {removingMember ? `Remove ${removingMember.name}?` : "Remove member?"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              They lose access to this organization immediately. This cannot be undone; you would
+              need to invite them again.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (removingMember !== null) {
+                  void handleRemove(removingMember.id, removingMember.name);
+                }
+              }}
+            >
+              Remove member
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <InviteDialog open={inviteOpen} onOpenChange={setInviteOpen} roles={roles} />
+      <UpgradeDialog
+        open={upgradeOpen}
+        onOpenChange={setUpgradeOpen}
+        granted={seats?.granted ?? 0}
+        upgradeAction={props.upgradeAction}
+      />
+    </PageContainer>
+  );
+}
+
+// Shown when the org is at its member-seat limit: a clear "you're at the limit"
+// prompt with the plan-upgrade call to action cloud injects (a link to billing).
+function UpgradeDialog(props: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  granted: number;
+  upgradeAction?: React.ReactNode;
+}) {
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      {/* Informational only: nothing to lose, so clicking away dismisses it. */}
+      <DialogContent dismissOnOutsideClick className="sm:max-w-[400px]">
+        <DialogHeader>
+          <DialogTitle className="font-display text-xl">You are at your member limit</DialogTitle>
+          <DialogDescription className="text-sm leading-relaxed">
+            Your plan includes {props.granted} member
+            {props.granted === 1 ? "" : "s"}. Upgrade your plan to invite more.
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <DialogClose asChild>
+            <Button variant="ghost" size="sm">
+              Cancel
+            </Button>
+          </DialogClose>
+          {props.upgradeAction}
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -401,14 +546,24 @@ function InviteDialog(props: {
       },
       reactivityKeys: orgMemberWriteKeys,
     });
-    trackEvent("org_member_invited", { role: state.roleSlug, success: Exit.isSuccess(exit) });
+    trackEvent("org_member_invited", {
+      role: state.roleSlug,
+      success: Exit.isSuccess(exit),
+    });
     if (Exit.isSuccess(exit)) {
       toast.success(`Invitation sent to ${state.email.trim()}`);
       dispatch({ type: "reset" });
       props.onOpenChange(false);
       return;
     }
-    dispatch({ type: "error" });
+    // Surface a server-provided reason (e.g. the plan's member-seat limit, a
+    // 403 AccountForbidden carrying a message) so the admin knows WHY and that
+    // retrying will not help. Transient/untyped failures fall back to the
+    // generic retry copy.
+    dispatch({
+      type: "error",
+      message: messageFromExit(exit, GENERIC_INVITE_ERROR),
+    });
   };
 
   return (
@@ -482,7 +637,7 @@ function InviteDialog(props: {
           {state.status === "error" && (
             <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2">
               <p className="text-sm text-destructive">
-                Failed to send invitation. Please try again.
+                {state.errorMessage ?? GENERIC_INVITE_ERROR}
               </p>
             </div>
           )}

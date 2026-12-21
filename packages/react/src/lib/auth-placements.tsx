@@ -18,7 +18,7 @@
 import { AuthTemplateSlug } from "@executor-js/sdk/shared";
 import type { AuthMethodDescriptor } from "@executor-js/sdk/shared";
 
-export type Carrier = "header" | "query";
+export type Carrier = "header" | "query" | "env";
 
 export interface Placement {
   readonly carrier: Carrier;
@@ -40,6 +40,22 @@ export interface Placement {
 /** A fresh, empty header placement — the default first row in an editor. */
 export const emptyPlacement = (): Placement => ({ carrier: "header", name: "", prefix: "" });
 
+/** Parses a registry header pattern — `"Authorization: Bearer {token}"` — into
+ *  a placement. The literal text between the colon and the `{variable}` is the
+ *  prefix, and its ABSENCE is load-bearing: `"Authorization: {api_key}"` is how
+ *  the registry says Linear's personal keys take no Bearer prefix. */
+export function placementFromHeaderPattern(pattern: string): Placement | null {
+  const match = /^([A-Za-z0-9-]+):\s*(.*)$/.exec(pattern.trim());
+  if (!match) return null;
+  const rest = match[2] ?? "";
+  const brace = rest.indexOf("{");
+  return {
+    carrier: "header",
+    name: match[1] ?? "",
+    prefix: brace >= 0 ? rest.slice(0, brace) : "",
+  };
+}
+
 /** What an auth method is, presentationally. `kind` drives the credential UI:
  *  `oauth` shows a Connect button, `none` creates a connection with no
  *  credential inputs, and apikey/custom fill secrets across `placements`.
@@ -54,6 +70,7 @@ export type AuthMethodKind = "oauth" | "apikey" | "none";
 export interface AuthMethodOAuth {
   readonly authorizationUrl?: string;
   readonly tokenUrl?: string;
+  readonly resource?: string | null;
   readonly scopes?: readonly string[];
   /** RFC 7591 registration endpoint, when the provider advertises Dynamic
    *  Client Registration. Lets the form offer a one-click "Register
@@ -68,6 +85,11 @@ export interface AuthMethodOAuth {
    *  registration. Drives the transparent auto-register connect flow (probe →
    *  register → start, with no app picker). */
   readonly supportsDynamicRegistration?: boolean;
+  /** True when the authorization server supports OAuth Client ID Metadata
+   *  Document. The connect flow can create a public local client whose
+   *  `client_id` is this host's metadata document URL, with no provider-side app
+   *  registration. */
+  readonly supportsClientIdMetadataDocument?: boolean;
 }
 
 export interface AuthMethod {
@@ -87,6 +109,9 @@ export function placementLabel(placement: Placement): string {
   if (placement.carrier === "header") {
     return `${placement.name || "Authorization"} header`;
   }
+  if (placement.carrier === "env") {
+    return `${placement.name || "TOKEN"} env var`;
+  }
   return `${placement.name || "api_key"} query param`;
 }
 
@@ -100,9 +125,18 @@ export function PlacementLine(props: { readonly placement: Placement; readonly m
   const lead =
     placement.carrier === "header"
       ? `${placement.name || "Authorization"}: `
-      : `?${placement.name || "api_key"}=`;
+      : placement.carrier === "env"
+        ? `${placement.name || "TOKEN"}=`
+        : `?${placement.name || "api_key"}=`;
+  // Plain inline (not inline-flex): flex trims the whitespace at the edges of
+  // each child, which would drop the space after "Authorization:" and the
+  // trailing space carried by a prefix like "Bearer ", rendering
+  // "Authorization:Bearer••••••". whitespace-pre-wrap keeps those spaces while
+  // still allowing the line to wrap. wrap-anywhere lets an unbroken value (a
+  // long API key pasted as the prefix) break mid-token — without it the line's
+  // min-content width is the whole key and it stretches the dialog off-screen.
   return (
-    <span className="inline-flex items-center font-mono text-xs text-muted-foreground">
+    <span className="wrap-anywhere whitespace-pre-wrap font-mono text-xs text-muted-foreground">
       {lead}
       {placement.prefix ? (
         <span className="text-muted-foreground/60">{placement.prefix}</span>
@@ -153,10 +187,12 @@ function authMethodFromDescriptor(descriptor: AuthMethodDescriptor): AuthMethod 
       oauth: {
         authorizationUrl: oauth?.authorizationUrl,
         tokenUrl: oauth?.tokenUrl,
+        resource: oauth?.resource ?? null,
         scopes: oauth?.scopes,
         registrationEndpoint: oauth?.registrationEndpoint,
         discoveryUrl: oauth?.discoveryUrl,
         supportsDynamicRegistration: oauth?.supportsDynamicRegistration,
+        supportsClientIdMetadataDocument: oauth?.supportsClientIdMetadataDocument,
       },
     };
   }

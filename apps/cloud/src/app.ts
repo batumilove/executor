@@ -12,8 +12,7 @@ import { workosAccountMiddleware } from "./account/account-api";
 import { ApiKeyService } from "./auth/api-keys";
 import { cloudIdentityFailureStrategy, workosIdentityLayer } from "./auth/workos-auth-provider";
 import { DbService } from "./db/db";
-import { cloudMcpAuth, cloudMcpReporter, cloudMcpSessions } from "./mcp";
-import { McpSessionDO } from "./mcp/session-durable-object";
+import { cloudMcpAuth } from "./mcp";
 import { ErrorCaptureLive } from "./observability";
 import { AutumnService } from "./extensions/billing/service";
 import {
@@ -31,10 +30,10 @@ import { WorkerTelemetryLive } from "./observability/telemetry";
 // The whole scenario in 60 seconds: WorkOS identity (api-key Bearer OR sealed-
 // session cookie, api-key wins) over a per-request Hyperdrive→Postgres socket,
 // the Cloudflare dynamic-worker code substrate, MCP served by a Durable-Object
-// session store (the DO surfaced via `config.mcpExport`), console+Sentry error
+// session store (the DO class is exported straight from server.ts), console+Sentry error
 // capture — and Autumn BILLING entering ONLY as extensions: the engine
 // metering decorator, the account seat-gate, the `/api/billing/*` proxy route,
-// and the createOrganization free-limit gate. `diff` against
+// and the org-deletion customer cancel. `diff` against
 // `apps/host-selfhost/src/app.ts` is the entire product difference.
 //
 // `ExecutorApp.make` owns the assembly (the execution-stack middleware wrapping
@@ -66,7 +65,7 @@ const controlPlane = Layer.mergeAll(CoreSharedServices, apiKeyService);
 // satisfied by `boot`, `DbService` per request via `requestScoped`).
 const cloudDb: Layer.Layer<DbProvider, never, DbService | AutumnService> = CloudDbProvider;
 
-const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
+const { appLayer, toWebHandler } = ExecutorApp.make({
   plugins: cloudPlugins,
   providers: {
     // Identity: the NEUTRAL `IdentityProvider`. WorkOS api-key Bearer BEATS
@@ -89,10 +88,13 @@ const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
       // Billing-as-extension #1: the usage-metering decorator (reads AutumnService).
       decorator: CloudMeteringEngineDecorator,
     },
+    // No `sessions` seam: `server.ts` intercepts `/mcp` transport for the
+    // hibernatable Agent bridge, so the app envelope mounts only cloud's OAuth
+    // discovery docs (via the `auth` seam). No `reporter` either: it only wrapped
+    // the envelope's `/mcp` transport route, which cloud no longer serves here
+    // (the Agent DO captures its own defects via Sentry in `server.ts`).
     mcp: {
       auth: cloudMcpAuth,
-      sessions: cloudMcpSessions,
-      reporter: cloudMcpReporter,
     },
     plugins: { provider: CloudPluginsProvider, config: CloudHostConfig },
     errorCapture: ErrorCaptureLive,
@@ -109,7 +111,6 @@ const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
     failure: cloudIdentityFailureStrategy,
     // The MCP session Durable Object class — a top-level Workers export a Layer
     // can't return; surfaced so `server.ts` can re-export it.
-    mcpExport: McpSessionDO,
   },
   // The long-lived (boot-scoped) context provideMerge'd under everything: the
   // WorkOS control plane (the raw `WorkOSClient` + `ApiKeyService` the per-request
@@ -132,10 +133,7 @@ const { appLayer, toWebHandler, mcpExport } = ExecutorApp.make({
   requestScoped: RequestScopedServicesLive,
 });
 
-export { McpSessionDO };
-
 export const CloudAppLayer = appLayer;
-export const cloudMcpExport = mcpExport;
 
 // The unified cloud web handler: serves /api/* (incl. /api/billing/*, /api/docs),
 // /mcp, /.well-known/* — everything the worker dispatches.

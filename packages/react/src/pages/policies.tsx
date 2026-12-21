@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import * as Exit from "effect/Exit";
 import { trackEvent } from "../api/analytics";
@@ -29,6 +29,17 @@ import {
   POLICY_BADGE_VARIANT,
 } from "../lib/policy-display";
 import { Button } from "../components/button";
+import { PageContainer, PageHeader } from "../components/page";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../components/alert-dialog";
 import {
   CardStack,
   CardStackContent,
@@ -55,6 +66,9 @@ import {
   SelectValue,
 } from "../components/select";
 import { Label } from "../components/label";
+import { useExecutorDocumentTitle } from "../lib/document-title";
+import { ErrorState } from "../components/error-state";
+import { isAsyncResultLoading } from "../lib/async-result";
 
 // Owner guardrail ordering: org rules are the outer guardrail (rank 0), user
 // rules are inner (rank 1). Mirrors server-side resolution where the most
@@ -280,11 +294,18 @@ function PolicyRow(props: {
 // ---------------------------------------------------------------------------
 
 export function PoliciesPage() {
+  useExecutorDocumentTitle("Policies");
   const policies = useAtomValue(policiesOptimisticAtom);
+  const refreshPolicies = useAtomRefresh(policiesOptimisticAtom);
   const doCreate = useAtomSet(createPolicyOptimistic, { mode: "promiseExit" });
   const doUpdate = useAtomSet(updatePolicyOptimistic, { mode: "promiseExit" });
   const doRemove = useAtomSet(removePolicyOptimistic, { mode: "promiseExit" });
   const [busy, setBusy] = useState(false);
+  const [removingPolicy, setRemovingPolicy] = useState<{
+    id: string;
+    owner: Owner;
+    pattern: string;
+  } | null>(null);
   const ownerDisplay = useOwnerDisplay();
   // Policies default to org/workspace. On local this is the hidden Local owner
   // that v1 local data migrates into.
@@ -330,6 +351,7 @@ export function PoliciesPage() {
   };
 
   const handleRemove = async (policy: { id: string; owner: Owner }) => {
+    setRemovingPolicy(null);
     const exit = await doRemove({
       params: { policyId: PolicyId.make(policy.id) },
       payload: { owner: policy.owner },
@@ -356,40 +378,36 @@ export function PoliciesPage() {
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl px-6 py-10 lg:px-8 lg:py-14">
-        <div className="flex items-end justify-between mb-10">
-          <div>
-            <h1 className="font-display text-[2rem] tracking-tight text-foreground leading-none">
-              Policies
-            </h1>
-            <p className="mt-2 text-sm text-muted-foreground leading-relaxed">
-              Override default approval behavior for tools. The most restrictive matched action
-              wins. Blocked tools are hidden from agent search and fail at invoke.
-            </p>
-          </div>
-        </div>
+    <PageContainer>
+      <PageHeader
+        title="Policies"
+        description="Decide which tools run automatically, which ask for approval, and which are blocked. The most restrictive matching rule wins; blocked tools are hidden from agents."
+      />
 
-        <div className="mb-8">
-          <AddPolicyForm
-            onSubmit={handleCreate}
-            owner={targetOwner}
-            onOwnerChange={setTargetOwner}
-            busy={busy}
-          />
-        </div>
+      <div className="mb-8">
+        <AddPolicyForm
+          onSubmit={handleCreate}
+          owner={targetOwner}
+          onOwnerChange={setTargetOwner}
+          busy={busy}
+        />
+      </div>
 
-        {AsyncResult.match(policies, {
+      {isAsyncResultLoading(policies) ? (
+        <div className="flex items-center gap-2 py-8">
+          <div className="size-1.5 animate-pulse rounded-full bg-muted-foreground/30" />
+          <p className="text-sm text-muted-foreground">Loading policies…</p>
+        </div>
+      ) : (
+        AsyncResult.match(policies, {
           onInitial: () => (
             <div className="flex items-center gap-2 py-8">
-              <div className="size-1.5 rounded-full bg-muted-foreground/30 animate-pulse" />
+              <div className="size-1.5 animate-pulse rounded-full bg-muted-foreground/30" />
               <p className="text-sm text-muted-foreground">Loading policies…</p>
             </div>
           ),
           onFailure: () => (
-            <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3">
-              <p className="text-sm text-destructive">Failed to load policies</p>
-            </div>
+            <ErrorState message="Failed to load policies" onRetry={refreshPolicies} />
           ),
           onSuccess: ({ value }) => {
             // Sort by owner rank (org outer, user inner), then position (lex
@@ -460,7 +478,9 @@ export function PoliciesPage() {
                           isFirst={!reorderable || j === 0}
                           isLast={!reorderable || j === committed.length - 1}
                           showOwnerLabel={ownerDisplay.showOwnerLabels}
-                          onRemove={() => handleRemove({ id: p.id, owner: p.owner })}
+                          onRemove={() =>
+                            setRemovingPolicy({ id: p.id, owner: p.owner, pattern: p.pattern })
+                          }
                           onChangeAction={(action) =>
                             handleUpdate({ id: p.id, owner: p.owner }, action)
                           }
@@ -486,9 +506,40 @@ export function PoliciesPage() {
               </CardStack>
             );
           },
-        })}
-      </div>
-    </div>
+        })
+      )}
+
+      <AlertDialog
+        open={removingPolicy !== null}
+        onOpenChange={(open: boolean) => {
+          if (!open) setRemovingPolicy(null);
+        }}
+      >
+        <AlertDialogContent size="sm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove policy?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {removingPolicy
+                ? `The rule for "${removingPolicy.pattern}" will be deleted. Tools it governs fall back to the default policy. This cannot be undone.`
+                : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (removingPolicy !== null) {
+                  void handleRemove({ id: removingPolicy.id, owner: removingPolicy.owner });
+                }
+              }}
+            >
+              Remove policy
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </PageContainer>
   );
 }
 

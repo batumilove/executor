@@ -35,7 +35,7 @@ const result = await executor.tools.invoke("petstore.listPets", {});
 
 ## Secret-backed auth headers
 
-Wire API keys or bearer tokens through the executor's secret store — never hard-code them in source configs:
+Wire API keys or bearer tokens through the executor's secret store — never hard-code them in integration configs:
 
 ```ts
 import { createExecutor } from "@executor-js/sdk";
@@ -76,7 +76,7 @@ import { openApiPlugin } from "@executor-js/plugin-openapi/core";
 
 ## Status
 
-Pre-`1.0`. APIs may still change between beta releases. Part of the [executor monorepo](https://github.com/RhysSullivan/executor).
+Pre-`1.0`. APIs may still change between beta releases. Part of the [executor monorepo](https://github.com/UsefulSoftwareCo/executor).
 
 ## License
 

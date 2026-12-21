@@ -14,7 +14,7 @@
 // ---------------------------------------------------------------------------
 
 import { describe, expect, it } from "@effect/vitest";
-import { Effect, Schema } from "effect";
+import { Cause, Effect, Exit, Schema } from "effect";
 import { FetchHttpClient, HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
 import {
   HttpApi,
@@ -39,6 +39,14 @@ const JsonNameBody = Schema.fromJsonString(
   }),
 );
 const decodeJsonNameBody = Schema.decodeUnknownSync(JsonNameBody);
+
+const JsonAttachmentBody = Schema.fromJsonString(
+  Schema.Struct({
+    attachment: Schema.String,
+    name: Schema.String,
+  }),
+);
+const decodeJsonAttachmentBody = Schema.decodeUnknownSync(JsonAttachmentBody);
 
 const testPlugins = () =>
   [openApiPlugin({ httpClientLayer: FetchHttpClient.layer }), memoryCredentialsPlugin()] as const;
@@ -185,6 +193,391 @@ describe("OpenAPI non-JSON request body dispatch", () => {
     }),
   );
 
+  it.effect("multipart/form-data: binary file fields use ToolFile and real file parts", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        name: "upload",
+        path: "/upload",
+        payload: ObjectBody.pipe(HttpApiSchema.asMultipart()),
+        transformSpec: replaceRequestBodyContent(
+          "/upload",
+          "post",
+          {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                properties: {
+                  document: {
+                    type: "string",
+                    format: "binary",
+                    description: "PDF document to upload.",
+                  },
+                  title: { type: "string" },
+                },
+                required: ["document"],
+              },
+            },
+          },
+          { document: { contentType: "application/pdf" } },
+        ),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "paperless" });
+
+      const schema = yield* executor.tools.schema(conn.address("body.upload"));
+      expect(schema?.inputSchema).toMatchObject({
+        properties: {
+          body: {
+            properties: {
+              document: {
+                properties: {
+                  _tag: { enum: ["ToolFile"] },
+                  data: { contentEncoding: "base64" },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const pdfBytes = Buffer.from("%PDF-1.4\nexecutor upload test\n");
+      yield* executor.execute(conn.address("body.upload"), {
+        body: {
+          document: {
+            _tag: "ToolFile",
+            name: "invoice.pdf",
+            mimeType: "application/pdf",
+            encoding: "base64",
+            data: pdfBytes.toString("base64"),
+            byteLength: pdfBytes.byteLength,
+          },
+          title: "Invoice",
+        },
+      });
+
+      expect(captured.contentType).toMatch(/^multipart\/form-data; boundary=/);
+      const body = captured.body.toString("utf8");
+      expect(body).toContain('name="document"; filename="invoice.pdf"');
+      expect(body).toMatch(
+        /name="document"; filename="invoice\.pdf"[\s\S]*?Content-Type: application\/pdf/,
+      );
+      expect(body).toContain("%PDF-1.4");
+      expect(body).toContain('name="title"');
+      expect(body).toContain("Invoice");
+      expect(body).not.toContain("[object Object]");
+    }),
+  );
+
+  it.effect("multipart/form-data: file arrays become file parts with the encoding type", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        name: "uploadPages",
+        path: "/upload-pages",
+        payload: ObjectBody.pipe(HttpApiSchema.asMultipart()),
+        transformSpec: replaceRequestBodyContent(
+          "/upload-pages",
+          "post",
+          {
+            "multipart/form-data": {
+              schema: {
+                type: "object",
+                properties: {
+                  pages: {
+                    type: "array",
+                    items: { type: "string", format: "binary" },
+                  },
+                },
+                required: ["pages"],
+              },
+            },
+          },
+          // A per-part content type on a file array describes each file part,
+          // not a JSON serialization of the array.
+          { pages: { contentType: "image/png" } },
+        ),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "pages" });
+
+      const schema = yield* executor.tools.schema(conn.address("body.uploadPages"));
+      expect(schema?.inputSchema).toMatchObject({
+        properties: {
+          body: {
+            properties: {
+              pages: {
+                type: "array",
+                items: {
+                  properties: {
+                    _tag: { enum: ["ToolFile"] },
+                    data: { contentEncoding: "base64" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      const first = Buffer.from("page-one-bytes");
+      const second = Buffer.from("page-two-bytes");
+      yield* executor.execute(conn.address("body.uploadPages"), {
+        body: {
+          pages: [
+            {
+              _tag: "ToolFile",
+              name: "one.png",
+              mimeType: "application/octet-stream",
+              encoding: "base64",
+              data: first.toString("base64"),
+              byteLength: first.byteLength,
+            },
+            {
+              _tag: "ToolFile",
+              name: "two.png",
+              mimeType: "application/octet-stream",
+              encoding: "base64",
+              data: second.toString("base64"),
+              byteLength: second.byteLength,
+            },
+          ],
+        },
+      });
+
+      expect(captured.contentType).toMatch(/^multipart\/form-data; boundary=/);
+      const body = captured.body.toString("utf8");
+      expect(body).toContain('name="pages"; filename="one.png"');
+      expect(body).toContain('name="pages"; filename="two.png"');
+      // The encoding contentType overrides each file's own mime type.
+      expect(body.match(/Content-Type: image\/png/g)).toHaveLength(2);
+      expect(body).toContain("page-one-bytes");
+      expect(body).toContain("page-two-bytes");
+      // Regression guard for the branch-ordering bug: the array must not be
+      // JSON-stringified into a single part.
+      expect(body).not.toContain("_tag");
+      expect(body).not.toContain(first.toString("base64"));
+      expect(body).not.toContain("[object Object]");
+    }),
+  );
+
+  it.effect("multipart/form-data: a file whose base64 does not decode fails before dispatch", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        name: "uploadBroken",
+        path: "/upload-broken",
+        payload: ObjectBody.pipe(HttpApiSchema.asMultipart()),
+        transformSpec: replaceRequestBodyContent("/upload-broken", "post", {
+          "multipart/form-data": {
+            schema: {
+              type: "object",
+              properties: { document: { type: "string", format: "binary" } },
+              required: ["document"],
+            },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "broken" });
+
+      const exit = yield* executor
+        .execute(conn.address("body.uploadBroken"), {
+          body: {
+            document: {
+              _tag: "ToolFile",
+              name: "broken.pdf",
+              mimeType: "application/pdf",
+              encoding: "base64",
+              data: "@@@@not base64@@@@",
+              byteLength: 12,
+            },
+          },
+        })
+        .pipe(Effect.exit);
+
+      // Never silently JSON.stringify the file envelope into the form body.
+      expect(Exit.isFailure(exit)).toBe(true);
+      const failure = Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : "<succeeded>";
+      expect(failure).toContain("`document`");
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("application/json: binary string properties are left untouched", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        name: "createNote",
+        path: "/notes",
+        payload: JsonNameObject,
+        transformSpec: replaceRequestBodyContent("/notes", "post", {
+          "application/json": {
+            schema: {
+              type: "object",
+              properties: {
+                attachment: { type: "string", format: "byte" },
+                name: { type: "string" },
+              },
+            },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "notes" });
+
+      // The rewrite is scoped to multipart bodies: a JSON body keeps its
+      // declared base64 string field.
+      const schema = yield* executor.tools.schema(conn.address("body.createNote"));
+      expect(schema?.inputSchema).toMatchObject({
+        properties: { body: { properties: { attachment: { type: "string", format: "byte" } } } },
+      });
+      expect(JSON.stringify(schema?.inputSchema)).not.toContain("ToolFile");
+
+      yield* executor.execute(conn.address("body.createNote"), {
+        body: { attachment: "aGVsbG8=", name: "Acme" },
+      });
+
+      expect(captured.contentType).toBe("application/json");
+      expect(decodeJsonAttachmentBody(captured.body.toString("utf8"))).toEqual({
+        attachment: "aGVsbG8=",
+        name: "Acme",
+      });
+    }),
+  );
+
+  it.effect("application/vnd.api+json: object body keeps the declared content type", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        name: "createNote",
+        path: "/notes",
+        payload: JsonNameObject,
+        transformSpec: replaceRequestBodyContent("/notes", "post", {
+          "application/vnd.api+json": {
+            schema: {
+              type: "object",
+              properties: {
+                name: { type: "string" },
+              },
+            },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "notes-jsonapi" });
+
+      yield* executor.execute(conn.address("body.createNote"), {
+        body: { name: "Acme" },
+      });
+
+      expect(captured.contentType).toBe("application/vnd.api+json");
+      expect(decodeJsonNameBody(captured.body.toString("utf8"))).toEqual({ name: "Acme" });
+    }),
+  );
+
+  it.effect("multipart/form-data: only encoder-supported file shapes are advertised", () =>
+    Effect.gen(function* () {
+      const { server } = yield* startEchoServer({
+        name: "uploadMixed",
+        path: "/upload-mixed",
+        payload: ObjectBody.pipe(HttpApiSchema.asMultipart()),
+        transformSpec: replaceRequestBodyContent("/upload-mixed", "post", {
+          "multipart/form-data": {
+            schema: {
+              type: "object",
+              properties: {
+                document: {
+                  type: "string",
+                  format: "binary",
+                  title: "Document",
+                  description: "PDF document to upload.",
+                },
+                optionalDocument: { type: ["string", "null"], format: "binary" },
+                // Nested files are a documented limitation: the form encoder
+                // only builds parts from top-level properties and direct
+                // array items, so this stays a plain binary string.
+                metadata: {
+                  type: "object",
+                  properties: { thumbnail: { type: "string", format: "binary" } },
+                },
+                // Scoping guard: a non-schema keyword that happens to look
+                // like a binary string schema is never rewritten.
+                title: { type: "string", default: { type: "string", format: "binary" } },
+              },
+            },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "mixed" });
+
+      const schema = yield* executor.tools.schema(conn.address("body.uploadMixed"));
+      expect(schema?.inputSchema).toMatchObject({
+        properties: {
+          body: {
+            properties: {
+              // Annotations survive the rewrite.
+              document: {
+                title: "Document",
+                description: "PDF document to upload.",
+                properties: { _tag: { enum: ["ToolFile"] } },
+              },
+              // Nullability survives as an anyOf branch, since the file
+              // schema is an object and cannot carry a "null" type entry.
+              optionalDocument: {
+                anyOf: [{ properties: { _tag: { enum: ["ToolFile"] } } }, { type: "null" }],
+              },
+              // Untouched: nested and non-schema positions stay verbatim.
+              metadata: {
+                type: "object",
+                properties: { thumbnail: { type: "string", format: "binary" } },
+              },
+              title: { type: "string", default: { type: "string", format: "binary" } },
+            },
+          },
+        },
+      });
+    }),
+  );
+
+  it.effect("multipart/form-data: a $ref'd body schema is left unrewritten", () =>
+    Effect.gen(function* () {
+      const { server } = yield* startEchoServer({
+        name: "uploadRef",
+        path: "/upload-ref",
+        payload: ObjectBody.pipe(HttpApiSchema.asMultipart()),
+        transformSpec: (spec) => {
+          const components = { ...((spec.components as Record<string, unknown>) ?? {}) };
+          components.schemas = {
+            ...((components.schemas as Record<string, unknown>) ?? {}),
+            UploadForm: {
+              type: "object",
+              properties: { document: { type: "string", format: "binary" } },
+            },
+          };
+          return replaceRequestBodyContent("/upload-ref", "post", {
+            "multipart/form-data": { schema: { $ref: "#/components/schemas/UploadForm" } },
+          })({ ...spec, components });
+        },
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "reffed" });
+
+      // Documented limitation: component schemas are carried through
+      // unresolved, so a $ref'd multipart body reaches the tool schema as the
+      // reference itself and is never rewritten to a file input.
+      const schema = yield* executor.tools.schema(conn.address("body.uploadRef"));
+      expect(schema?.inputSchema).toMatchObject({
+        properties: { body: { $ref: "#/$defs/UploadForm" } },
+      });
+      expect(JSON.stringify(schema?.inputSchema)).not.toContain("ToolFile");
+    }),
+  );
+
   it.effect("application/xml: string body passes through with xml content-type", () =>
     Effect.gen(function* () {
       const { server, captured } = yield* startEchoServer({
@@ -256,6 +649,140 @@ describe("OpenAPI non-JSON request body dispatch", () => {
       expect(captured.contentType).toBe("application/octet-stream");
       expect(captured.body.length).toBe(payload.length);
       expect(Array.from(captured.body)).toEqual(Array.from(payload));
+    }),
+  );
+
+  it.effect("application/octet-stream: bodyBase64 passes through as bytes", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "bin_b64" });
+
+      yield* executor.execute(conn.address("body.submit"), {
+        bodyBase64: "3q2+7w==",
+      });
+
+      expect(captured.contentType).toBe("application/octet-stream");
+      expect(Array.from(captured.body)).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    }),
+  );
+
+  it.effect("application/octet-stream: invalid bodyBase64 fails before dispatch", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "bin_b64_bad" });
+
+      const exit = yield* executor
+        .execute(conn.address("body.submit"), {
+          bodyBase64: "@@",
+        })
+        .pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("application/octet-stream: invalid nested bodyBase64 fails before dispatch", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, {
+        slug: "bin_nested_b64_bad",
+      });
+
+      const exit = yield* executor
+        .execute(conn.address("body.submit"), {
+          body: { bodyBase64: "@@" },
+        })
+        .pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("application/octet-stream: required body fails before dispatch when missing", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, {
+        slug: "bin_b64_missing",
+      });
+
+      const exit = yield* executor.execute(conn.address("body.submit"), {}).pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("application/octet-stream: object body fails before dispatch", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, {
+        slug: "bin_object_body",
+      });
+
+      const exit = yield* executor
+        .execute(conn.address("body.submit"), {
+          body: { name: "photo.png" },
+        })
+        .pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("application/octet-stream: string body passes through as UTF-8 bytes", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, {
+        slug: "bin_string_body",
+      });
+
+      // A plain string `body` is the long-standing way callers upload text
+      // content to an octet-stream endpoint, so it must reach the wire rather
+      // than failing. It is sent verbatim as UTF-8 bytes (not base64-decoded),
+      // which preserves the pre-bodyBase64 behavior; binary uploads still use
+      // `bodyBase64`.
+      const text = "plain file contents, not base64";
+      yield* executor.execute(conn.address("body.submit"), { body: text });
+
+      expect(captured.contentType).toBe("application/octet-stream");
+      expect(captured.body.toString("utf8")).toBe(text);
     }),
   );
 
@@ -754,6 +1281,95 @@ describe("OpenAPI non-JSON request body dispatch", () => {
     }),
   );
 
+  it.effect("multi-content: bodyBase64 selects octet-stream without explicit contentType", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: multiContentPayload,
+        transformSpec: replaceRequestBodyContent("/submit", "post", {
+          "application/json": {
+            schema: { type: "object" },
+          },
+          "application/octet-stream": {
+            schema: { type: "string", format: "binary" },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "mc_b64" });
+
+      yield* executor.execute(conn.address("body.submit"), {
+        bodyBase64: "3q2+7w==",
+      });
+
+      expect(captured.contentType).toBe("application/octet-stream");
+      expect(Array.from(captured.body)).toEqual([0xde, 0xad, 0xbe, 0xef]);
+    }),
+  );
+
+  it.effect("multi-content: bodyBase64 rejects a non-octet contentType", () =>
+    Effect.gen(function* () {
+      const { server, captured } = yield* startEchoServer({
+        payload: multiContentPayload,
+        transformSpec: replaceRequestBodyContent("/submit", "post", {
+          "application/json": {
+            schema: { type: "object" },
+          },
+          "application/octet-stream": {
+            schema: { type: "string", format: "binary" },
+          },
+        }),
+      });
+
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "mc_b64_bad_ct" });
+
+      const exit = yield* executor
+        .execute(conn.address("body.submit"), {
+          contentType: "application/json",
+          bodyBase64: "3q2+7w==",
+        })
+        .pipe(Effect.exit);
+
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(captured.contentType).toBe("");
+      expect(captured.body.length).toBe(0);
+    }),
+  );
+
+  it.effect("multi-content: required schema accepts body or bodyBase64", () =>
+    Effect.gen(function* () {
+      const { server } = yield* startEchoServer({
+        payload: multiContentPayload,
+        transformSpec: replaceRequestBodyContent("/submit", "post", {
+          "application/json": {
+            schema: { type: "object" },
+          },
+          "application/octet-stream": {
+            schema: { type: "string", format: "binary" },
+          },
+        }),
+      });
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "mc_b64_schema" });
+
+      const view = yield* executor.tools.schema(conn.address("body.submit"));
+      expect(view).not.toBeNull();
+      const schema = view!.inputSchema as {
+        anyOf?: readonly { readonly required?: readonly string[] }[];
+        properties?: {
+          bodyBase64?: { contentEncoding?: string; contentMediaType?: string };
+        };
+      };
+      expect(schema.anyOf).toEqual([{ required: ["body"] }, { required: ["bodyBase64"] }]);
+      expect(schema.properties?.bodyBase64?.contentEncoding).toBe("base64");
+      expect(schema.properties?.bodyBase64?.contentMediaType).toBe("application/octet-stream");
+    }),
+  );
+
   it.effect("multi-content: tool input schema exposes contentType enum", () =>
     Effect.gen(function* () {
       const { server } = yield* startEchoServer({
@@ -780,6 +1396,32 @@ describe("OpenAPI non-JSON request body dispatch", () => {
         "application/json",
       ]);
       expect(schema.properties?.contentType?.default).toBe("multipart/form-data");
+    }),
+  );
+
+  it.effect("octet-stream: tool input schema exposes bodyBase64", () =>
+    Effect.gen(function* () {
+      const { server } = yield* startEchoServer({
+        payload: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array()),
+      });
+      const executor = yield* createExecutor(makeTestConfig({ plugins: testPlugins() }));
+
+      const conn = yield* addOpenApiTestConnection(executor, server, { slug: "bin_schema" });
+
+      const view = yield* executor.tools.schema(conn.address("body.submit"));
+      expect(view).not.toBeNull();
+      const schema = view!.inputSchema as {
+        required?: string[];
+        properties?: {
+          body?: unknown;
+          bodyBase64?: { contentEncoding?: string; contentMediaType?: string };
+        };
+      };
+      expect(schema.required).toContain("bodyBase64");
+      expect(schema.required).not.toContain("body");
+      expect(schema.properties?.body).toBeUndefined();
+      expect(schema.properties?.bodyBase64?.contentEncoding).toBe("base64");
+      expect(schema.properties?.bodyBase64?.contentMediaType).toBe("application/octet-stream");
     }),
   );
 

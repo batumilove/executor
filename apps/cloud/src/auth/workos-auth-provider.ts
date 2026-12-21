@@ -16,15 +16,20 @@
 //   - invalid api key            -> Unauthorized  401 invalid_api_key
 //   - api-key org not authorized -> NoOrganization 403 no_organization
 //   - no/invalid session         -> NoOrganization 403 no_organization
+//   - session without org header -> NoOrganization 403 no_organization (fail closed)
 //   - session org not authorized -> NoOrganization 403 no_organization
 //   - no auth header             -> falls through to the sealed-session path
-// The org-resolution infra errors (`UserStoreError` / `WorkOSError`) are
-// `Effect.die`d so they surface as 500 defects — the same status the old inline
-// resolver produced when those bubbled up.
+// The org-resolution infra errors (`UserStoreError` / `WorkOSError` /
+// `MemberDirectoryError` / `WorkOsMirrorError`) are `Effect.die`d so they
+// surface as 500 defects — the same status the old inline resolver produced
+// when those bubbled up.
 //
-// The per-request `UserStoreService` (read by the org-resolution path) stays a
-// REQUIREMENT OF THE LAYER, satisfied by the facade's per-request DB combine —
-// NOT a function-level requirement (that is what forced a forked tag before).
+// The per-request `UserStoreService` + `MemberDirectory` + `WorkOsMirror`
+// (read by the org-resolution path: the org row, the caller's mirrored
+// membership, and the on-demand scan of an organization the backfill never
+// covered) stay REQUIREMENTS OF THE LAYER, satisfied by the facade's
+// per-request DB combine — NOT function-level requirements (that is what
+// forced a forked tag before).
 // ---------------------------------------------------------------------------
 
 import { Effect, Layer } from "effect";
@@ -33,23 +38,40 @@ import type { JWTVerifyGetKey } from "jose";
 
 import {
   IdentityProvider,
+  MemberDirectory,
   NoOrganization,
   Unauthorized,
   Unavailable,
 } from "@executor-js/api/server";
-import type { FailureRenderingStrategy, IdentityFailure, Principal } from "@executor-js/api/server";
+import type {
+  FailureRenderingStrategy,
+  IdentityFailure,
+  MemberDirectoryError,
+  PlatformPrincipal,
+  Principal,
+  ResolvedPrincipal,
+} from "@executor-js/api/server";
 
+import { DbService } from "../db/db";
+import {
+  assertOrgWritable,
+  isFrozenWriteRequest,
+  orgFreezeRefusal,
+  orgFreezeRefusalForCode,
+} from "../org/move-to-v2";
 import { ApiKeyService } from "./api-keys";
 import { workosApiJwtBearerConfig } from "./api-jwt-bearer";
+import { WorkOsMirror } from "./workos-mirror";
 import { BEARER_PREFIX } from "./bearer";
 import {
   authorizeOrganization,
   authorizeOrganizationSelector,
   orgSelectorFromRequest,
+  resolveOrganization,
 } from "./organization";
 import { UserStoreService } from "./context";
 import { sealedSessionDisplayName } from "./middleware";
-import type { UserStoreError, WorkOSError } from "./errors";
+import type { UserStoreError, WorkOSError, WorkOsMirrorError } from "./errors";
 import { WorkOSClient } from "./workos";
 import { verifyWorkosUserManagementToken } from "../mcp/jwt";
 
@@ -58,7 +80,7 @@ import { verifyWorkosUserManagementToken } from "../mcp/jwt";
  * (user_management) access token: the client-scoped SSO JWKS resolver. Issuer
  * and audience are NOT pinned (the client-scoped JWKS binds the token to this
  * app; user_management tokens carry no audience and an app-specific issuer) and
- * org membership is re-checked live downstream. Passed in as a plain value so
+ * org membership is re-checked against the mirror downstream. Passed in as a plain value so
  * this module stays `cloudflare:workers`-free and the node-pool resolver tests
  * can inject a local JWKS. Production supplies {@link workosApiJwtBearerConfig}.
  */
@@ -86,6 +108,10 @@ const NO_ORGANIZATION_IN_SESSION = {
   code: "no_organization",
   message: "No organization in session",
 };
+const NO_ORGANIZATION_SELECTOR = {
+  code: "no_organization",
+  message: "No organization selector in request",
+};
 const INVALID_ACCESS_TOKEN = {
   code: "invalid_access_token",
   message: "Invalid or expired access token",
@@ -98,7 +124,6 @@ const NO_ORGANIZATION_IN_ACCESS_TOKEN = {
   code: "no_organization",
   message: "No organization in access token",
 };
-
 // A bearer value with three dot-separated segments is a JWT (a WorkOS access
 // token from the CLI device-login); anything else is treated as an API key.
 // Same discriminator the MCP plane uses (`mcp/auth.ts`).
@@ -107,7 +132,7 @@ const looksLikeJwt = (token: string): boolean => token.split(".").length === 3;
 /**
  * Resolve a WorkOS device-login (user_management) access token into a protected
  * `Principal`. Verifies the token's signature + expiry against the client-scoped
- * SSO JWKS, then live-checks org membership, exactly like the api-key path. The
+ * SSO JWKS, then checks org membership in the mirror, exactly like the api-key path. The
  * `org_id` claim must be present (a token with no org context is rejected as
  * `NoOrganization`). NOTE: this is a different WorkOS token domain than the MCP
  * `/oauth2` tokens (different keyset, no audience), so it does NOT reuse the MCP
@@ -134,6 +159,7 @@ const resolveJwtPrincipal = (token: string, jwt: JwtBearerConfig) =>
     if (!org) return yield* new NoOrganization(NO_ORGANIZATION_IN_ACCESS_TOKEN);
 
     return {
+      kind: "member",
       accountId: verified.accountId,
       organizationId: org.id,
       organizationName: org.name,
@@ -142,17 +168,61 @@ const resolveJwtPrincipal = (token: string, jwt: JwtBearerConfig) =>
       name: null,
       avatarUrl: null,
       roles: [],
+      orgRoleModel: "organization",
+      orgRole: org.memberRole,
     } satisfies Principal;
   });
 
 /**
- * Resolve a `Bearer` credential into a `Principal`: a WorkOS access-token JWT
- * (when `jwt` config is supplied and the value looks like a JWT) or a WorkOS
- * API key. Returns `null` when there is no `Authorization` header, so the
- * caller falls through to the sealed-session path. (Kept the historical name,
- * the re-export and resolver tests reference it.)
+ * What an ORG-level API key resolves to: the platform view. Deliberately NOT a
+ * `Principal` — a `Principal` names an acting member (`accountId: string`), and
+ * an org key has none. Keeping it a separate shape means no product code path
+ * can accidentally treat it as a member, and the executor built from it binds
+ * `subject: null` + the read-only tenant reach rather than inventing a subject.
+ *
+ * The `/admin/*` mount turns this into an executor with `{ tenant:
+ * organizationId, subject: undefined, platformView: true }`.
  */
-export const resolveApiKeyPrincipal = (request: Request, jwt: JwtBearerConfig | null = null) =>
+export interface PlatformAuth {
+  readonly kind: "platform";
+  readonly organizationId: string;
+  readonly organizationName: string;
+  readonly organizationSlug?: string;
+  readonly keyId: string;
+}
+
+/** A resolved bearer credential: an acting member, or the org-level platform
+ *  view. `null` means no `Authorization` header at all. */
+export type BearerAuth = Principal | PlatformAuth | null;
+
+export const isPlatformAuth = (value: BearerAuth): value is PlatformAuth =>
+  value !== null && "kind" in value && value.kind === "platform";
+
+/**
+ * Resolve a `Bearer` credential into either a member `Principal` or the
+ * org-level {@link PlatformAuth}. Returns `null` when there is no
+ * `Authorization` header, so the caller falls through to the sealed-session
+ * path.
+ *
+ * The org branch does NOT call `authorizeOrganization`: that checks a USER's
+ * membership, and there is no user here. The key itself is the authority —
+ * WorkOS validated it and reported which org owns it — so the org row is merely
+ * resolved (mirrored on first read) for its name and slug.
+ */
+export const resolveBearerAuth = (
+  request: Request,
+  jwt: JwtBearerConfig | null = null,
+): Effect.Effect<
+  BearerAuth,
+  | Unauthorized
+  | NoOrganization
+  | Unavailable
+  | UserStoreError
+  | WorkOSError
+  | WorkOsMirrorError
+  | MemberDirectoryError,
+  WorkOSClient | ApiKeyService | UserStoreService | MemberDirectory | WorkOsMirror
+> =>
   Effect.gen(function* () {
     const authHeader = request.headers.get("authorization");
     if (!authHeader) return null;
@@ -167,7 +237,7 @@ export const resolveApiKeyPrincipal = (request: Request, jwt: JwtBearerConfig | 
     if (jwt && looksLikeJwt(value)) return yield* resolveJwtPrincipal(value, jwt);
 
     const apiKeys = yield* ApiKeyService;
-    const principal = yield* apiKeys
+    const owner = yield* apiKeys
       .validate(value)
       .pipe(
         Effect.catchTag("ApiKeyValidationError", () =>
@@ -175,13 +245,32 @@ export const resolveApiKeyPrincipal = (request: Request, jwt: JwtBearerConfig | 
         ),
       );
 
-    if (!principal) return yield* new Unauthorized(INVALID_API_KEY);
+    if (!owner) return yield* new Unauthorized(INVALID_API_KEY);
 
-    const org = yield* authorizeOrganization(principal.accountId, principal.organizationId);
+    if (owner.scope === "org") {
+      const org = yield* resolveOrganization(owner.organizationId);
+      // The key outlives the org until the purge removes it; an org marked
+      // deleted refuses it as it refuses every member's session.
+      if (org.deletedAt !== null) return yield* new NoOrganization(NO_ORGANIZATION_IN_API_KEY);
+      return {
+        kind: "platform",
+        organizationId: org.id,
+        organizationName: org.name,
+        ...(org.slug === undefined || org.slug === null ? {} : { organizationSlug: org.slug }),
+        keyId: owner.keyId,
+      } satisfies PlatformAuth;
+    }
+
+    // A `"user"` key always carries an accountId (see `ownerFromApiKey`); the
+    // guard keeps the narrowing honest rather than asserting.
+    if (owner.accountId == null) return yield* new Unauthorized(INVALID_API_KEY);
+
+    const org = yield* authorizeOrganization(owner.accountId, owner.organizationId);
     if (!org) return yield* new NoOrganization(NO_ORGANIZATION_IN_API_KEY);
 
     return {
-      accountId: principal.accountId,
+      kind: "member",
+      accountId: owner.accountId,
       organizationId: org.id,
       organizationName: org.name,
       organizationSlug: org.slug,
@@ -189,7 +278,49 @@ export const resolveApiKeyPrincipal = (request: Request, jwt: JwtBearerConfig | 
       name: null,
       avatarUrl: null,
       roles: [],
+      orgRoleModel: "organization",
+      orgRole: org.memberRole,
     } satisfies Principal;
+  });
+
+/**
+ * The PRODUCT-plane bearer resolver. An org-level key resolves to the neutral
+ * seam's {@link PlatformPrincipal} — NOT a member `Principal` — and the shared
+ * middleware routes it to the subject-less, read-only platform executor
+ * (refusing non-GET up front). Previously the product plane rejected org keys
+ * outright; serving tenant-level READS to them is deliberate: the catalog,
+ * tools, policies, and org-owned connection listings are tenant-shared answers
+ * a machine credential can honestly receive, while everything subject-bound
+ * stays structurally out of reach (a platform executor binds no subject, so no
+ * member's personal rows resolve). (Kept the historical name; the re-export and
+ * resolver tests reference it.)
+ */
+export const resolveApiKeyPrincipal = (
+  request: Request,
+  jwt: JwtBearerConfig | null = null,
+): Effect.Effect<
+  ResolvedPrincipal | null,
+  | Unauthorized
+  | NoOrganization
+  | Unavailable
+  | UserStoreError
+  | WorkOSError
+  | WorkOsMirrorError
+  | MemberDirectoryError,
+  WorkOSClient | ApiKeyService | UserStoreService | MemberDirectory | WorkOsMirror
+> =>
+  Effect.gen(function* () {
+    const auth = yield* resolveBearerAuth(request, jwt);
+    if (isPlatformAuth(auth)) {
+      return {
+        kind: "platform",
+        organizationId: auth.organizationId,
+        organizationName: auth.organizationName,
+        ...(auth.organizationSlug === undefined ? {} : { organizationSlug: auth.organizationSlug }),
+        keyId: auth.keyId,
+      } satisfies PlatformPrincipal;
+    }
+    return auth;
   });
 
 export const resolveSessionPrincipal = (request: Request) =>
@@ -199,17 +330,28 @@ export const resolveSessionPrincipal = (request: Request) =>
     if (!session) {
       return yield* new NoOrganization(NO_ORGANIZATION_IN_SESSION);
     }
-    // The console URL's org is the scope authority (sent as a header); the
-    // session's own org is the fallback for non-console callers. Membership is
-    // re-checked live either way — the header is a selector, not a trust
-    // boundary (see organization.ts).
-    const selector = orgSelectorFromRequest(request) ?? session.organizationId;
+    // The console URL's org is the scope authority, sent as a header on every
+    // request. FAIL CLOSED when it's missing: the sealed cookie's org is
+    // browser-global and pinned to whichever org WorkOS last touched, so
+    // falling back to it silently serves ANOTHER org's data to a multi-org
+    // user (the wrong-tenant connection-list bug, 2026-07). A header-less
+    // session call gets a clear 403 instead. Membership is re-checked against
+    // the mirror — the header is a selector, not a trust boundary (see
+    // organization.ts).
+    // A bare-URL first paint (no org in the path yet) may 403 here; that's
+    // the safe outcome — OrgSlugGate immediately canonicalizes the URL onto
+    // an org slug, the org-keyed atom registry remounts, and everything
+    // refetches with the header. `/account/me` — which deliberately DOES fall
+    // back to the session org to pick that landing org — lives on the account
+    // plane, not here.
+    const selector = orgSelectorFromRequest(request);
     if (!selector) {
-      return yield* new NoOrganization(NO_ORGANIZATION_IN_SESSION);
+      return yield* new NoOrganization(NO_ORGANIZATION_SELECTOR);
     }
     const org = yield* authorizeOrganizationSelector(session.userId, selector);
     if (!org) return yield* new NoOrganization(NO_ORGANIZATION_IN_SESSION);
     return {
+      kind: "member",
       accountId: session.userId,
       organizationId: org.id,
       organizationName: org.name,
@@ -218,6 +360,8 @@ export const resolveSessionPrincipal = (request: Request) =>
       name: sealedSessionDisplayName(session),
       avatarUrl: session.avatarUrl ?? null,
       roles: [],
+      orgRoleModel: "organization",
+      orgRole: org.memberRole,
     } satisfies Principal;
   });
 
@@ -226,9 +370,10 @@ export const resolveSessionPrincipal = (request: Request) =>
  * no roles to resolve, so each leaf already carries `roles: []`. Raises the
  * SHARED identity errors directly (`Unauthorized | NoOrganization | Unavailable`,
  * each carrying its machine `code` + `message`); the org-resolution infra errors
- * (`UserStoreError` / `WorkOSError`) bubble for `workosIdentityLayer` to `die`.
- * Keeps `WorkOSClient` / `ApiKeyService` / `UserStoreService` as requirements (the
- * org-resolution path reads them) so it stays request-scoped. Re-exported for
+ * (`UserStoreError` / `WorkOSError` / `MemberDirectoryError`) bubble for
+ * `workosIdentityLayer` to `die`. Keeps `WorkOSClient` / `ApiKeyService` /
+ * `UserStoreService` / `MemberDirectory` as requirements (the org-resolution
+ * path reads them) so it stays request-scoped. Re-exported for
  * `protected-api-key-auth.node.test.ts`, which asserts the per-path principal +
  * shared error codes this folded resolver emits.
  */
@@ -236,9 +381,15 @@ export const resolveProtectedPrincipal = (
   request: Request,
   jwt: JwtBearerConfig | null = null,
 ): Effect.Effect<
-  Principal,
-  Unauthorized | NoOrganization | Unavailable | UserStoreError | WorkOSError,
-  WorkOSClient | ApiKeyService | UserStoreService
+  ResolvedPrincipal,
+  | Unauthorized
+  | NoOrganization
+  | Unavailable
+  | UserStoreError
+  | WorkOSError
+  | WorkOsMirrorError
+  | MemberDirectoryError,
+  WorkOSClient | ApiKeyService | UserStoreService | MemberDirectory | WorkOsMirror
 > =>
   Effect.gen(function* () {
     const bearerPrincipal = yield* resolveApiKeyPrincipal(request, jwt);
@@ -247,26 +398,58 @@ export const resolveProtectedPrincipal = (
   });
 
 /**
+ * The protected plane's freeze: a member's request that would change an
+ * organization moving to (or moved to) Executor v2 is refused here, once, for
+ * every route behind this plane (integrations, connections, secrets, policies,
+ * toolkits, artifacts, plugin settings, OAuth start/complete and clients),
+ * whichever credential sent it. Executions are exempt (see
+ * `isFrozenWriteRequest`): they keep running, and the executor's own gate
+ * refuses the writes and token refreshes inside them; so is the OAuth callback
+ * page, which that gate refuses before the code is exchanged. The state is
+ * read on every such request; a failed read refuses too. Platform (org API
+ * key) principals are read-only already and are refused as such downstream.
+ *
+ * The refusal rides the shared `Unavailable` failure, carrying the freeze code
+ * and message; `cloudIdentityFailureStrategy` renders it with the freeze status.
+ */
+const refuseFrozenWrite = (
+  request: Request,
+  principal: ResolvedPrincipal,
+): Effect.Effect<void, Unavailable, DbService> => {
+  if (principal.kind === "platform") return Effect.void;
+  if (!isFrozenWriteRequest(request.method, new URL(request.url).pathname)) return Effect.void;
+  return assertOrgWritable(principal.organizationId).pipe(
+    Effect.mapError((error) => {
+      const refusal = orgFreezeRefusal(error);
+      return new Unavailable({ code: refusal.code, message: refusal.message });
+    }),
+  );
+};
+
+/**
  * Cloud's NEUTRAL `IdentityProvider` Layer. Closes over the long-lived
- * `WorkOSClient` + `ApiKeyService`; the request-scoped `UserStoreService` stays a
- * REQUIREMENT OF THE LAYER, satisfied per request by the facade's DB combine.
- * `authenticate` matches the neutral shape exactly (`Effect<Principal,
- * Unauthorized | NoOrganization | Unavailable>`): rejected credentials already
- * carry the shared errors; the org-resolution infra errors (`UserStoreError` /
- * `WorkOSError`) are `Effect.die`d so they surface as 500 defects, never on the
- * error channel.
+ * `WorkOSClient` + `ApiKeyService`; the request-scoped `UserStoreService` +
+ * `MemberDirectory` stay REQUIREMENTS OF THE LAYER, satisfied per request by the
+ * facade's DB combine. `authenticate` matches the neutral shape exactly
+ * (`Effect<Principal, Unauthorized | NoOrganization | Unavailable>`): rejected
+ * credentials already carry the shared errors; the org-resolution infra errors
+ * (`UserStoreError` / `WorkOSError` / `MemberDirectoryError`) are `Effect.die`d
+ * so they surface as 500 defects, never on the error channel.
  */
 export const workosIdentityLayer: Layer.Layer<
   IdentityProvider,
   never,
-  WorkOSClient | ApiKeyService | UserStoreService
+  WorkOSClient | ApiKeyService | UserStoreService | MemberDirectory | WorkOsMirror | DbService
 > = Layer.effect(
   IdentityProvider,
   Effect.gen(function* () {
-    const context = yield* Effect.context<WorkOSClient | ApiKeyService | UserStoreService>();
+    const context = yield* Effect.context<
+      WorkOSClient | ApiKeyService | UserStoreService | MemberDirectory | WorkOsMirror | DbService
+    >();
     return IdentityProvider.of({
       authenticate: (request) =>
         resolveProtectedPrincipal(request, workosApiJwtBearerConfig).pipe(
+          Effect.tap((principal) => refuseFrozenWrite(request, principal)),
           // `UserStoreError` / `WorkOSError` are org-resolution infra failures —
           // surface as a 500 defect, exactly as the old inline resolver let them
           // bubble. The narrow `die` here is the runtime edge for that infra
@@ -276,6 +459,10 @@ export const workosIdentityLayer: Layer.Layer<
             UserStoreError: (error) => Effect.die(error),
             // oxlint-disable-next-line executor/no-effect-escape-hatch -- boundary: org-resolution infra failure -> 500 defect, matches prior inline-resolver behavior
             WorkOSError: (error) => Effect.die(error),
+            // oxlint-disable-next-line executor/no-effect-escape-hatch -- boundary: membership-mirror read failure -> 500 defect, same class as the store failure above
+            MemberDirectoryError: (error) => Effect.die(error),
+            // oxlint-disable-next-line executor/no-effect-escape-hatch -- boundary: membership-mirror read failure -> 500 defect, same class as the store failure above
+            WorkOsMirrorError: (error) => Effect.die(error),
           }),
           Effect.provide(context),
         ),
@@ -286,18 +473,32 @@ export const workosIdentityLayer: Layer.Layer<
 // Render a shared identity failure as cloud's exact `{ error, code }` JSON body
 // at the given status. `code` + `message` ride on the shared error (cloud always
 // supplies both); the defaults only guard the self-host-produced bare errors.
+// A freeze refusal (see `refuseFrozenWrite`) is rendered with its own status
+// and `Retry-After` rather than the tag's.
 const renderIdentityFailure =
   (status: number, fallbackCode: string, fallbackMessage: string) =>
-  (failure: { readonly code?: string; readonly message?: string }) =>
-    Effect.succeed(
+  (failure: { readonly code?: string; readonly message?: string }) => {
+    const freeze = failure.code === undefined ? null : orgFreezeRefusalForCode(failure.code);
+    return Effect.succeed(
       HttpServerResponse.jsonUnsafe(
         {
           error: failure.message ?? fallbackMessage,
           code: failure.code ?? fallbackCode,
         },
-        { status },
+        freeze === null
+          ? { status }
+          : {
+              status: freeze.status,
+              headers: {
+                "cache-control": "no-store",
+                ...(freeze.retryAfterSeconds === undefined
+                  ? {}
+                  : { "retry-after": String(freeze.retryAfterSeconds) }),
+              },
+            },
       ),
     );
+  };
 
 /**
  * Cloud's failure-rendering STRATEGY. Where self-host's `textFailureStrategy`
@@ -316,6 +517,11 @@ export const cloudIdentityFailureStrategy: FailureRenderingStrategy<IdentityFail
           503,
           "service_unavailable",
           "Service temporarily unavailable",
+        ),
+        ReadOnlyCredential: renderIdentityFailure(
+          403,
+          "read_only_credential",
+          "Organization API keys are read-only",
         ),
       }),
     ),

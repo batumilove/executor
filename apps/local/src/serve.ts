@@ -11,18 +11,26 @@ import { resolve, join } from "node:path";
 import { readdirSync } from "node:fs";
 import type { Subprocess } from "bun";
 import { setOAuthCompletionListener } from "@executor-js/api";
+import { oauthClientIdMetadataDocumentFromRequest } from "@executor-js/api/server";
 import { loadOrMintLocalAuthToken } from "./auth";
-import { consumeOAuthResult, publishOAuthResult } from "./oauth-result-store";
+import { publishOAuthResult, waitForOAuthResult } from "./oauth-result-store";
+import { disposeAnalytics } from "./analytics";
 import { startIntegrationsRefresh } from "./integrations";
-import { getServerHandlers } from "./main";
+import { disposeServerHandlers, getServerHandlers } from "./main";
 import {
   DEFAULT_ALLOWED_HOSTS,
   hasFileExtension,
   isAllowedOrigin,
-  isUnauthenticatedOAuthCallbackPath,
+  isUnauthenticatedOAuthClientMetadataPath,
+  isUnauthenticatedOAuthPath,
   makeIsAuthorized,
   normalizeCredential,
 } from "./serve-shared";
+
+// How long one /api/oauth/await request is held open waiting for the OAuth
+// completion to be published. Shorter than the client's overall timeout; the
+// client reconnects after each deadline, so this only bounds a single hold.
+const OAUTH_AWAIT_LONG_POLL_DEADLINE_MS = 25_000;
 
 // ---------------------------------------------------------------------------
 // Static files
@@ -34,6 +42,23 @@ const htmlResponse = (file: Bun.BunFile): Response =>
   new Response(file, {
     headers: { "content-type": "text/html", "cache-control": "no-store" },
   });
+
+const oauthClientMetadataResponse = (requestUrl: string, webRequest: Request): Response =>
+  new Response(
+    JSON.stringify(
+      oauthClientIdMetadataDocumentFromRequest({
+        requestUrl,
+        webRequest,
+        mountPrefix: "/api",
+      }),
+    ),
+    {
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "public, max-age=300",
+      },
+    },
+  );
 
 function collectStaticRoutes(dir: string, prefix = ""): Record<string, StaticHandler> {
   const routes: Record<string, StaticHandler> = {};
@@ -50,7 +75,9 @@ function collectStaticRoutes(dir: string, prefix = ""): Record<string, StaticHan
           routePath === "/index.html"
             ? htmlResponse(file)
             : new Response(file, {
-                headers: { "content-type": file.type || "application/octet-stream" },
+                headers: {
+                  "content-type": file.type || "application/octet-stream",
+                },
               });
       }
     }
@@ -70,7 +97,9 @@ function embeddedToStaticRoutes(embedded: Record<string, string>): Record<string
       key === "index.html"
         ? htmlResponse(file)
         : new Response(file, {
-            headers: { "content-type": file.type || "application/octet-stream" },
+            headers: {
+              "content-type": file.type || "application/octet-stream",
+            },
           });
   }
   return routes;
@@ -89,8 +118,14 @@ interface ViteChild {
   readonly stop: () => Promise<void>;
 }
 
+const viteChildSignals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
 async function allocatePort(): Promise<number> {
-  const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+  const probe = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: () => new Response(),
+  });
   const port = probe.port ?? 0;
   probe.stop(true);
   return port;
@@ -99,15 +134,15 @@ async function allocatePort(): Promise<number> {
 async function startViteChild(): Promise<ViteChild> {
   const vitePort = await allocatePort();
   const cwd = resolve(import.meta.dirname, "..");
+  const viteEntrypoint = resolve(cwd, "node_modules/vite/bin/vite.js");
   const env = { ...process.env };
   delete env.PORT;
-  // `bunx --bun vite` runs vite under Bun, matching the `dev:vite` script
-  // already in apps/local. --strictPort keeps the URL we hand back stable.
+  // Run Vite directly under Bun, matching the `dev:vite` script without a
+  // bunx wrapper that can outlive its child. --strictPort keeps the URL stable.
   const child: Subprocess = Bun.spawn(
     [
-      "bunx",
-      "--bun",
-      "vite",
+      process.execPath,
+      viteEntrypoint,
       "dev",
       "--port",
       String(vitePort),
@@ -130,20 +165,45 @@ async function startViteChild(): Promise<ViteChild> {
     },
   );
 
+  let stopping = false;
+  const stop = async (): Promise<void> => {
+    if (stopping) {
+      await child.exited;
+      return;
+    }
+    stopping = true;
+    for (const signal of viteChildSignals) process.off(signal, stopOnParentSignal);
+    if (child.exitCode === null) child.kill();
+    await Promise.race([child.exited, Bun.sleep(5_000)]);
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+  };
+  const stopOnParentSignal = (): void => {
+    // A PTY/session teardown can signal the CLI while Vite is still optimizing
+    // dependencies, before the server's normal stop handle exists. Reap the
+    // owned child immediately; the CLI's signal waiter performs full cleanup
+    // once startup has completed.
+    void stop();
+  };
+  for (const signal of viteChildSignals) process.once(signal, stopOnParentSignal);
+
   const url = `http://127.0.0.1:${vitePort}`;
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
     // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: probing a child process that may not be listening yet
     try {
-      const r = await fetch(`${url}/`, { redirect: "manual" });
+      const r = await fetch(`${url}/`, {
+        redirect: "manual",
+        // A listening socket is not proof that Vite can answer. Bound each
+        // probe so one accepted-but-stalled request cannot defeat the 30s boot
+        // deadline and wedge the entire local e2e suite.
+        signal: AbortSignal.timeout(5_000),
+      });
       if (r.status < 500) {
         await r.body?.cancel();
         return {
           url,
-          stop: async () => {
-            child.kill();
-            await child.exited;
-          },
+          stop,
         };
       }
       await r.body?.cancel();
@@ -151,12 +211,13 @@ async function startViteChild(): Promise<ViteChild> {
       // not up yet
     }
     if (child.exitCode !== null) {
+      await stop();
       // oxlint-disable-next-line executor/no-try-catch-or-throw, executor/no-error-constructor -- boundary: child process aborted before becoming ready
       throw new Error(`vite dev exited with code ${child.exitCode} before becoming ready`);
     }
     await Bun.sleep(150);
   }
-  child.kill();
+  await stop();
   // oxlint-disable-next-line executor/no-try-catch-or-throw, executor/no-error-constructor -- boundary: vite never became reachable
   throw new Error(`vite dev did not become reachable on ${url} within 30s`);
 }
@@ -258,6 +319,16 @@ const withCorsHeaders = (
 const corsPreflightResponse = (req: Request, allowedHosts: ReadonlySet<string>): Response =>
   withCorsHeaders(req, new Response(null, { status: 204 }), allowedHosts);
 
+const closeProvidedHandlers = async (handlers: ServerHandlers): Promise<void> => {
+  await handlers.mcp.close();
+  await handlers.api.dispose();
+};
+
+const ignoreCleanupFailure = async (cleanup: () => Promise<unknown>): Promise<void> => {
+  // oxlint-disable-next-line executor/no-promise-catch -- boundary: startup cleanup is best-effort and must not mask the original startup failure
+  await cleanup().catch(() => {});
+};
+
 export async function startServer(opts: StartServerOptions = {}): Promise<ServerInstance> {
   const port = opts.port ?? parseInt(process.env.PORT ?? "4788", 10);
   const hostname = opts.hostname ?? "127.0.0.1";
@@ -276,151 +347,195 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Server
 
   startIntegrationsRefresh();
 
+  const ownsHandlers = opts.handlers === undefined;
   const handlers = opts.handlers ?? (await getServerHandlers(authToken));
-
-  // Mirror every OAuth callback completion into the local in-memory result
-  // store. The Electron desktop renderer polls /api/oauth/await/:sessionId
-  // for these when the user runs the flow in their system browser (no
-  // shared origin → no postMessage). Cloud doesn't register a listener;
-  // its same-origin web SPA receives results via postMessage directly.
-  setOAuthCompletionListener((result) => publishOAuthResult(result));
-
-  // Build static routes from either embedded assets, disk, or a spawned
-  // vite dev child (EXECUTOR_DEV=1). Vite mode takes precedence and
-  // disables the file-extension 404 short-circuit since vite serves
-  // hashed asset paths directly.
-  let staticRoutes: Record<string, StaticHandler> = {};
-  let serveIndex: StaticHandler;
   let viteChild: ViteChild | null = null;
 
-  const devMode = process.env.EXECUTOR_DEV === "1" && !opts.embeddedWebUI;
-  if (devMode) {
-    console.log("[executor] EXECUTOR_DEV=1 — spawning vite dev child for live UI");
-    viteChild = await startViteChild();
-    // Diagnostic only — this is the internal vite port the daemon proxies to.
-    // It must NOT read as a destination: the URL to open is the `Open:` line the
-    // CLI prints (the daemon port, with ?_token). Hitting the vite port directly
-    // skips that bootstrap and lands on the auth gate.
-    console.log(`[executor] (internal) vite dev child at ${viteChild.url} — don't open this`);
-    serveIndex = () =>
-      // Unused when viteChild is non-null; defined so the type checker
-      // can keep `serveIndex` non-nullable.
-      new Response("vite not ready", { status: 503 });
-  } else if (opts.embeddedWebUI) {
-    staticRoutes = embeddedToStaticRoutes(opts.embeddedWebUI);
-    const indexFile = Bun.file(opts.embeddedWebUI["index.html"] ?? join(clientDir, "index.html"));
-    serveIndex = () => htmlResponse(indexFile);
-  } else {
-    staticRoutes = collectStaticRoutes(clientDir);
-    const indexFile = Bun.file(join(clientDir, "index.html"));
-    serveIndex = () => htmlResponse(indexFile);
-  }
-
-  const server = Bun.serve({
-    port,
-    hostname,
-    // Disable Bun's default 10s idle timeout. MCP elicitation and pause/resume
-    // can idle longer during human approval; `0` disables the socket timeout.
-    idleTimeout: 0,
-    routes: { ...staticRoutes },
-    async fetch(req) {
-      const withCors = (response: Response): Response =>
-        withCorsHeaders(req, response, corsAllowedHosts);
-
-      if (req.method === "OPTIONS" && req.headers.has("origin")) {
-        return corsPreflightResponse(req, corsAllowedHosts);
-      }
-
-      const url = new URL(req.url);
-
-      // Unauthenticated liveness probe — carries no data, used by the CLI
-      // reachability check (which therefore never forwards a credential).
-      if (url.pathname === "/api/health" && req.method === "GET") {
-        return withCors(new Response("ok", { headers: { "content-type": "text/plain" } }));
-      }
-
-      // OAuth provider callbacks are hit by the user's external browser and
-      // can't carry our bearer. The OAuth `state` parameter is the security
-      // gate — see isUnauthenticatedOAuthCallbackPath. Everything else under
-      // /api and /mcp requires the bearer.
-      const skipAuth = isUnauthenticatedOAuthCallbackPath(url.pathname);
-      const isGatedSurface = url.pathname.startsWith("/api") || url.pathname.startsWith("/mcp");
-
-      if (isGatedSurface && !skipAuth && !isAuthorized(req)) {
-        return withCors(
-          new Response("Unauthorized", {
-            status: 401,
-            headers: { "www-authenticate": 'Bearer realm="executor"' },
-          }),
-        );
-      }
-
-      if (url.pathname.startsWith("/mcp")) {
-        return withCors(await handlers.mcp.handleRequest(req));
-      }
-
-      if (url.pathname.startsWith("/api/mcp-sessions/")) {
-        // GET → paused-execution detail for the approval page; POST → record the
-        // decision. Both are bearer-gated above.
-        const handler =
-          req.method === "GET"
-            ? handlers.mcp.handlePausedRequest
-            : handlers.mcp.handleApprovalRequest;
-        return withCors(await handler(req));
-      }
-
-      // OAuth result polling — local-only, served outside the typed API
-      // because cloud (Cloudflare Workers, stateless) can't back the
-      // in-memory store. See setOAuthCompletionListener above.
-      const awaitMatch = /^\/api\/oauth\/await\/([^/?#]+)$/.exec(url.pathname);
-      if (awaitMatch && req.method === "GET") {
-        const result = consumeOAuthResult(awaitMatch[1]);
-        return withCors(
-          new Response(JSON.stringify(result), {
-            headers: { "content-type": "application/json" },
-          }),
-        );
-      }
-
-      if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
-        url.pathname = url.pathname.slice("/api".length) || "/";
-        return withCors(await handlers.api.handler(new Request(url, req)));
-      }
-
-      // Dev mode: forward everything else (SPA + hashed assets) to the
-      // vite child so source edits show up without a rebuild.
-      if (viteChild) {
-        return withCors(await proxyToVite(req, viteChild.url));
-      }
-
-      // If a path looks like a static asset (has a file extension), do not
-      // fall back to SPA HTML. Returning index.html here causes browser module
-      // MIME errors when hashed chunks are stale/missing.
-      if (hasFileExtension(url.pathname)) {
-        return withCors(new Response("Not Found", { status: 404 }));
-      }
-
-      // SPA fallback (unauthenticated — the browser loads the shell, then reads
-      // its token and sends the bearer on subsequent /api calls).
-      return withCors(await serveIndex());
-    },
-    error(error) {
-      console.error("Server error:", error);
-      return new Response("Internal Server Error", { status: 500 });
-    },
-  });
-
-  return {
-    port: server.port!,
-    authToken,
-    async stop() {
-      setOAuthCompletionListener(null);
-      server.stop(true);
-      await handlers.mcp.close();
-      await handlers.api.dispose();
-      if (viteChild) await viteChild.stop();
-    },
+  const disposeOwnedResources = async (): Promise<void> => {
+    setOAuthCompletionListener(null);
+    if (ownsHandlers) {
+      await disposeServerHandlers();
+    } else {
+      await closeProvidedHandlers(handlers);
+    }
+    // Final analytics flush; the layer finalizer drains the buffer.
+    await disposeAnalytics();
+    if (viteChild) await viteChild.stop();
   };
+
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: after handlers boot, failed static/dev/Bun startup must release DB ownership before surfacing the startup error
+  try {
+    // Mirror every OAuth callback completion into the local in-memory result
+    // store. The Electron desktop renderer polls /api/oauth/await/:sessionId
+    // for these when the user runs the flow in their system browser (no
+    // shared origin → no postMessage). Cloud doesn't register a listener;
+    // its same-origin web SPA receives results via postMessage directly.
+    setOAuthCompletionListener((result) => publishOAuthResult(result));
+
+    // Build static routes from either embedded assets, disk, or a spawned
+    // vite dev child (EXECUTOR_DEV=1). Vite mode takes precedence and
+    // disables the file-extension 404 short-circuit since vite serves
+    // hashed asset paths directly.
+    let staticRoutes: Record<string, StaticHandler> = {};
+    let serveIndex: StaticHandler;
+
+    const devMode = process.env.EXECUTOR_DEV === "1" && !opts.embeddedWebUI;
+    if (devMode) {
+      console.log("[executor] EXECUTOR_DEV=1 — spawning vite dev child for live UI");
+      viteChild = await startViteChild();
+      // Diagnostic only — this is the internal vite port the daemon proxies to.
+      // It must NOT read as a destination: the URL to open is the `Open:` line the
+      // CLI prints (the daemon port, with ?_token). Hitting the vite port directly
+      // skips that bootstrap and lands on the auth gate.
+      console.log(`[executor] (internal) vite dev child at ${viteChild.url} — don't open this`);
+      serveIndex = () =>
+        // Unused when viteChild is non-null; defined so the type checker
+        // can keep `serveIndex` non-nullable.
+        new Response("vite not ready", { status: 503 });
+    } else if (opts.embeddedWebUI) {
+      staticRoutes = embeddedToStaticRoutes(opts.embeddedWebUI);
+      const indexFile = Bun.file(opts.embeddedWebUI["index.html"] ?? join(clientDir, "index.html"));
+      serveIndex = () => htmlResponse(indexFile);
+    } else {
+      staticRoutes = collectStaticRoutes(clientDir);
+      const indexFile = Bun.file(join(clientDir, "index.html"));
+      serveIndex = () => htmlResponse(indexFile);
+    }
+
+    const server = Bun.serve({
+      port,
+      hostname,
+      // Disable Bun's default 10s idle timeout. MCP elicitation and pause/resume
+      // can idle longer during human approval; `0` disables the socket timeout.
+      idleTimeout: 0,
+      routes: { ...staticRoutes },
+      async fetch(req) {
+        const withCors = (response: Response): Response =>
+          withCorsHeaders(req, response, corsAllowedHosts);
+
+        if (req.method === "OPTIONS" && req.headers.has("origin")) {
+          return corsPreflightResponse(req, corsAllowedHosts);
+        }
+
+        const url = new URL(req.url);
+
+        // Unauthenticated liveness probe — carries no data, used by the CLI
+        // reachability check (which therefore never forwards a credential).
+        if (url.pathname === "/api/health" && req.method === "GET") {
+          return withCors(new Response("ok", { headers: { "content-type": "text/plain" } }));
+        }
+
+        // OAuth callbacks and CIMD documents are reached by the external
+        // provider, which cannot carry our local bearer. Everything else under
+        // /api and /mcp requires the bearer.
+        const skipAuth = isUnauthenticatedOAuthPath(url.pathname);
+        const isMcpPath = url.pathname === "/mcp" || url.pathname.startsWith("/mcp/");
+        const isGatedSurface = url.pathname.startsWith("/api") || isMcpPath;
+
+        if (isGatedSurface && !skipAuth && !isAuthorized(req)) {
+          return withCors(
+            new Response("Unauthorized", {
+              status: 401,
+              headers: { "www-authenticate": 'Bearer realm="executor"' },
+            }),
+          );
+        }
+
+        if (isUnauthenticatedOAuthClientMetadataPath(url.pathname) && req.method === "GET") {
+          return withCors(oauthClientMetadataResponse(`${url.pathname}${url.search}`, req));
+        }
+
+        if (isMcpPath) {
+          return withCors(await handlers.mcp.handleRequest(req));
+        }
+
+        if (url.pathname.startsWith("/api/mcp-sessions/")) {
+          // GET → paused-execution detail for the approval page; POST → record the
+          // decision. Both are bearer-gated above.
+          const handler =
+            req.method === "GET"
+              ? handlers.mcp.handlePausedRequest
+              : handlers.mcp.handleApprovalRequest;
+          return withCors(await handler(req));
+        }
+
+        // OAuth result polling — local-only, served outside the typed API
+        // because cloud (Cloudflare Workers, stateless) can't back the
+        // in-memory store. See setOAuthCompletionListener above.
+        // Long-poll: hold the request until the completion listener publishes
+        // for this session, then answer immediately instead of making the
+        // client wait for its next poll tick. On deadline (or client
+        // disconnect) answer null — "still pending" — so the client's outer
+        // retry loop reconnects. `idleTimeout: 0` above permits the hold.
+        // Holds are bounded (one per session, small global cap — see
+        // oauth-result-store.ts); over-cap requests answer immediately with
+        // the current store value, i.e. the pre-long-poll poll behavior.
+        const awaitMatch = /^\/api\/oauth\/await\/([^/?#]+)$/.exec(url.pathname);
+        if (awaitMatch && req.method === "GET") {
+          const result = await waitForOAuthResult(awaitMatch[1], {
+            timeoutMs: OAUTH_AWAIT_LONG_POLL_DEADLINE_MS,
+            signal: req.signal,
+          });
+          return withCors(
+            new Response(JSON.stringify(result), {
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+
+        if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
+          url.pathname = url.pathname.slice("/api".length) || "/";
+          return withCors(await handlers.api.handler(new Request(url, req)));
+        }
+
+        // App-level routes the Effect app serves at root, OUTSIDE the `/api`
+        // prefix the shell strips (e.g. `/v1/app/npm/dist-tags`, which the web
+        // shell's update check fetches). Public, like `/api/health` above, so no
+        // bearer gate. Forward verbatim; without this they'd fall through to the
+        // vite/SPA fallback and answer 200-with-HTML, breaking the JSON parse.
+        if (url.pathname === "/v1" || url.pathname.startsWith("/v1/")) {
+          return withCors(await handlers.api.handler(new Request(url, req)));
+        }
+
+        // Dev mode: forward everything else (SPA + hashed assets) to the
+        // vite child so source edits show up without a rebuild.
+        if (viteChild) {
+          return withCors(await proxyToVite(req, viteChild.url));
+        }
+
+        // If a path looks like a static asset (has a file extension), do not
+        // fall back to SPA HTML. Returning index.html here causes browser module
+        // MIME errors when hashed chunks are stale/missing.
+        if (hasFileExtension(url.pathname)) {
+          return withCors(new Response("Not Found", { status: 404 }));
+        }
+
+        // SPA fallback (unauthenticated — the browser loads the shell, then reads
+        // its token and sends the bearer on subsequent /api calls).
+        return withCors(await serveIndex());
+      },
+      error(error) {
+        console.error("Server error:", error);
+        return new Response("Internal Server Error", { status: 500 });
+      },
+    });
+
+    let stopped = false;
+    return {
+      port: server.port!,
+      authToken,
+      async stop() {
+        if (stopped) return;
+        stopped = true;
+        server.stop(true);
+        await disposeOwnedResources();
+      },
+    };
+  } catch (cause) {
+    await ignoreCleanupFailure(disposeOwnedResources);
+    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: async server start must reject with the original startup failure after cleanup
+    throw cause;
+  }
 }
 
 if (import.meta.main) {

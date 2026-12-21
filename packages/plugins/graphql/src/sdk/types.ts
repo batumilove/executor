@@ -55,8 +55,16 @@ export type ExtractionResult = typeof ExtractionResult.Type;
 export const OperationBinding = Schema.Struct({
   kind: GraphqlOperationKind,
   fieldName: Schema.String,
-  /** The full GraphQL query/mutation string */
+  /** The full GraphQL query/mutation string, with the default scalar-leaf
+   *  selection. Sent when the caller does not supply a custom `select`. */
   operationString: Schema.String,
+  /** Operation text up to (not including) the field's selection set, e.g.
+   *  `query Op($a: T) { field(a: $a)`. With `operationSuffix`, lets `invoke`
+   *  splice a caller-supplied `select` as `{ <select> }` without re-introspecting.
+   *  Optional so bindings persisted before this field still decode. */
+  operationPrefix: Schema.optional(Schema.String),
+  /** Closes the operation (` }`); pairs with `operationPrefix`. */
+  operationSuffix: Schema.optional(Schema.String),
   /** Ordered variable names for mapping */
   variableNames: Schema.Array(Schema.String),
 });
@@ -202,5 +210,11 @@ export const InvocationResult = Schema.Struct({
   status: Schema.Number,
   data: Schema.NullOr(Schema.Unknown),
   errors: Schema.NullOr(Schema.Unknown),
+  /** The raw response body (parsed JSON or text) and response headers: a
+   *  non-2xx response is usually NOT GraphQL-shaped (an auth gateway's OAuth
+   *  error object, an HTML page), so 401/403 classification needs what
+   *  `data`/`errors` cannot carry. */
+  body: Schema.optional(Schema.Unknown),
+  headers: Schema.optional(Schema.Record(Schema.String, Schema.String)),
 });
 export type InvocationResult = typeof InvocationResult.Type;

@@ -5,6 +5,7 @@ import {
   Layer,
   Predicate,
   Ref,
+  Schedule,
   Schema as EffectSchema,
   Scope,
 } from "effect";
@@ -53,6 +54,28 @@ export interface GraphqlTestServerShape {
   readonly requests: Effect.Effect<readonly GraphqlTestRequest[]>;
   readonly clearRequests: Effect.Effect<void>;
 }
+
+export class GraphqlTestRecorderTimeoutError extends Data.TaggedError(
+  "GraphqlTestRecorderTimeoutError",
+)<{
+  readonly message: string;
+}> {}
+
+/** Poll the request recorder until `predicate` matches. Yoga captures requests
+ *  asynchronously (`captureRequest` runs via `Effect.runPromise` in the handler
+ *  context), so connect/invoke can resolve before the ref updates under load. */
+export const waitForRecordedRequests = (
+  requests: Effect.Effect<readonly GraphqlTestRequest[]>,
+  predicate: (requests: readonly GraphqlTestRequest[]) => boolean,
+  message = "timed out waiting for matching recorded GraphQL requests",
+): Effect.Effect<readonly GraphqlTestRequest[], GraphqlTestRecorderTimeoutError> =>
+  requests.pipe(
+    Effect.filterOrFail(
+      (all) => predicate(all),
+      () => new GraphqlTestRecorderTimeoutError({ message }),
+    ),
+    Effect.retry(Schedule.both(Schedule.spaced("50 millis"), Schedule.recurs(100))),
+  );
 
 class GraphqlTestServerAddressError extends Data.TaggedError("GraphqlTestServerAddressError")<{
   readonly address: unknown;
@@ -250,6 +273,77 @@ export const makeGreetingGraphqlSchema = (
     },
   });
 };
+
+// A small GitLab-shaped schema that reproduces the two failure modes from issue
+// #1146 when the plugin auto-generates selection sets against it:
+//   1. `metadata.featureFlags(names: [String!]!)` has a REQUIRED nested argument
+//      the generator cannot fill.
+//   2. `currentUser` nests connections deep enough that composite leaf fields
+//      (`author`, `assignees`) sit past the recursion depth cap, so a naive
+//      generator emits them with no sub-selection.
+// graphql-yoga validates with graphql-js, exactly like the @emulators/gitlab
+// surface, so a generated operation that validates clean here is valid GraphQL.
+export const makeGitlab1146Schema = (): GraphQLSchema =>
+  createSchema<GraphqlTestContext>({
+    typeDefs: /* GraphQL */ `
+      type Query {
+        metadata: Metadata
+        currentUser: User
+      }
+
+      type Metadata {
+        version: String
+        revision: String
+        enterprise: Boolean
+        featureFlags(names: [String!]!): [FeatureFlag!]!
+        kas: Kas
+      }
+
+      type FeatureFlag {
+        name: String
+        enabled: Boolean
+      }
+
+      type Kas {
+        enabled: Boolean
+        externalUrl: String
+      }
+
+      type User {
+        active: Boolean
+        admin: Boolean
+        mergeRequests: MergeRequestConnection
+      }
+
+      type MergeRequestConnection {
+        count: Int
+        nodes: [MergeRequest!]
+        pageInfo: PageInfo
+      }
+
+      type PageInfo {
+        hasNextPage: Boolean
+        endCursor: String
+      }
+
+      type MergeRequest {
+        id: ID
+        title: String
+        author: Author
+        assignees: AssigneeConnection
+      }
+
+      type Author {
+        name: String
+        username: String
+      }
+
+      type AssigneeConnection {
+        count: Int
+        nodes: [Author!]
+      }
+    `,
+  });
 
 export const TestLayers = {
   greeting: () => GraphqlTestServer.layer({ schema: makeGreetingGraphqlSchema() }),

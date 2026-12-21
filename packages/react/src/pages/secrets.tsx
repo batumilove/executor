@@ -1,5 +1,5 @@
 import { Suspense } from "react";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import type { ProviderKey } from "@executor-js/sdk/shared";
 import { useSecretProviderPlugins } from "@executor-js/sdk/client";
@@ -16,6 +16,10 @@ import {
   CardStackHeader,
 } from "../components/card-stack";
 import { Badge } from "../components/badge";
+import { PageContainer, PageHeader } from "../components/page";
+import { useExecutorDocumentTitle } from "../lib/document-title";
+import { ErrorState } from "../components/error-state";
+import { isAsyncResultLoading } from "../lib/async-result";
 
 // ---------------------------------------------------------------------------
 // Providers page (v2) — repurposed from the v1 Secrets page.
@@ -29,7 +33,7 @@ import { Badge } from "../components/badge";
 // ---------------------------------------------------------------------------
 
 const PROVIDER_LABELS: Record<string, string> = {
-  default: "Default store",
+  encrypted: "Encrypted store",
   keychain: "Keychain",
   file: "Local file",
   memory: "Memory",
@@ -37,64 +41,67 @@ const PROVIDER_LABELS: Record<string, string> = {
   "workos-vault": "WorkOS Vault",
 };
 
-const providerLabel = (key: string): string => PROVIDER_LABELS[key] ?? key;
+const providerLabel = (key: string): string =>
+  PROVIDER_LABELS[key] ??
+  key
+    .split(/[-_]/g)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 
 export function SecretsPage(props: { showProviderInfo?: boolean }) {
+  useExecutorDocumentTitle("Providers");
   const showProviderInfo = props.showProviderInfo ?? true;
   const secretProviderPlugins = useSecretProviderPlugins();
   const providers = useAtomValue(providersAtom);
+  const refreshProviders = useAtomRefresh(providersAtom);
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-3xl px-6 py-10 lg:px-8 lg:py-14">
-        {/* Header */}
-        <div className="flex items-end justify-between mb-10">
-          <div>
-            <h1 className="font-display text-[2rem] tracking-tight text-foreground leading-none">
-              Providers
-            </h1>
-            <p className="mt-2 text-sm text-muted-foreground leading-relaxed">
-              Where your connections' credential values live — the default store for pasted values,
-              or an external backend like 1Password or your system keychain.
-            </p>
-          </div>
+    <PageContainer>
+      <PageHeader
+        title="Providers"
+        description="Where your connections' credential values live: the default store for pasted values, or an external backend like 1Password or your system keychain."
+      />
+
+      {/* Provider plugins (settings cards) */}
+      {showProviderInfo && secretProviderPlugins.length > 0 && (
+        <div className="mb-10">
+          <CardStack>
+            <CardStackHeader>Configure providers</CardStackHeader>
+            <CardStackContent>
+              {secretProviderPlugins.map((plugin) => (
+                <Suspense
+                  key={plugin.key}
+                  fallback={
+                    <div className="px-4 py-3 animate-pulse">
+                      <div className="h-4 w-24 rounded bg-muted" />
+                    </div>
+                  }
+                >
+                  <plugin.settings />
+                </Suspense>
+              ))}
+            </CardStackContent>
+          </CardStack>
         </div>
+      )}
 
-        {/* Provider plugins (settings cards) */}
-        {showProviderInfo && secretProviderPlugins.length > 0 && (
-          <div className="mb-10">
-            <CardStack>
-              <CardStackHeader>Configure providers</CardStackHeader>
-              <CardStackContent>
-                {secretProviderPlugins.map((plugin) => (
-                  <Suspense
-                    key={plugin.key}
-                    fallback={
-                      <div className="px-4 py-3 animate-pulse">
-                        <div className="h-4 w-24 rounded bg-muted" />
-                      </div>
-                    }
-                  >
-                    <plugin.settings />
-                  </Suspense>
-                ))}
-              </CardStackContent>
-            </CardStack>
-          </div>
-        )}
-
-        {/* Registered providers */}
-        {AsyncResult.match(providers, {
+      {/* Registered providers */}
+      {isAsyncResultLoading(providers) ? (
+        <div className="flex items-center gap-2 py-8">
+          <div className="size-1.5 animate-pulse rounded-full bg-muted-foreground/30" />
+          <p className="text-sm text-muted-foreground">Loading providers…</p>
+        </div>
+      ) : (
+        AsyncResult.match(providers, {
           onInitial: () => (
             <div className="flex items-center gap-2 py-8">
-              <div className="size-1.5 rounded-full bg-muted-foreground/30 animate-pulse" />
+              <div className="size-1.5 animate-pulse rounded-full bg-muted-foreground/30" />
               <p className="text-sm text-muted-foreground">Loading providers…</p>
             </div>
           ),
           onFailure: () => (
-            <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3">
-              <p className="text-sm text-destructive">Failed to load providers</p>
-            </div>
+            <ErrorState message="Failed to load providers" onRetry={refreshProviders} />
           ),
           onSuccess: ({ value }) => (
             <CardStack>
@@ -116,13 +123,17 @@ export function SecretsPage(props: { showProviderInfo?: boolean }) {
                           <span className="min-w-0 shrink truncate">
                             {providerLabel(String(key))}
                           </span>
-                          <span className="max-w-40 shrink truncate font-mono text-xs text-muted-foreground">
-                            {String(key)}
-                          </span>
                         </CardStackEntryTitle>
+                        <CardStackEntryDescription>
+                          {String(key) === "encrypted"
+                            ? "Values you paste are encrypted and stored in this instance's database."
+                            : `${providerLabel(String(key))} credential provider.`}
+                        </CardStackEntryDescription>
                       </CardStackEntryContent>
                       <CardStackEntryActions>
-                        <Badge variant="secondary">provider</Badge>
+                        <Badge variant="secondary">
+                          {String(key) === "encrypted" ? "default" : "provider"}
+                        </Badge>
                       </CardStackEntryActions>
                     </CardStackEntry>
                   ))
@@ -130,8 +141,8 @@ export function SecretsPage(props: { showProviderInfo?: boolean }) {
               </CardStackContent>
             </CardStack>
           ),
-        })}
-      </div>
-    </div>
+        })
+      )}
+    </PageContainer>
   );
 }

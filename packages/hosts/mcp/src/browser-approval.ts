@@ -52,7 +52,52 @@ export const readElicitationMode = (request: Request): McpElicitationMode => {
 };
 
 /**
+ * Read the artifacts opt-OUT off an MCP request's `?artifacts=` query.
+ * Artifacts are ON by default: a clean endpoint URL gets the full artifact
+ * surface, and only an explicit false value (`?artifacts=false`, or any
+ * spelling that isn't one of the accepted truthy forms) withholds it. A
+ * session that opts out gets no artifact tools, no `ui://` shell resource,
+ * and no artifact skills — as if the host had never been configured for them.
+ * `?artifacts=true` remains accepted and is simply the default made explicit.
+ */
+export const readArtifactsEnabled = (request: Request): boolean => {
+  const value = new URL(request.url).searchParams.get("artifacts");
+  if (value === null) return true;
+  return TRUE_QUERY_VALUES.has(value.toLowerCase());
+};
+
+/**
+ * Read the per-integration search tools opt-IN off an MCP request's
+ * `?search_tools=` query. OFF by default: a clean endpoint URL serves only the
+ * core surface, and only an accepted truthy spelling (`?search_tools=true`)
+ * adds one `search_<integration>` tool per connected integration. Any other
+ * explicit value reads as the default (disabled).
+ */
+export const readSearchToolsEnabled = (request: Request): boolean => {
+  const value = new URL(request.url).searchParams.get("search_tools");
+  if (value === null) return false;
+  return TRUE_QUERY_VALUES.has(value.toLowerCase());
+};
+
+export type McpToolMode = "codemode" | "passthrough";
+
+/**
+ * Read the tool surface mode off an MCP request's `?mode=` query. The default,
+ * `codemode`, serves `execute` (the model writes sandboxed TypeScript against
+ * `tools.*`). `?mode=passthrough` instead serves search and invoke, with no
+ * `execute`, `skills`, or `resume`. Invoke is marked destructive for native
+ * client approval. Any other value
+ * reads as the default.
+ */
+export const readToolMode = (request: Request): McpToolMode => {
+  const value = new URL(request.url).searchParams.get("mode");
+  return value === "passthrough" ? "passthrough" : "codemode";
+};
+
+/**
  * Build the console approval URL for a paused execution:
+ * `<origin>/<organizationSlug>/resume/<executionId>?mcp_session_id=<sessionId>`
+ * when the host knows the org slug, otherwise
  * `<origin>/resume/<executionId>?mcp_session_id=<sessionId>`. The
  * `mcp_session_id` query routes the console's resume page back to the host's
  * approval endpoint for that session.
@@ -61,8 +106,10 @@ export const buildResumeApprovalUrl = (input: {
   readonly origin: string | URL;
   readonly executionId: string;
   readonly sessionId?: string | null;
+  readonly organizationSlug?: string | null;
 }): string => {
-  const url = new URL(`/resume/${encodeURIComponent(input.executionId)}`, input.origin);
+  const orgPath = input.organizationSlug ? `/${encodeURIComponent(input.organizationSlug)}` : "";
+  const url = new URL(`${orgPath}/resume/${encodeURIComponent(input.executionId)}`, input.origin);
   if (input.sessionId) url.searchParams.set("mcp_session_id", input.sessionId);
   return url.toString();
 };
@@ -78,13 +125,22 @@ export const approvalUrlForRequest = (
 export const ResumeResponsePayload = Schema.Struct({
   action: Schema.Literals(["accept", "decline", "cancel"]),
   content: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  persist: Schema.optional(Schema.String),
 });
 
 const decodeResumeResponsePayload = Schema.decodeUnknownOption(ResumeResponsePayload);
 
 /** Decode an untrusted resume payload, or `null` if it doesn't match the contract. */
-export const decodeResumeResponse = (raw: unknown): ResumeResponse | null =>
-  Option.getOrNull(decodeResumeResponsePayload(raw));
+export const decodeResumeResponse = (raw: unknown): ResumeResponse | null => {
+  const decoded = decodeResumeResponsePayload(raw);
+  if (Option.isNone(decoded)) return null;
+  const { action, content, persist } = decoded.value;
+  return {
+    action,
+    ...(content === undefined ? {} : { content }),
+    ...(action === "accept" && persist !== undefined ? { meta: { persist } } : {}),
+  };
+};
 
 const ACKNOWLEDGEMENT_TEXT = {
   accept: "I've approved it",
