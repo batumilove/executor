@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import { toolSchemaAtom } from "../api/atoms";
@@ -171,7 +171,8 @@ export function ToolDetail(props: {
   /** When provided, the policy badge becomes a dropdown trigger that
    *  applies a user rule to this tool's exact id. */
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
-  onClearPolicy?: (pattern: string) => void;
+  onClearPolicy?: (pattern: string, policyId?: string) => void;
+  patternForDisplay?: (displayPattern: string) => string;
   /** Run-tab wiring. When `integration` + `runToolName` are provided, a third
    *  "Run" tab hosts the per-connection tool tester. */
   integration?: IntegrationSlug;
@@ -187,6 +188,7 @@ export function ToolDetail(props: {
   const canRun = props.integration != null && props.runToolName != null;
   // Don't strand the user on the Run tab when this ToolDetail has no run wiring.
   const activeTab = tab === "run" && !canRun ? "schema" : tab;
+  const isBlocked = props.policy?.action === "block";
 
   const data = useMemo(() => {
     if (!AsyncResult.isSuccess(toolContract)) return null;
@@ -244,6 +246,7 @@ export function ToolDetail(props: {
               policy={props.policy}
               onSetPolicy={props.onSetPolicy}
               onClearPolicy={props.onClearPolicy}
+              patternForDisplay={props.patternForDisplay}
             />
           </div>
           {data?.description && <ToolDescription description={data.description} />}
@@ -300,48 +303,59 @@ export function ToolDetail(props: {
 
       {/* Content */}
       <div className="flex-1 overflow-y-auto">
-        {AsyncResult.match(toolContract, {
-          onInitial: () => <div className="p-5 text-sm text-muted-foreground">Loading…</div>,
-          onFailure: () => <div className="p-5 text-sm text-destructive">Something went wrong</div>,
-          onSuccess: () =>
-            activeTab === "run" && props.integration && props.runToolName ? (
-              <div className="px-5 py-5">
-                <ToolRunPanel
-                  integration={props.integration}
-                  toolName={props.runToolName}
-                  connections={props.connections ?? []}
-                  initialConnectionName={props.initialConnectionName}
-                />
-              </div>
-            ) : activeTab === "schema" ? (
-              <div className="px-5 py-5 space-y-5">
-                {data?.inputSchema ? (
-                  <SchemaExplorer
-                    schema={data.inputSchema}
-                    schemaDefinitions={data.schemaDefinitions}
-                    title="Parameters"
-                  />
-                ) : (
-                  <EmptySection title="Parameters" message="None" />
-                )}
-                {data?.outputSchema ? (
-                  <SchemaExplorer
-                    schema={data.outputSchema}
-                    schemaDefinitions={data.schemaDefinitions}
-                    title="Response"
-                  />
-                ) : (
-                  <EmptySection title="Response" message="None" />
-                )}
-              </div>
-            ) : (
-              <ToolTypeScriptPanel
-                inputTypeScript={data?.inputTypeScript ?? null}
-                outputTypeScript={data?.outputTypeScript ?? null}
-                definitions={data?.definitions ?? []}
-              />
+        {isBlocked ? (
+          <div className="px-5 py-5">
+            <EmptySection
+              title="Blocked"
+              message="This tool is not available through the current toolkit."
+            />
+          </div>
+        ) : (
+          AsyncResult.match(toolContract, {
+            onInitial: () => <div className="p-5 text-sm text-muted-foreground">Loading…</div>,
+            onFailure: () => (
+              <div className="p-5 text-sm text-destructive">Something went wrong</div>
             ),
-        })}
+            onSuccess: () =>
+              activeTab === "run" && props.integration && props.runToolName ? (
+                <div className="px-5 py-5">
+                  <ToolRunPanel
+                    integration={props.integration}
+                    toolName={props.runToolName}
+                    connections={props.connections ?? []}
+                    initialConnectionName={props.initialConnectionName}
+                  />
+                </div>
+              ) : activeTab === "schema" ? (
+                <div className="px-5 py-5 space-y-5">
+                  {data?.inputSchema ? (
+                    <SchemaExplorer
+                      schema={data.inputSchema}
+                      schemaDefinitions={data.schemaDefinitions}
+                      title="Parameters"
+                    />
+                  ) : (
+                    <EmptySection title="Parameters" message="None" />
+                  )}
+                  {data?.outputSchema ? (
+                    <SchemaExplorer
+                      schema={data.outputSchema}
+                      schemaDefinitions={data.schemaDefinitions}
+                      title="Response"
+                    />
+                  ) : (
+                    <EmptySection title="Response" message="None" />
+                  )}
+                </div>
+              ) : (
+                <ToolTypeScriptPanel
+                  inputTypeScript={data?.inputTypeScript ?? null}
+                  outputTypeScript={data?.outputTypeScript ?? null}
+                  definitions={data?.definitions ?? []}
+                />
+              ),
+          })
+        )}
       </div>
     </div>
   );
@@ -399,13 +413,16 @@ function PolicyBadgeMenu(props: {
   staticTool?: boolean;
   policy?: EffectivePolicy;
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
-  onClearPolicy?: (pattern: string) => void;
+  onClearPolicy?: (pattern: string, policyId?: string) => void;
+  patternForDisplay?: (displayPattern: string) => string;
 }) {
   const interactive = !!props.onSetPolicy;
   // The same pattern bridge the tree rows apply — the pattern WRITTEN and the
   // pattern LOOKED UP must be the same string, or the menu authors rules that
   // never match and can't see its own rule afterward.
-  const pattern = props.staticTool ? props.toolName : toPolicyPattern(props.toolName);
+  const pattern = props.staticTool
+    ? props.toolName
+    : (props.patternForDisplay ?? toPolicyPattern)(props.toolName);
   // The "Clear" affordance only makes sense when there's a user rule
   // pinned to this exact tool id — clearing a wildcard rule from a
   // single tool's detail header would silently affect siblings.
@@ -470,7 +487,10 @@ function PolicyBadgeMenu(props: {
           <>
             <DropdownMenuSeparator />
             <DropdownMenuItem
-              onSelect={() => props.onClearPolicy?.(pattern)}
+              // Pass the resolved rule's id: right after this menu authored
+              // the rule, the policies list may still be mid-refresh, and a
+              // pattern-only lookup there would silently no-op the clear.
+              onSelect={() => props.onClearPolicy?.(pattern, props.policy?.policyId)}
               className="text-muted-foreground"
             >
               Clear
@@ -486,18 +506,23 @@ function PolicyBadgeMenu(props: {
 // Empty state
 // ---------------------------------------------------------------------------
 
-export function ToolDetailEmpty(props: { hasTools: boolean }) {
+export function ToolDetailEmpty(props: {
+  hasTools: boolean;
+  title?: string;
+  description?: string;
+  action?: ReactNode;
+}) {
+  const title = props.title ?? (props.hasTools ? "Select a tool" : "No tools available");
   return (
     <div className="flex h-full items-center justify-center">
-      <div className="text-center">
-        <p className="text-sm font-medium text-foreground">
-          {props.hasTools ? "Select a tool" : "No tools available"}
-        </p>
-        {props.hasTools && (
+      <div className="max-w-sm text-center">
+        <p className="text-sm font-medium text-foreground">{title}</p>
+        {props.description || props.hasTools ? (
           <p className="mt-1.5 text-sm text-muted-foreground">
-            Choose from the list to see what it does.
+            {props.description ?? "Choose from the list to see what it does."}
           </p>
-        )}
+        ) : null}
+        {props.action ? <div className="mt-4">{props.action}</div> : null}
       </div>
     </div>
   );

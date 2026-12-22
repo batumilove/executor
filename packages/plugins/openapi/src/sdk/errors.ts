@@ -25,9 +25,33 @@ export class OpenApiExtractionError extends Schema.TaggedErrorClass<OpenApiExtra
   { httpApiStatus: 400 },
 ) {}
 
+export class OpenApiSpecOverrideError extends Schema.TaggedErrorClass<OpenApiSpecOverrideError>()(
+  "OpenApiSpecOverrideError",
+  {
+    operationIndex: Schema.Number,
+    operation: Schema.String,
+    path: Schema.String,
+    message: Schema.String,
+  },
+  { httpApiStatus: 400 },
+) {}
+
 export class OpenApiInvocationError extends Data.TaggedError("OpenApiInvocationError")<{
   readonly message: string;
   readonly statusCode: Option.Option<number>;
+  readonly reason?:
+    | "response_headers_timeout"
+    | "response_body_timeout"
+    | "unknown_arguments"
+    | "transport_error";
+  // `host[:port]` of a request that failed at the transport layer. It is the
+  // integration's configured origin, so it is safe to show; the path, query,
+  // and headers stay on `cause`.
+  readonly upstreamHost?: string | undefined;
+  // Errno-style code behind a transport failure (`ECONNREFUSED`, `ENOTFOUND`,
+  // `UND_ERR_SOCKET`, …) when the runtime exposes one. Tells DNS from refused
+  // from TLS without exposing the request.
+  readonly transportCode?: string | undefined;
   readonly cause?: unknown;
 }> {}
 

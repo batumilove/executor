@@ -17,7 +17,9 @@ describe("authMethodsFromConfig", () => {
         kind: "oauth2",
         authorizationUrl: "https://x.example/auth",
         tokenUrl: "https://x.example/token",
+        resource: "https://api.example",
         scopes: ["read"],
+        supportsClientIdMetadataDocument: true,
       },
     ]);
     expect(methods[0]).toMatchObject({
@@ -27,7 +29,9 @@ describe("authMethodsFromConfig", () => {
       oauth: {
         authorizationUrl: "https://x.example/auth",
         tokenUrl: "https://x.example/token",
+        resource: "https://api.example",
         scopes: ["read"],
+        supportsClientIdMetadataDocument: true,
       },
     });
   });
@@ -73,14 +77,34 @@ describe("editor round-trip", () => {
         kind: "oauth2",
         authorizationUrl: "https://x.example/auth",
         tokenUrl: "https://x.example/token",
+        resource: "https://api.example",
         scopes: ["a", "b"],
+        supportsClientIdMetadataDocument: true,
       }),
     ).toEqual({
       kind: "oauth",
       authorizationUrl: "https://x.example/auth",
       tokenUrl: "https://x.example/token",
+      resource: "https://api.example",
       scopes: ["a", "b"],
+      supportsClientIdMetadataDocument: true,
     });
+  });
+
+  it("oauth stored → editor → stored preserves the display label", () => {
+    const stored: Authentication = {
+      slug: AuthTemplateSlug.make("azureAdDelegated"),
+      kind: "oauth2",
+      label: "OAuth2 (user)",
+      authorizationUrl: "https://x.example/auth",
+      tokenUrl: "https://x.example/token",
+      resource: null,
+      scopes: ["a"],
+    };
+    const editor = editorValueFromAuthentication(stored);
+    const back = authenticationFromEditorValue(editor, "azureAdDelegated");
+    expect(back).toEqual(stored);
+    expect(authMethodsFromConfig([stored])[0]?.label).toBe("OAuth2 (user)");
   });
 
   it("none editor value yields no method", () => {

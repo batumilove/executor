@@ -353,19 +353,6 @@ scenario(
           "the spec's info.description prefills the description",
         ).toBe("A fixture API exercising every OpenAPI description channel.");
 
-        // Post-add curation the way the console's edit sheets do: a
-        // connection-level description on the OpenAPI connection (its prefix
-        // line shows it; the GraphQL connection has none, so its line falls
-        // back to the integration description set at add).
-        yield* apiClient.connections.update({
-          params: {
-            owner: "org",
-            integration: IntegrationSlug.make(openapiSlug),
-            name: ConnectionName.make("main"),
-          },
-          payload: { description: "Staging orders — safe to create test orders." },
-        });
-
         // The agent-visible surface: catalog entry + schema view (the same
         // data `tools.search()` / `tools.describe.tool()` serve the sandbox).
         const snapshotFor = (slug: string) =>
@@ -398,13 +385,13 @@ scenario(
         const graphqlTools = yield* snapshotFor(graphqlSlug);
 
         // The execute tool's description over the real MCP surface — the
-        // connection-prefix inventory an MCP client (and its model) reads.
+        // connected-integration inventory an MCP client (and its model) reads.
         // Only this run's lines: the shared selfhost admin may have other
-        // connections in the inventory.
+        // integrations in the inventory.
         const readInventory = () =>
           Effect.map(mcp.session(identity).describeTools(), (mcpTools) =>
             (mcpTools.find((tool) => tool.name === "execute")?.description ?? "")
-              .split("## Available connection prefixes")[1]
+              .split("## Available integrations")[1]
               ?.split("\n")
               .filter(
                 (line) =>
@@ -439,7 +426,7 @@ scenario(
             "What an agent sees for tools derived from description-rich fixtures:",
             "the `tools.list` catalog entry (quoted) and the `tools.schema` view —",
             "the same compiled TypeScript previews `tools.describe.tool()` returns",
-            "inside the sandbox. Anything written in the fixture sources (bottom)",
+            "inside the sandbox. Anything written in the fixture integrations (bottom)",
             "but absent here was dropped by the spec→tool pipeline.",
             "",
             ...sections.flatMap(([title, tools]) => [
@@ -450,13 +437,12 @@ scenario(
             ]),
             "## Execute-tool inventory (over MCP)",
             "",
-            "The connection-prefix lines from the `execute` tool's description,",
-            "as an MCP client reads them. Connection descriptions ride their",
-            "prefix; a connection without one falls back to its integration's.",
+            "Integration slug lines from the `execute` tool's description,",
+            "as an MCP client reads them (names only, deduped across connections).",
             "",
             codeBlock("md", inventory ?? "(no inventory section found)"),
             "",
-            "## Fixture sources",
+            "## Fixture integrations",
             "",
             "<details><summary>OpenAPI spec</summary>",
             "",
@@ -540,50 +526,18 @@ scenario(
           "reason",
         );
 
-        // The curated descriptions reach the model: the connection's own
-        // description rides its prefix line; the connection without one falls
-        // back to its integration's description.
-        expect(inventory, "connection description reaches the MCP inventory").toContain(
-          `- \`${openapiSlug}.org.main\` — Staging orders — safe to create test orders.`,
+        // The execute-tool inventory lists connected integration slugs only
+        // (no connection prefixes, no descriptions) — see formatIntegrationInventory.
+        expect(inventory, "the OpenAPI fixture appears in the MCP inventory").toContain(
+          `- \`${openapiSlug}\``,
         );
-        expect(inventory, "integration description is the fallback").toContain(
-          `- \`${graphqlSlug}.org.main\` — Order management over GraphQL.`,
-        );
-
-        // EDIT PROPAGATION — the loop the edit sheets exist for: an agent has
-        // already read the inventory above; the user now edits both
-        // descriptions (the exact PATCHes the sheets make); a NEW agent
-        // session must see the new text. (Within one session the execute
-        // description is computed at session build and stays as-is — the
-        // re-read below is a fresh session, which is also what a reconnecting
-        // client gets.)
-        yield* apiClient.connections.update({
-          params: {
-            owner: "org",
-            integration: IntegrationSlug.make(openapiSlug),
-            name: ConnectionName.make("main"),
-          },
-          payload: { description: "EDITED: production orders — do not create test data." },
-        });
-        yield* apiClient.integrations.update({
-          params: { slug: IntegrationSlug.make(graphqlSlug) },
-          payload: { description: "EDITED: order admin over GraphQL." },
-        });
-
-        const inventoryAfterEdit = yield* readInventory();
-        expect(
-          inventoryAfterEdit,
-          "an edited connection description reaches a fresh agent session",
-        ).toContain(
-          `- \`${openapiSlug}.org.main\` — EDITED: production orders — do not create test data.`,
+        expect(inventory, "the GraphQL fixture appears in the MCP inventory").toContain(
+          `- \`${graphqlSlug}\``,
         );
         expect(
-          inventoryAfterEdit,
-          "an edited integration description reaches a fresh agent session",
-        ).toContain(`- \`${graphqlSlug}.org.main\` — EDITED: order admin over GraphQL.`);
-        expect(inventoryAfterEdit, "the pre-edit connection text is gone").not.toContain(
-          "Staging orders",
-        );
+          inventory,
+          "inventory lines are bare slugs, not connection-prefix paths",
+        ).not.toMatch(/\.org\.main/);
       }),
       Effect.gen(function* () {
         yield* cleanup(openapiSlug);

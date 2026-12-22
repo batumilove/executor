@@ -3,10 +3,10 @@ import {
   varchar,
   text,
   json,
+  bigint,
   boolean,
   timestamp,
   uniqueIndex,
-  bigint,
 } from "drizzle-orm/pg-core";
 import { createId } from "@executor-js/fumadb/cuid";
 
@@ -17,8 +17,9 @@ export const integration = pgTable(
     plugin_id: text("plugin_id").notNull(),
     name: text("name"),
     description: text("description"),
-    config_revised_at: bigint("config_revised_at", { mode: "bigint" }),
     config: json("config"),
+    health_check: json("health_check"),
+    config_revised_at: bigint("config_revised_at", { mode: "bigint" }),
     can_remove: boolean("can_remove").notNull().default(true),
     can_refresh: boolean("can_refresh").notNull().default(false),
     created_at: timestamp("created_at").notNull(),
@@ -32,6 +33,22 @@ export const integration = pgTable(
   (table) => [uniqueIndex("integration_uidx").on(table.tenant, table.slug)],
 );
 
+export const subject = pgTable(
+  "subject",
+  {
+    external_id: varchar("external_id", { length: 255 }).notNull(),
+    created_at: timestamp("created_at").notNull(),
+    last_seen_at: bigint("last_seen_at", { mode: "bigint" }),
+    status: text("status"),
+    row_id: varchar("row_id", { length: 255 })
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => createId()),
+    tenant: varchar("tenant", { length: 255 }).notNull(),
+  },
+  (table) => [uniqueIndex("subject_uidx").on(table.tenant, table.external_id)],
+);
+
 export const connection = pgTable(
   "connection",
   {
@@ -40,8 +57,10 @@ export const connection = pgTable(
     template: text("template").notNull(),
     provider: text("provider").notNull(),
     item_ids: json("item_ids").notNull(),
+    credential_write: json("credential_write"),
     identity_label: text("identity_label"),
     description: text("description"),
+    last_health: json("last_health"),
     tools_synced_at: bigint("tools_synced_at", { mode: "bigint" }),
     oauth_client: text("oauth_client"),
     oauth_client_owner: text("oauth_client_owner"),
@@ -80,9 +99,15 @@ export const oauth_client = pgTable(
     grant: text("grant").notNull(),
     client_id: text("client_id").notNull(),
     client_secret_item_id: text("client_secret_item_id"),
+    credential_write: json("credential_write"),
+    token_endpoint_auth_method: text("token_endpoint_auth_method"),
     resource: text("resource"),
     origin_kind: text("origin_kind"),
     origin_integration: text("origin_integration"),
+    origin_issuer: text("origin_issuer"),
+    origin_redirect_uri: text("origin_redirect_uri"),
+    origin_requested_scopes: text("origin_requested_scopes"),
+    origin_scopes: text("origin_scopes"),
     created_at: timestamp("created_at").notNull(),
     row_id: varchar("row_id", { length: 255 })
       .primaryKey()
@@ -204,6 +229,28 @@ export const tool_policy = pgTable(
   (table) => [
     uniqueIndex("tool_policy_uidx").on(table.tenant, table.owner, table.subject, table.id),
   ],
+);
+
+export const artifact = pgTable(
+  "artifact",
+  {
+    id: varchar("id", { length: 255 }).notNull(),
+    title: text("title").notNull(),
+    description: text("description"),
+    code: text("code").notNull(),
+    bindings: json("bindings"),
+    preview: text("preview"),
+    created_at: timestamp("created_at").notNull(),
+    updated_at: timestamp("updated_at").notNull(),
+    row_id: varchar("row_id", { length: 255 })
+      .primaryKey()
+      .notNull()
+      .$defaultFn(() => createId()),
+    tenant: varchar("tenant", { length: 255 }).notNull(),
+    owner: varchar("owner", { length: 255 }).notNull(),
+    subject: varchar("subject", { length: 255 }).notNull(),
+  },
+  (table) => [uniqueIndex("artifact_uidx").on(table.tenant, table.owner, table.subject, table.id)],
 );
 
 export const plugin_storage = pgTable(

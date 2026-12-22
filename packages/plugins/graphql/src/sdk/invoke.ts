@@ -1,6 +1,8 @@
 import { Effect, Layer, Option } from "effect";
 import { HttpClient, HttpClientRequest } from "effect/unstable/http";
 
+import { endpointForTelemetry } from "@executor-js/sdk/core";
+
 import { GraphqlInvocationError } from "./errors";
 import { type OperationBinding, InvocationResult } from "./types";
 
@@ -13,12 +15,37 @@ const endpointWithQueryParams = (endpoint: string, queryParams: Record<string, s
   return url.toString();
 };
 
-export const endpointForTelemetry = (endpoint: string): string => {
-  if (!URL.canParse(endpoint)) return endpoint;
-  const url = new URL(endpoint);
-  url.search = "";
-  url.hash = "";
-  return url.toString();
+// Below Cloudflare's approximate 125-second subrequest limit while preserving
+// slow upstream requests that Executor's HTTP transports support.
+export const GRAPHQL_INVOCATION_TIMEOUT_MS = 110_000;
+
+export interface GraphqlInvokeOptions {
+  readonly timeoutMs?: number;
+}
+
+const formatTimeout = (timeoutMs: number): string =>
+  timeoutMs % 1_000 === 0 ? `${timeoutMs / 1_000}s` : `${timeoutMs}ms`;
+
+const invocationTimeoutMessage = (timeoutMs: number): string =>
+  `GraphQL upstream did not complete within ${formatTimeout(timeoutMs)}. The request was aborted. Retry the operation or verify that the endpoint is responsive.`;
+
+/** The operation string to send for a call. A caller-supplied `select` overrides
+ *  the default scalar-leaf selection: it is spliced into the field's selection
+ *  set (`field { <select> }`) so nested/list data can be requested per call. Falls
+ *  back to the stored default operation when `select` is absent or the binding
+ *  predates the prefix/suffix split. `select` is a control input, never a GraphQL
+ *  variable. Shared with plugin.invokeTool so the validated string matches the
+ *  sent string exactly. */
+export const effectiveOperationString = (
+  operation: OperationBinding,
+  args: Record<string, unknown>,
+): string => {
+  const customSelect = typeof args.select === "string" ? args.select.trim() : "";
+  return customSelect.length > 0 &&
+    operation.operationPrefix != null &&
+    operation.operationSuffix != null
+    ? `${operation.operationPrefix} { ${customSelect} }${operation.operationSuffix}`
+    : operation.operationString;
 };
 
 // ---------------------------------------------------------------------------
@@ -43,8 +70,10 @@ export const invoke = Effect.fn("GraphQL.invoke")(function* (
   endpoint: string,
   resolvedHeaders: Record<string, string>,
   resolvedQueryParams: Record<string, string> = {},
+  options: GraphqlInvokeOptions = {},
 ) {
   const client = yield* HttpClient.HttpClient;
+  const timeoutMs = options.timeoutMs ?? GRAPHQL_INVOCATION_TIMEOUT_MS;
   const requestEndpoint = endpointWithQueryParams(endpoint, resolvedQueryParams);
   const telemetryEndpoint = endpointForTelemetry(endpoint);
 
@@ -71,10 +100,15 @@ export const invoke = Effect.fn("GraphQL.invoke")(function* (
     Object.assign(variables, args.variables);
   }
 
+  // `select` (a control input, not a GraphQL variable) is applied here and never
+  // enters `variables`. plugin.invokeTool validates this same string before we
+  // reach the network.
+  const operationString = effectiveOperationString(operation, args);
+
   let request = HttpClientRequest.post(requestEndpoint).pipe(
     HttpClientRequest.setHeader("Content-Type", "application/json"),
     HttpClientRequest.bodyJsonUnsafe({
-      query: operation.operationString,
+      query: operationString,
       variables: Object.keys(variables).length > 0 ? variables : undefined,
     }),
   );
@@ -83,39 +117,56 @@ export const invoke = Effect.fn("GraphQL.invoke")(function* (
     request = HttpClientRequest.setHeader(request, name, value);
   }
 
-  const response = yield* client.execute(request).pipe(
-    Effect.mapError(
-      (err) =>
-        new GraphqlInvocationError({
-          message: "GraphQL request failed",
-          statusCode: Option.none(),
-          cause: err,
-        }),
-    ),
+  return yield* Effect.gen(function* () {
+    const response = yield* client.execute(request).pipe(
+      Effect.mapError(
+        (err) =>
+          new GraphqlInvocationError({
+            message: "GraphQL request failed",
+            statusCode: Option.none(),
+            cause: err,
+          }),
+      ),
+    );
+
+    const status = response.status;
+    const contentType = response.headers["content-type"] ?? null;
+
+    const body: unknown = isJsonContentType(contentType)
+      ? yield* response.json.pipe(Effect.catch(() => response.text))
+      : yield* response.text;
+
+    // GraphQL responses are always 200 with { data, errors }
+    const gqlBody = body as { data?: unknown; errors?: unknown[] } | null;
+    const hasErrors = Array.isArray(gqlBody?.errors) && gqlBody.errors.length > 0;
+
+    yield* Effect.annotateCurrentSpan({
+      "http.status_code": status,
+      "plugin.graphql.has_errors": hasErrors,
+      "plugin.graphql.error_count": hasErrors ? gqlBody!.errors!.length : 0,
+    });
+
+    return InvocationResult.make({
+      status,
+      data: gqlBody?.data ?? null,
+      errors: hasErrors ? gqlBody!.errors : null,
+      body,
+      headers: { ...response.headers },
+    });
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: timeoutMs,
+      orElse: () =>
+        Effect.fail(
+          new GraphqlInvocationError({
+            message: invocationTimeoutMessage(timeoutMs),
+            statusCode: Option.none(),
+            reason: "invocation_timeout",
+            timeoutMs,
+          }),
+        ),
+    }),
   );
-
-  const status = response.status;
-  const contentType = response.headers["content-type"] ?? null;
-
-  const body: unknown = isJsonContentType(contentType)
-    ? yield* response.json.pipe(Effect.catch(() => response.text))
-    : yield* response.text;
-
-  // GraphQL responses are always 200 with { data, errors }
-  const gqlBody = body as { data?: unknown; errors?: unknown[] } | null;
-  const hasErrors = Array.isArray(gqlBody?.errors) && gqlBody.errors.length > 0;
-
-  yield* Effect.annotateCurrentSpan({
-    "http.status_code": status,
-    "plugin.graphql.has_errors": hasErrors,
-    "plugin.graphql.error_count": hasErrors ? gqlBody!.errors!.length : 0,
-  });
-
-  return InvocationResult.make({
-    status,
-    data: gqlBody?.data ?? null,
-    errors: hasErrors ? gqlBody!.errors : null,
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -129,8 +180,9 @@ export const invokeWithLayer = (
   resolvedHeaders: Record<string, string>,
   resolvedQueryParams: Record<string, string>,
   httpClientLayer: Layer.Layer<HttpClient.HttpClient>,
+  options: GraphqlInvokeOptions = {},
 ) =>
-  invoke(operation, args, endpoint, resolvedHeaders, resolvedQueryParams).pipe(
+  invoke(operation, args, endpoint, resolvedHeaders, resolvedQueryParams, options).pipe(
     Effect.provide(httpClientLayer),
     Effect.withSpan("plugin.graphql.invoke", {
       attributes: {

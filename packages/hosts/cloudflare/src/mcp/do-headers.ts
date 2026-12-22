@@ -13,9 +13,11 @@
 // ---------------------------------------------------------------------------
 
 import { Effect } from "effect";
+import { mcpResourceKey, type McpResource } from "@executor-js/host-mcp";
 
 export const INTERNAL_ACCOUNT_ID_HEADER = "x-executor-mcp-account-id";
 export const INTERNAL_ORGANIZATION_ID_HEADER = "x-executor-mcp-organization-id";
+export const INTERNAL_RESOURCE_KEY_HEADER = "x-executor-mcp-resource-key";
 
 /** The verified identity used to stamp the DO's internal owner headers. */
 export type VerifiedTokenHeaders = {
@@ -35,8 +37,40 @@ export type IncomingPropagationHeaders = {
   readonly baggage?: string;
 };
 
-const currentTraceparent = Effect.map(Effect.currentSpan, (span) => {
-  if (!span || !span.traceId || !span.spanId) return undefined;
+// W3C traceparent grammar, owned here beside the producer that stamps the
+// header (`currentPropagationHeaders`) so producer and consumers cannot
+// drift. The worker edge's richer parser (apps/cloud, which also carries
+// tracestate into the OTel API) delegates its grammar to this one.
+const TRACEPARENT_PATTERN = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/;
+
+export type ParsedTraceparent = {
+  readonly traceId: string;
+  readonly spanId: string;
+  readonly traceFlags: number;
+};
+
+export const parseTraceparentHeader = (
+  traceparent: string | null | undefined,
+): ParsedTraceparent | null => {
+  if (!traceparent) return null;
+  const match = TRACEPARENT_PATTERN.exec(traceparent);
+  if (!match) return null;
+  // SAFETY: the pattern has exactly four capture groups, so a match always
+  // fills indices 1-4.
+  return {
+    traceId: match[2]!,
+    spanId: match[3]!,
+    traceFlags: parseInt(match[4]!, 16),
+  };
+};
+
+// `currentParentSpan`, not `currentSpan`: the worker's MCP handler joins the
+// edge `http.server` span via `OtelTracer.withSpanContext`, which provides an
+// ExternalSpan as the fiber's ParentSpan without opening an Effect-local span.
+// `currentSpan` filters to real Spans and would come up empty there, silently
+// dropping propagation and letting the DO start a fresh root per request.
+const currentTraceparent = Effect.map(Effect.currentParentSpan, (span) => {
+  if (!span.traceId || !span.spanId) return undefined;
   const flags = span.sampled ? "01" : "00";
   return `00-${span.traceId}-${span.spanId}-${flags}`;
 }).pipe(Effect.orElseSucceed(() => undefined));
@@ -70,10 +104,12 @@ export const withPropagationHeaders = (
 export const withVerifiedIdentityHeaders = (
   request: Request,
   token: VerifiedTokenHeaders,
+  resource: McpResource,
 ): Request => {
   const headers = new Headers(request.headers);
   headers.set(INTERNAL_ACCOUNT_ID_HEADER, token.accountId);
   headers.set(INTERNAL_ORGANIZATION_ID_HEADER, token.organizationId ?? "");
+  headers.set(INTERNAL_RESOURCE_KEY_HEADER, mcpResourceKey(resource));
   return new Request(request, { headers });
 };
 
@@ -88,11 +124,16 @@ export const withMcpResponseHeaders = (response: Response): Response => {
   });
 };
 
-// The elicitation-mode query contract (`?elicitation_mode=` plus the legacy
-// `?allow_model_resume` alias) is shared with every host that serves the
-// browser-approval flow. Re-exported here so the worker dispatcher's existing
-// import site (`./do-headers`) is unchanged.
+// The endpoint query contract — `?elicitation_mode=` (plus the legacy
+// `?allow_model_resume` alias), the `?artifacts=` opt-out, and the
+// `?search_tools=` opt-in — is shared with every host that serves these
+// connections. Re-exported here so the worker dispatcher's existing import
+// site (`./do-headers`) is unchanged.
 export {
+  readArtifactsEnabled,
   readElicitationMode,
+  readSearchToolsEnabled,
+  readToolMode,
   type McpElicitationMode,
+  type McpToolMode,
 } from "@executor-js/host-mcp/browser-approval";

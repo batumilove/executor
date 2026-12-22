@@ -36,12 +36,12 @@ import type { McpAuthMethod } from "../sdk/types";
 // ---------------------------------------------------------------------------
 
 export default function McpAccountsPanel(props: {
-  readonly sourceId: string;
+  readonly integrationId: string;
   readonly integrationName: string;
   readonly accountHandoff?: IntegrationAccountHandoff | null;
 }) {
-  const { sourceId, integrationName, accountHandoff } = props;
-  const slug = IntegrationSlug.make(sourceId);
+  const { integrationId, integrationName, accountHandoff } = props;
+  const slug = IntegrationSlug.make(integrationId);
   const serverResult = useAtomValue(mcpServerAtom(slug));
   const doConfigureAuth = useAtomSet(configureMcpAuth, { mode: "promiseExit" });
 
@@ -50,13 +50,16 @@ export default function McpAccountsPanel(props: {
   const remote = config !== null && config.transport === "remote" ? config : null;
 
   const existingTemplate = useMemo<readonly McpAuthMethod[]>(
-    () => remote?.authenticationTemplate ?? [],
-    [remote],
+    () => config?.authenticationTemplate ?? [],
+    [config],
   );
 
+  // Stdio servers declare a `stdio_env` / `none` method too, so their
+  // auto-created connection and its env credentials surface here. The endpoint
+  // only feeds remote oauth methods' probe URL; stdio has none.
   const methods = useMemo<readonly AuthMethod[]>(
-    () => (remote ? authMethodsFromConfig(existingTemplate, remote.endpoint) : []),
-    [existingTemplate, remote],
+    () => (config ? authMethodsFromConfig(existingTemplate, remote?.endpoint ?? "") : []),
+    [existingTemplate, config, remote],
   );
 
   const configure = useCallback<ConfigureAuthMethods<McpAuthMethod>>(

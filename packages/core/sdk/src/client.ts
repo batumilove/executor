@@ -22,6 +22,7 @@ import { HttpApi } from "effect/unstable/httpapi";
 import type { HttpApiEndpoint, HttpApiGroup } from "effect/unstable/httpapi";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http";
 import * as AtomHttpApi from "effect/unstable/reactivity/AtomHttpApi";
+import type { HealthCheckSpec } from "./health-check";
 
 // ---------------------------------------------------------------------------
 // Re-exports — the curated set of primitives a plugin author needs to
@@ -46,10 +47,19 @@ export { useAtomValue, useAtomSet, useAtomMount, useAtomRefresh } from "@effect/
 // alongside the host's own UI.
 // ---------------------------------------------------------------------------
 
+export interface PluginPageProps {
+  /** Plugin-relative route params captured from `PageDecl.path` segments. */
+  readonly params: Readonly<Record<string, string>>;
+  /** The normalized plugin-relative URL path that matched this page. */
+  readonly path: string;
+  /** The plugin id from `/plugins/$pluginId/...`. */
+  readonly pluginId: string;
+}
+
 export interface PageDecl {
   /** Path relative to the plugin's mount point, e.g. `/`, `/edit/$id`. */
   readonly path: string;
-  readonly component: ComponentType;
+  readonly component: ComponentType<PluginPageProps>;
   /** Optional sidebar nav metadata — the host renders these alongside its
    *  own nav links. Omit to register a page without a nav entry. */
   readonly nav?: {
@@ -101,9 +111,47 @@ export interface IntegrationPreset {
   readonly endpoint?: string;
   /** Optional icon URL (favicon, logo). */
   readonly icon?: string;
+  /** Image to show when `icon` cannot be resolved on this machine — a preset
+   *  whose icon is read from a local install has none until that install
+   *  exists, which is exactly when the card most needs to identify itself. */
+  readonly fallbackIcon?: string;
   /** Shown in the top-level grid on the integrations page when true. */
   readonly featured?: boolean;
+  readonly family?: string;
+  readonly specFormat?: string;
+  readonly defaultSlug?: string;
+  /** Plugin-specific RFC 6902 operations applied to a fetched specification. */
+  readonly specOverrides?: readonly unknown[];
+  readonly authTemplate?: readonly IntegrationPresetAuthentication[];
+  readonly healthCheck?: HealthCheckSpec;
+  /** The public registry lists this product, so the picker shows the
+   *  registry's card instead of a preset card (the preset's knowledge still
+   *  rides quick add). Built-in presets set this; a deployment's custom
+   *  preset does not, and keeps its own card — hiding it would make a
+   *  private API undiscoverable. */
+  readonly registryListed?: boolean;
 }
+
+export type IntegrationPresetAuthentication =
+  | {
+      readonly slug: string;
+      readonly kind: "oauth2";
+      readonly label?: string;
+      readonly authorizationUrl: string;
+      readonly tokenUrl: string;
+      readonly resource?: string | null;
+      readonly scopes: readonly string[];
+      readonly supportsClientIdMetadataDocument?: boolean;
+    }
+  | {
+      readonly kind: "apiKey";
+      readonly slug?: string;
+      readonly name?: string;
+      readonly placements?: readonly unknown[];
+      readonly headers?: Readonly<Record<string, readonly unknown[]>>;
+      readonly queryParams?: Readonly<Record<string, readonly unknown[]>>;
+      readonly cookies?: Readonly<Record<string, readonly unknown[]>>;
+    };
 
 export interface IntegrationAccountHandoff {
   /** Changes on each handoff URL, so the accounts UI can open once per link. */
@@ -113,18 +161,35 @@ export interface IntegrationAccountHandoff {
   readonly template?: string;
   /** Non-secret connection label to prefill. */
   readonly label?: string;
+  /** Existing display identity to preserve when reconnecting a saved row. */
+  readonly identityLabel?: string;
   /** Present when the agent handed off a CONFIDENTIAL OAuth-app registration
-   *  (via `oauth.clients.createHandoff`): the accounts UI opens the
+   *  (via `oauth.clients.createHandoff`) or when a saved OAuth connection is
+   *  reconnecting through its stored app. Registration opens the
    *  Register-OAuth-app form pre-filled with these NON-secret fields, and the
-   *  human types the client secret directly into the browser. */
+   *  human types the client secret directly into the browser. Reconnect starts
+   *  OAuth with the existing public client. */
   readonly oauthClient?: {
+    readonly action?: "register" | "reconnect";
     /** Preselected client slug; when set the form's slug is fixed. */
     readonly slug?: string;
+    readonly owner?: "org" | "user";
     readonly grant?: string;
     readonly clientId?: string;
     readonly authorizationUrl?: string;
     readonly tokenUrl?: string;
-    readonly resource?: string;
+    /** RFC 8707 resource indicator. On a reconnect handoff this is the STORED
+     *  client's value, and an EXPLICIT null means the stored client was
+     *  registered WITHOUT a resource indicator — that absence must survive a
+     *  re-registration (some servers reject any `resource` parameter).
+     *  Undefined means no stored value was carried. */
+    readonly resource?: string | null;
+    /** Reconnect only: the stored client binding is an auto-minted DCR client
+     *  (or its row is gone), so the modal may re-run the automatic
+     *  probe/registration flow. Absent or false pins the reconnect to the
+     *  stored client — a static/BYO or first-party binding must never be
+     *  silently rebound to an automatic client. */
+    readonly dynamicRegistration?: boolean;
   };
 }
 
@@ -136,9 +201,37 @@ export type EditSheetApplyResult =
   | { readonly ok: false };
 
 export interface EditSheetSectionProps {
-  readonly sourceId: string;
+  readonly integrationId: string;
   readonly onPendingChange?: (apply: (() => Promise<EditSheetApplyResult>) | null) => void;
 }
+
+/** What a registry row already knows about a connect target — enough, for
+ *  some plugins, to register without showing the configuration screen. */
+export interface IntegrationQuickAddInput {
+  /** The connect target: MCP endpoint, OpenAPI spec URL, or GraphQL endpoint. */
+  readonly url: string;
+  /** Display name for the integration ("Stripe MCP", "Outlook Mail API"). */
+  readonly name: string;
+  /** Registry surface slug, used as the namespace seed when present. */
+  readonly slug?: string;
+  /** The registry PRODUCT's domain (notion.com) — the identity credential
+   *  guidance and favicons key on. Often differs from the connect URL's
+   *  host: specs live on code hosts. */
+  readonly domain?: string;
+  /** Registry-declared credential placement, e.g. "Authorization: {api_key}". */
+  readonly authHeader?: string;
+  /** Registry-declared credential kind ("none", "oauth", "api_key", …). */
+  readonly authKind?: string;
+  /** RFC 6902 patch the registry says to apply to the fetched spec. */
+  readonly specOverrides?: readonly unknown[];
+}
+
+export type IntegrationQuickAddResult =
+  /** Registered; `slug` is the created integration's namespace. */
+  | { readonly ok: true; readonly slug: string }
+  /** Could not add headlessly — the host falls back to the configuration
+   *  screen, which renders the failure with full context. */
+  | { readonly ok: false; readonly reason: string };
 
 export interface IntegrationPlugin {
   /** Unique key matching the SDK plugin id (e.g. "openapi"). */
@@ -154,11 +247,26 @@ export interface IntegrationPlugin {
     readonly initialUrl?: string;
     readonly initialPreset?: string;
     readonly initialNamespace?: string;
+    /** Registry-declared credential placement for the surface, e.g.
+     *  "Authorization: {api_key}" — the pattern Linear's no-Bearer personal
+     *  keys need. Plugins whose surfaces can't self-describe auth (GraphQL)
+     *  seed their auth-method editor from it. */
+    readonly initialAuthHeader?: string;
+    readonly initialAuthNote?: string;
+    /** Registry-declared credential kind ("none", "oauth", "api_key", …).
+     *  Lets a flow whose live probe fails, or whose surface can't be probed,
+     *  still declare the right method — an authless MCP server is a fact the
+     *  registry already knows. */
+    readonly initialAuthKind?: string;
+    /** JSON-encoded RFC 6902 patch the registry says to apply to the fetched
+     *  spec — the registry's mechanism for improving a vendor's published
+     *  document over time without hosting a fork. */
+    readonly initialSpecOverrides?: string;
   }>;
   /** Legacy full-page edit surface. No host renders this anymore — plugin
    *  configuration lives in the integration Edit sheet via `editSheet`. */
   readonly edit?: ComponentType<{
-    readonly sourceId: string;
+    readonly integrationId: string;
     readonly onSave: () => void;
   }>;
   /** Plugin-owned configuration rendered inside the integration's Edit sheet,
@@ -169,7 +277,7 @@ export interface IntegrationPlugin {
    *  apply keeps the sheet open with the section showing its own error. */
   readonly editSheet?: ComponentType<EditSheetSectionProps>;
   readonly summary?: ComponentType<{
-    readonly sourceId: string;
+    readonly integrationId: string;
     readonly variant?: "badge" | "panel";
     readonly onAction?: () => void;
   }>;
@@ -177,7 +285,7 @@ export interface IntegrationPlugin {
    *  the detail page's Accounts tab. Plugins that declare auth methods implement
    *  this; the page falls back to a generic accounts list when absent. */
   readonly accounts?: ComponentType<{
-    readonly sourceId: string;
+    readonly integrationId: string;
     readonly integrationName: string;
     readonly accountHandoff?: IntegrationAccountHandoff | null;
   }>;
@@ -186,6 +294,17 @@ export interface IntegrationPlugin {
    *  Call from the host on intent (hover/focus) so the chunks land before the
    *  user navigates into the add page. Idempotent. */
   readonly preload?: () => void;
+  /** Headless one-click add for a registry row whose facts are already known
+   *  (URL + auth indicators). A HOOK, not a plain function, because each
+   *  plugin binds its own mutation atoms — the host mounts one bridge
+   *  component per plugin to collect the bound callbacks. Absent means the
+   *  plugin always needs its configuration screen. A `{ok: false}` result is
+   *  an expected outcome (unreachable server, slug collision), not an error:
+   *  the host falls back to the configuration screen prefilled with the same
+   *  facts. */
+  readonly useQuickAdd?: () => (
+    input: IntegrationQuickAddInput,
+  ) => Promise<IntegrationQuickAddResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,7 +326,7 @@ export interface ClientPluginSpec<TId extends string = string> {
   readonly widgets?: readonly WidgetDecl[];
   readonly slots?: Record<string, SlotComponent>;
   /** Integration plugin contribution — populated by plugins that expose
-   *  `kind` rows in the core `source` table (openapi, mcp, graphql).
+   *  `kind` rows in the core `integration` table (openapi, mcp, graphql).
    *  The host's integrations page derives its provider
    *  list from the union of every loaded plugin's `integrationPlugin`. */
   readonly integrationPlugin?: IntegrationPlugin;

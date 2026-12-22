@@ -1,8 +1,18 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Effect, Predicate, Result } from "effect";
+import type * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientRequest } from "effect/unstable/http";
 
-import { makeHostedHttpClientLayer, validateHostedOutboundUrl } from "./hosted-http-client";
+import {
+  type HostedHostnameResolver,
+  makeHostedFetch,
+  makeHostedHttpClientLayer,
+  validateHostedOutboundUrl,
+} from "./hosted-http-client";
+
+const publicResolver: HostedHostnameResolver = async () => [
+  { address: "93.184.216.34", family: 4 },
+];
 
 describe("hosted outbound HTTP client", () => {
   it.effect("allows public HTTP and HTTPS URLs", () =>
@@ -51,6 +61,58 @@ describe("hosted outbound HTTP client", () => {
     }),
   );
 
+  it.effect("rejects hostnames that resolve to local or private addresses", () =>
+    Effect.gen(function* () {
+      const error = yield* validateHostedOutboundUrl("https://api.example/openapi.json", {
+        resolveHostname: async () => [{ address: "10.0.0.10", family: 4 }],
+      }).pipe(Effect.flip);
+
+      expect(Predicate.isTagged(error, "HostedOutboundRequestBlocked")).toBe(true);
+    }),
+  );
+
+  it.effect("checks DNS before the first fetch call", () =>
+    Effect.gen(function* () {
+      let calls = 0;
+      const fakeFetch: typeof globalThis.fetch = (async () => {
+        calls++;
+        return new Response("unexpected", { status: 200 });
+      }) as typeof globalThis.fetch;
+
+      const result = yield* Effect.gen(function* () {
+        const client = yield* HttpClient.HttpClient;
+        return yield* client.execute(HttpClientRequest.get("https://api.example/start"));
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({
+            fetch: fakeFetch,
+            resolveHostname: async () => [{ address: "169.254.169.254", family: 4 }],
+          }),
+        ),
+        Effect.result,
+      );
+
+      expect(Result.isFailure(result)).toBe(true);
+      expect(calls).toBe(0);
+    }),
+  );
+
+  it("applies the DNS guard to fetch callers", async () => {
+    let calls = 0;
+    const hostedFetch = makeHostedFetch({
+      fetch: (async () => {
+        calls++;
+        return new Response("unexpected", { status: 200 });
+      }) as typeof globalThis.fetch,
+      resolveHostname: async () => [{ address: "10.0.0.20", family: 4 }],
+    });
+
+    await expect(hostedFetch("https://api.example/token")).rejects.toMatchObject({
+      _tag: "HostedOutboundRequestBlocked",
+    });
+    expect(calls).toBe(0);
+  });
+
   it.effect("checks redirected URLs before following them", () =>
     Effect.gen(function* () {
       let calls = 0;
@@ -68,7 +130,12 @@ describe("hosted outbound HTTP client", () => {
       const result = yield* Effect.gen(function* () {
         const client = yield* HttpClient.HttpClient;
         return yield* client.execute(HttpClientRequest.get("https://public.example/start"));
-      }).pipe(Effect.provide(makeHostedHttpClientLayer({ fetch: fakeFetch })), Effect.result);
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({ fetch: fakeFetch, resolveHostname: publicResolver }),
+        ),
+        Effect.result,
+      );
 
       expect(Result.isFailure(result)).toBe(true);
       expect(calls).toBe(1);
@@ -110,7 +177,11 @@ describe("hosted outbound HTTP client", () => {
             }),
           ),
         );
-      }).pipe(Effect.provide(makeHostedHttpClientLayer({ fetch: fakeFetch })));
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({ fetch: fakeFetch, resolveHostname: publicResolver }),
+        ),
+      );
 
       expect(response.status).toBe(200);
       expect(seen).toHaveLength(2);
@@ -152,7 +223,11 @@ describe("hosted outbound HTTP client", () => {
             HttpClientRequest.setHeaders({ authorization: "Bearer secret" }),
           ),
         );
-      }).pipe(Effect.provide(makeHostedHttpClientLayer({ fetch: fakeFetch })));
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({ fetch: fakeFetch, resolveHostname: publicResolver }),
+        ),
+      );
 
       expect(response.status).toBe(200);
       expect(seen).toHaveLength(2);
@@ -181,10 +256,144 @@ describe("hosted outbound HTTP client", () => {
       const result = yield* Effect.gen(function* () {
         const client = yield* HttpClient.HttpClient;
         return yield* client.execute(HttpClientRequest.get("https://api.example/start"));
-      }).pipe(Effect.provide(makeHostedHttpClientLayer({ fetch: fakeFetch })), Effect.result);
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({ fetch: fakeFetch, resolveHostname: publicResolver }),
+        ),
+        Effect.result,
+      );
 
       expect(Result.isFailure(result)).toBe(true);
       expect(calls).toBe(1);
     }),
   );
+
+  it.effect("redacts every span header attribute outside the safe allowlist", () =>
+    Effect.gen(function* () {
+      const spanAttributes = new Map<string, unknown>();
+      const recordingTracer: Tracer.Tracer = {
+        span: (options) => {
+          let status: Tracer.SpanStatus = { _tag: "Started", startTime: options.startTime };
+          return {
+            _tag: "Span",
+            name: options.name,
+            spanId: "0000000000000001",
+            traceId: "00000000000000000000000000000001",
+            parent: options.parent,
+            annotations: options.annotations,
+            get status() {
+              return status;
+            },
+            attributes: spanAttributes,
+            links: options.links,
+            sampled: options.sampled,
+            kind: options.kind,
+            end: (endTime, exit) => {
+              status = { _tag: "Ended", startTime: options.startTime, endTime, exit };
+            },
+            attribute: (key, value) => {
+              spanAttributes.set(key, value);
+            },
+            event: () => undefined,
+            addLinks: () => undefined,
+          };
+        },
+      };
+
+      const fakeFetch: typeof globalThis.fetch = (async () =>
+        new Response("{}", {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cf-ray": "a2ca5b47bb7f3550",
+            location: "https://example.com/callback?code=secret-code",
+            "mcp-session-id": "secret-session",
+          },
+        })) as typeof globalThis.fetch;
+
+      yield* Effect.gen(function* () {
+        const client = yield* HttpClient.HttpClient;
+        return yield* client.execute(
+          HttpClientRequest.get("https://api.example/data").pipe(
+            HttpClientRequest.setHeaders({
+              accept: "application/json",
+              "x-goog-api-key": "live-credential",
+              referer: "https://example.com/callback?code=secret-code",
+              "mcp-session-id": "secret-session",
+              tracestate: "vendor=secret-value",
+            }),
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          makeHostedHttpClientLayer({ fetch: fakeFetch, resolveHostname: publicResolver }),
+        ),
+        Effect.withTracer(recordingTracer),
+      );
+
+      expect(String(spanAttributes.get("http.request.header.accept"))).toBe("application/json");
+      expect(String(spanAttributes.get("http.request.header.x-goog-api-key"))).toBe("<redacted>");
+      expect(String(spanAttributes.get("http.response.header.content-type"))).toBe(
+        "application/json",
+      );
+      expect(String(spanAttributes.get("http.response.header.cf-ray"))).toBe("<redacted>");
+      for (const key of [
+        "http.request.header.referer",
+        "http.request.header.mcp-session-id",
+        "http.request.header.tracestate",
+        "http.response.header.location",
+        "http.response.header.mcp-session-id",
+      ]) {
+        expect(String(spanAttributes.get(key))).toBe("<redacted>");
+      }
+    }),
+  );
+});
+
+describe("hosted TLS policy", () => {
+  it.effect(
+    "rejects public plaintext requests even when private development access is enabled",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* validateHostedOutboundUrl("http://api.example/data", {
+          requireTls: true,
+          allowLocalNetwork: true,
+        }).pipe(Effect.result);
+        expect(Result.isFailure(result)).toBe(true);
+        yield* validateHostedOutboundUrl("https://api.example/data", { requireTls: true });
+        yield* validateHostedOutboundUrl("http://127.0.0.1:3000/data", {
+          requireTls: true,
+          allowLocalNetwork: true,
+        });
+      }),
+  );
+
+  it("blocks HTTPS downgrade redirects before sending the redirected request", async () => {
+    let calls = 0;
+    const guarded = makeHostedFetch({
+      requireTls: true,
+      resolveHostname: publicResolver,
+      fetch: (async () => {
+        calls++;
+        return new Response(null, {
+          status: 302,
+          headers: { location: "http://api.example/data" },
+        });
+      }) as typeof globalThis.fetch,
+    });
+    await expect(
+      guarded("https://api.example/data", {
+        headers: { authorization: "Bearer synthetic-secret" },
+      }),
+    ).rejects.toMatchObject({
+      _tag: "HostedOutboundRequestBlocked",
+      reason: "This host requires HTTPS for outbound requests",
+    });
+    expect(calls).toBe(1);
+    await expect(guarded("http://api.example/data")).rejects.toMatchObject({
+      _tag: "HostedOutboundRequestBlocked",
+      reason: "This host requires HTTPS for outbound requests",
+    });
+    expect(calls).toBe(1);
+  });
 });

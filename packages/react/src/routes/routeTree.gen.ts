@@ -10,27 +10,29 @@
 
 import { Route as rootRouteImport } from './__root'
 import { Route as DotIndexRouteImport } from './index'
-import { Route as DotToolsRouteImport } from './tools'
-import { Route as DotSecretsRouteImport } from './secrets'
+import { Route as DotArtifactsRouteImport } from './artifacts'
 import { Route as DotPoliciesRouteImport } from './policies'
-import { Route as DotResumeDotexecutionIdRouteImport } from './resume.$executionId'
+import { Route as DotSecretsRouteImport } from './secrets'
+import { Route as DotToolkitsRouteImport } from './toolkits'
+import { Route as DotToolsRouteImport } from './tools'
+import { Route as DotUsersRouteImport } from './users'
+import { Route as DotArtifactsDotartifactIdRouteImport } from './artifacts.$artifactId'
+import { Route as DotConnectDotintegrationSlugRouteImport } from './connect.$integrationSlug'
 import { Route as DotIntegrationsDotnamespaceRouteImport } from './integrations.$namespace'
-import { Route as DotPluginsDotpluginIdDotsplatRouteImport } from './plugins.$pluginId.$'
+import { Route as DotIntegrationsDotbrowseRouteImport } from './integrations.browse'
+import { Route as DotResumeDotexecutionIdRouteImport } from './resume.$executionId'
+import { Route as DotToolkitsDottoolkitSlugRouteImport } from './toolkits.$toolkitSlug'
 import { Route as DotIntegrationsDotaddDotpluginKeyRouteImport } from './integrations.add.$pluginKey'
+import { Route as DotPluginsDotpluginIdDotsplatRouteImport } from './plugins.$pluginId.$'
 
 const DotIndexRoute = DotIndexRouteImport.update({
   id: '/{-$orgSlug}/',
   path: '/{-$orgSlug}/',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DotToolsRoute = DotToolsRouteImport.update({
-  id: '/{-$orgSlug}/tools',
-  path: '/{-$orgSlug}/tools',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DotSecretsRoute = DotSecretsRouteImport.update({
-  id: '/{-$orgSlug}/secrets',
-  path: '/{-$orgSlug}/secrets',
+const DotArtifactsRoute = DotArtifactsRouteImport.update({
+  id: '/{-$orgSlug}/artifacts',
+  path: '/{-$orgSlug}/artifacts',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DotPoliciesRoute = DotPoliciesRouteImport.update({
@@ -38,15 +40,65 @@ const DotPoliciesRoute = DotPoliciesRouteImport.update({
   path: '/{-$orgSlug}/policies',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DotSecretsRoute = DotSecretsRouteImport.update({
+  id: '/{-$orgSlug}/secrets',
+  path: '/{-$orgSlug}/secrets',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DotToolkitsRoute = DotToolkitsRouteImport.update({
+  id: '/{-$orgSlug}/toolkits',
+  path: '/{-$orgSlug}/toolkits',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DotToolsRoute = DotToolsRouteImport.update({
+  id: '/{-$orgSlug}/tools',
+  path: '/{-$orgSlug}/tools',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DotUsersRoute = DotUsersRouteImport.update({
+  id: '/{-$orgSlug}/users',
+  path: '/{-$orgSlug}/users',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DotArtifactsDotartifactIdRoute =
+  DotArtifactsDotartifactIdRouteImport.update({
+    id: '/$artifactId',
+    path: '/$artifactId',
+    getParentRoute: () => DotArtifactsRoute,
+  } as any)
+const DotConnectDotintegrationSlugRoute =
+  DotConnectDotintegrationSlugRouteImport.update({
+    id: '/{-$orgSlug}/connect/$integrationSlug',
+    path: '/{-$orgSlug}/connect/$integrationSlug',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DotIntegrationsDotnamespaceRoute =
+  DotIntegrationsDotnamespaceRouteImport.update({
+    id: '/{-$orgSlug}/integrations/$namespace',
+    path: '/{-$orgSlug}/integrations/$namespace',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const DotIntegrationsDotbrowseRoute =
+  DotIntegrationsDotbrowseRouteImport.update({
+    id: '/{-$orgSlug}/integrations/browse',
+    path: '/{-$orgSlug}/integrations/browse',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const DotResumeDotexecutionIdRoute = DotResumeDotexecutionIdRouteImport.update({
   id: '/{-$orgSlug}/resume/$executionId',
   path: '/{-$orgSlug}/resume/$executionId',
   getParentRoute: () => rootRouteImport,
 } as any)
-const DotIntegrationsDotnamespaceRoute =
-  DotIntegrationsDotnamespaceRouteImport.update({
-    id: '/{-$orgSlug}/integrations/$namespace',
-    path: '/{-$orgSlug}/integrations/$namespace',
+const DotToolkitsDottoolkitSlugRoute =
+  DotToolkitsDottoolkitSlugRouteImport.update({
+    id: '/$toolkitSlug',
+    path: '/$toolkitSlug',
+    getParentRoute: () => DotToolkitsRoute,
+  } as any)
+const DotIntegrationsDotaddDotpluginKeyRoute =
+  DotIntegrationsDotaddDotpluginKeyRouteImport.update({
+    id: '/{-$orgSlug}/integrations/add/$pluginKey',
+    path: '/{-$orgSlug}/integrations/add/$pluginKey',
     getParentRoute: () => rootRouteImport,
   } as any)
 const DotPluginsDotpluginIdDotsplatRoute =
@@ -55,83 +107,124 @@ const DotPluginsDotpluginIdDotsplatRoute =
     path: '/{-$orgSlug}/plugins/$pluginId/$',
     getParentRoute: () => rootRouteImport,
   } as any)
-const DotIntegrationsDotaddDotpluginKeyRoute =
-  DotIntegrationsDotaddDotpluginKeyRouteImport.update({
-    id: '/{-$orgSlug}/integrations/add/$pluginKey',
-    path: '/{-$orgSlug}/integrations/add/$pluginKey',
-    getParentRoute: () => rootRouteImport,
-  } as any)
 
 export interface FileRoutesByFullPath {
+  '/{-$orgSlug}/artifacts': typeof DotArtifactsRouteWithChildren
   '/{-$orgSlug}/policies': typeof DotPoliciesRoute
   '/{-$orgSlug}/secrets': typeof DotSecretsRoute
+  '/{-$orgSlug}/toolkits': typeof DotToolkitsRouteWithChildren
   '/{-$orgSlug}/tools': typeof DotToolsRoute
+  '/{-$orgSlug}/users': typeof DotUsersRoute
   '/{-$orgSlug}/': typeof DotIndexRoute
+  '/{-$orgSlug}/artifacts/$artifactId': typeof DotArtifactsDotartifactIdRoute
+  '/{-$orgSlug}/connect/$integrationSlug': typeof DotConnectDotintegrationSlugRoute
   '/{-$orgSlug}/integrations/$namespace': typeof DotIntegrationsDotnamespaceRoute
+  '/{-$orgSlug}/integrations/browse': typeof DotIntegrationsDotbrowseRoute
   '/{-$orgSlug}/resume/$executionId': typeof DotResumeDotexecutionIdRoute
+  '/{-$orgSlug}/toolkits/$toolkitSlug': typeof DotToolkitsDottoolkitSlugRoute
   '/{-$orgSlug}/integrations/add/$pluginKey': typeof DotIntegrationsDotaddDotpluginKeyRoute
   '/{-$orgSlug}/plugins/$pluginId/$': typeof DotPluginsDotpluginIdDotsplatRoute
 }
 export interface FileRoutesByTo {
+  '/{-$orgSlug}/artifacts': typeof DotArtifactsRouteWithChildren
   '/{-$orgSlug}/policies': typeof DotPoliciesRoute
   '/{-$orgSlug}/secrets': typeof DotSecretsRoute
+  '/{-$orgSlug}/toolkits': typeof DotToolkitsRouteWithChildren
   '/{-$orgSlug}/tools': typeof DotToolsRoute
+  '/{-$orgSlug}/users': typeof DotUsersRoute
   '/{-$orgSlug}': typeof DotIndexRoute
+  '/{-$orgSlug}/artifacts/$artifactId': typeof DotArtifactsDotartifactIdRoute
+  '/{-$orgSlug}/connect/$integrationSlug': typeof DotConnectDotintegrationSlugRoute
   '/{-$orgSlug}/integrations/$namespace': typeof DotIntegrationsDotnamespaceRoute
+  '/{-$orgSlug}/integrations/browse': typeof DotIntegrationsDotbrowseRoute
   '/{-$orgSlug}/resume/$executionId': typeof DotResumeDotexecutionIdRoute
+  '/{-$orgSlug}/toolkits/$toolkitSlug': typeof DotToolkitsDottoolkitSlugRoute
   '/{-$orgSlug}/integrations/add/$pluginKey': typeof DotIntegrationsDotaddDotpluginKeyRoute
   '/{-$orgSlug}/plugins/$pluginId/$': typeof DotPluginsDotpluginIdDotsplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
+  '/{-$orgSlug}/artifacts': typeof DotArtifactsRouteWithChildren
   '/{-$orgSlug}/policies': typeof DotPoliciesRoute
   '/{-$orgSlug}/secrets': typeof DotSecretsRoute
+  '/{-$orgSlug}/toolkits': typeof DotToolkitsRouteWithChildren
   '/{-$orgSlug}/tools': typeof DotToolsRoute
+  '/{-$orgSlug}/users': typeof DotUsersRoute
   '/{-$orgSlug}/': typeof DotIndexRoute
+  '/{-$orgSlug}/artifacts/$artifactId': typeof DotArtifactsDotartifactIdRoute
+  '/{-$orgSlug}/connect/$integrationSlug': typeof DotConnectDotintegrationSlugRoute
   '/{-$orgSlug}/integrations/$namespace': typeof DotIntegrationsDotnamespaceRoute
+  '/{-$orgSlug}/integrations/browse': typeof DotIntegrationsDotbrowseRoute
   '/{-$orgSlug}/resume/$executionId': typeof DotResumeDotexecutionIdRoute
+  '/{-$orgSlug}/toolkits/$toolkitSlug': typeof DotToolkitsDottoolkitSlugRoute
   '/{-$orgSlug}/integrations/add/$pluginKey': typeof DotIntegrationsDotaddDotpluginKeyRoute
   '/{-$orgSlug}/plugins/$pluginId/$': typeof DotPluginsDotpluginIdDotsplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
+    | '/{-$orgSlug}/artifacts'
     | '/{-$orgSlug}/policies'
     | '/{-$orgSlug}/secrets'
+    | '/{-$orgSlug}/toolkits'
     | '/{-$orgSlug}/tools'
+    | '/{-$orgSlug}/users'
     | '/{-$orgSlug}/'
+    | '/{-$orgSlug}/artifacts/$artifactId'
+    | '/{-$orgSlug}/connect/$integrationSlug'
     | '/{-$orgSlug}/integrations/$namespace'
+    | '/{-$orgSlug}/integrations/browse'
     | '/{-$orgSlug}/resume/$executionId'
+    | '/{-$orgSlug}/toolkits/$toolkitSlug'
     | '/{-$orgSlug}/integrations/add/$pluginKey'
     | '/{-$orgSlug}/plugins/$pluginId/$'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/{-$orgSlug}/artifacts'
     | '/{-$orgSlug}/policies'
     | '/{-$orgSlug}/secrets'
+    | '/{-$orgSlug}/toolkits'
     | '/{-$orgSlug}/tools'
+    | '/{-$orgSlug}/users'
     | '/{-$orgSlug}'
+    | '/{-$orgSlug}/artifacts/$artifactId'
+    | '/{-$orgSlug}/connect/$integrationSlug'
     | '/{-$orgSlug}/integrations/$namespace'
+    | '/{-$orgSlug}/integrations/browse'
     | '/{-$orgSlug}/resume/$executionId'
+    | '/{-$orgSlug}/toolkits/$toolkitSlug'
     | '/{-$orgSlug}/integrations/add/$pluginKey'
     | '/{-$orgSlug}/plugins/$pluginId/$'
   id:
     | '__root__'
+    | '/{-$orgSlug}/artifacts'
     | '/{-$orgSlug}/policies'
     | '/{-$orgSlug}/secrets'
+    | '/{-$orgSlug}/toolkits'
     | '/{-$orgSlug}/tools'
+    | '/{-$orgSlug}/users'
     | '/{-$orgSlug}/'
+    | '/{-$orgSlug}/artifacts/$artifactId'
+    | '/{-$orgSlug}/connect/$integrationSlug'
     | '/{-$orgSlug}/integrations/$namespace'
+    | '/{-$orgSlug}/integrations/browse'
     | '/{-$orgSlug}/resume/$executionId'
+    | '/{-$orgSlug}/toolkits/$toolkitSlug'
     | '/{-$orgSlug}/integrations/add/$pluginKey'
     | '/{-$orgSlug}/plugins/$pluginId/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
+  DotArtifactsRoute: typeof DotArtifactsRouteWithChildren
   DotPoliciesRoute: typeof DotPoliciesRoute
   DotSecretsRoute: typeof DotSecretsRoute
+  DotToolkitsRoute: typeof DotToolkitsRouteWithChildren
   DotToolsRoute: typeof DotToolsRoute
+  DotUsersRoute: typeof DotUsersRoute
   DotIndexRoute: typeof DotIndexRoute
+  DotConnectDotintegrationSlugRoute: typeof DotConnectDotintegrationSlugRoute
   DotIntegrationsDotnamespaceRoute: typeof DotIntegrationsDotnamespaceRoute
+  DotIntegrationsDotbrowseRoute: typeof DotIntegrationsDotbrowseRoute
   DotResumeDotexecutionIdRoute: typeof DotResumeDotexecutionIdRoute
   DotIntegrationsDotaddDotpluginKeyRoute: typeof DotIntegrationsDotaddDotpluginKeyRoute
   DotPluginsDotpluginIdDotsplatRoute: typeof DotPluginsDotpluginIdDotsplatRoute
@@ -146,18 +239,11 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DotIndexRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/{-$orgSlug}/tools': {
-      id: '/{-$orgSlug}/tools'
-      path: '/{-$orgSlug}/tools'
-      fullPath: '/{-$orgSlug}/tools'
-      preLoaderRoute: typeof DotToolsRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/{-$orgSlug}/secrets': {
-      id: '/{-$orgSlug}/secrets'
-      path: '/{-$orgSlug}/secrets'
-      fullPath: '/{-$orgSlug}/secrets'
-      preLoaderRoute: typeof DotSecretsRouteImport
+    '/{-$orgSlug}/artifacts': {
+      id: '/{-$orgSlug}/artifacts'
+      path: '/{-$orgSlug}/artifacts'
+      fullPath: '/{-$orgSlug}/artifacts'
+      preLoaderRoute: typeof DotArtifactsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/{-$orgSlug}/policies': {
@@ -167,11 +253,46 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DotPoliciesRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/{-$orgSlug}/resume/$executionId': {
-      id: '/{-$orgSlug}/resume/$executionId'
-      path: '/{-$orgSlug}/resume/$executionId'
-      fullPath: '/{-$orgSlug}/resume/$executionId'
-      preLoaderRoute: typeof DotResumeDotexecutionIdRouteImport
+    '/{-$orgSlug}/secrets': {
+      id: '/{-$orgSlug}/secrets'
+      path: '/{-$orgSlug}/secrets'
+      fullPath: '/{-$orgSlug}/secrets'
+      preLoaderRoute: typeof DotSecretsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/toolkits': {
+      id: '/{-$orgSlug}/toolkits'
+      path: '/{-$orgSlug}/toolkits'
+      fullPath: '/{-$orgSlug}/toolkits'
+      preLoaderRoute: typeof DotToolkitsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/tools': {
+      id: '/{-$orgSlug}/tools'
+      path: '/{-$orgSlug}/tools'
+      fullPath: '/{-$orgSlug}/tools'
+      preLoaderRoute: typeof DotToolsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/users': {
+      id: '/{-$orgSlug}/users'
+      path: '/{-$orgSlug}/users'
+      fullPath: '/{-$orgSlug}/users'
+      preLoaderRoute: typeof DotUsersRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/artifacts/$artifactId': {
+      id: '/{-$orgSlug}/artifacts/$artifactId'
+      path: '/$artifactId'
+      fullPath: '/{-$orgSlug}/artifacts/$artifactId'
+      preLoaderRoute: typeof DotArtifactsDotartifactIdRouteImport
+      parentRoute: typeof DotArtifactsRoute
+    }
+    '/{-$orgSlug}/connect/$integrationSlug': {
+      id: '/{-$orgSlug}/connect/$integrationSlug'
+      path: '/{-$orgSlug}/connect/$integrationSlug'
+      fullPath: '/{-$orgSlug}/connect/$integrationSlug'
+      preLoaderRoute: typeof DotConnectDotintegrationSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/{-$orgSlug}/integrations/$namespace': {
@@ -181,12 +302,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DotIntegrationsDotnamespaceRouteImport
       parentRoute: typeof rootRouteImport
     }
-    '/{-$orgSlug}/plugins/$pluginId/$': {
-      id: '/{-$orgSlug}/plugins/$pluginId/$'
-      path: '/{-$orgSlug}/plugins/$pluginId/$'
-      fullPath: '/{-$orgSlug}/plugins/$pluginId/$'
-      preLoaderRoute: typeof DotPluginsDotpluginIdDotsplatRouteImport
+    '/{-$orgSlug}/integrations/browse': {
+      id: '/{-$orgSlug}/integrations/browse'
+      path: '/{-$orgSlug}/integrations/browse'
+      fullPath: '/{-$orgSlug}/integrations/browse'
+      preLoaderRoute: typeof DotIntegrationsDotbrowseRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/resume/$executionId': {
+      id: '/{-$orgSlug}/resume/$executionId'
+      path: '/{-$orgSlug}/resume/$executionId'
+      fullPath: '/{-$orgSlug}/resume/$executionId'
+      preLoaderRoute: typeof DotResumeDotexecutionIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/{-$orgSlug}/toolkits/$toolkitSlug': {
+      id: '/{-$orgSlug}/toolkits/$toolkitSlug'
+      path: '/$toolkitSlug'
+      fullPath: '/{-$orgSlug}/toolkits/$toolkitSlug'
+      preLoaderRoute: typeof DotToolkitsDottoolkitSlugRouteImport
+      parentRoute: typeof DotToolkitsRoute
     }
     '/{-$orgSlug}/integrations/add/$pluginKey': {
       id: '/{-$orgSlug}/integrations/add/$pluginKey'
@@ -195,15 +330,51 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof DotIntegrationsDotaddDotpluginKeyRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/{-$orgSlug}/plugins/$pluginId/$': {
+      id: '/{-$orgSlug}/plugins/$pluginId/$'
+      path: '/{-$orgSlug}/plugins/$pluginId/$'
+      fullPath: '/{-$orgSlug}/plugins/$pluginId/$'
+      preLoaderRoute: typeof DotPluginsDotpluginIdDotsplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
+interface DotArtifactsRouteChildren {
+  DotArtifactsDotartifactIdRoute: typeof DotArtifactsDotartifactIdRoute
+}
+
+const DotArtifactsRouteChildren: DotArtifactsRouteChildren = {
+  DotArtifactsDotartifactIdRoute: DotArtifactsDotartifactIdRoute,
+}
+
+const DotArtifactsRouteWithChildren = DotArtifactsRoute._addFileChildren(
+  DotArtifactsRouteChildren,
+)
+
+interface DotToolkitsRouteChildren {
+  DotToolkitsDottoolkitSlugRoute: typeof DotToolkitsDottoolkitSlugRoute
+}
+
+const DotToolkitsRouteChildren: DotToolkitsRouteChildren = {
+  DotToolkitsDottoolkitSlugRoute: DotToolkitsDottoolkitSlugRoute,
+}
+
+const DotToolkitsRouteWithChildren = DotToolkitsRoute._addFileChildren(
+  DotToolkitsRouteChildren,
+)
+
 const rootRouteChildren: RootRouteChildren = {
+  DotArtifactsRoute: DotArtifactsRouteWithChildren,
   DotPoliciesRoute: DotPoliciesRoute,
   DotSecretsRoute: DotSecretsRoute,
+  DotToolkitsRoute: DotToolkitsRouteWithChildren,
   DotToolsRoute: DotToolsRoute,
+  DotUsersRoute: DotUsersRoute,
   DotIndexRoute: DotIndexRoute,
+  DotConnectDotintegrationSlugRoute: DotConnectDotintegrationSlugRoute,
   DotIntegrationsDotnamespaceRoute: DotIntegrationsDotnamespaceRoute,
+  DotIntegrationsDotbrowseRoute: DotIntegrationsDotbrowseRoute,
   DotResumeDotexecutionIdRoute: DotResumeDotexecutionIdRoute,
   DotIntegrationsDotaddDotpluginKeyRoute:
     DotIntegrationsDotaddDotpluginKeyRoute,

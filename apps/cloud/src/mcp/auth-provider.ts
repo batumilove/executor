@@ -2,28 +2,38 @@
 // Cloud McpAuthProvider adapter — the cloud analog of selfHostMcpAuthProviderLayer.
 //
 // Folds the entire cloud edge auth/authz surface (WorkOS JWT verify + API-key
-// bearer + per-request org-liveness check + the two OAuth discovery docs) into
+// bearer + per-request membership check + the two OAuth discovery docs) into
 // ONE `McpAuthProvider` Layer behind the shared host-mcp envelope.
 //
 // `authenticate(request)` runs on EVERY /mcp request and resolves a typed
 // AuthOutcome:
 //   - missing bearer       -> Unauthorized (challenge: Bearer resource_metadata=…)
 //   - invalid token/api key -> Unauthorized (challenge: Bearer error="invalid_token" …)
-//   - transient JWKS infra  -> Unavailable (caught here; envelope renders 503 -32001)
-//   - no org / revoked org  -> Forbidden ("No organization in session …", -32001).
-//       Because authenticate reads the mcp-session-id header to do the live org
-//       check, the envelope's dispose-on-Forbidden-with-sessionId path reproduces
-//       the old inline clearExistingSession.
+//   - transient JWKS OR membership-lookup infra -> Unavailable (caught here;
+//       envelope renders a retryable 503 -32001). The membership check reads
+//       the local mirror (`auth/organization.ts`), so the infra that can fail
+//       here is the database — or WorkOS, on the one path that still asks it
+//       (an organization the mirror has never seen). Either is TRANSIENT, not
+//       evidence the org is gone, and must NOT reach the Forbidden/destroy
+//       path below.
+//   - no org selected       -> Forbidden (connect Executor v2's MCP URL, -32001).
+//   - revoked org           -> Forbidden ("No organization in session …", -32001).
+//       This requires a POSITIVE determination (the lookup SUCCEEDED and the org
+//       is absent), never a failed lookup. Because authenticate reads the
+//       mcp-session-id header to do the membership check, the envelope's
+//       dispose-on-Forbidden-with-sessionId path reproduces the old inline
+//       clearExistingSession.
 //   - verified + org allowed -> Authenticated(principal)
 //
-// The rich `mcp.request.annotate` client-fingerprint span (cloud-specific, no
-// envelope seam) is emitted from here so telemetry parity is preserved.
+// The rich client-fingerprint annotations (cloud-specific, no envelope seam)
+// are stamped onto the `mcp.request` span from here so telemetry parity is
+// preserved.
 //
 // The OAuth endpoints (/authorize, /token, /register) are NOT cloud's — they
 // live at WorkOS/AuthKit (external); only the two discovery docs are mounted.
 // ---------------------------------------------------------------------------
 
-import { Cause, Effect, Layer, Predicate, Result } from "effect";
+import { Effect, Layer, Predicate, Result } from "effect";
 
 import {
   authenticated,
@@ -37,19 +47,23 @@ import {
 } from "@executor-js/host-mcp";
 
 import { ApiKeyService } from "../auth/api-keys";
+import { isDefinitiveWorkOSDenial } from "../auth/errors";
 import { CoreSharedServices } from "../auth/workos";
 import {
   bearerChallengeFor,
   mcpOrganizationFromRequest,
   protectedResourceMetadataUrlFor,
   PROTECTED_RESOURCE_METADATA_PATH,
+  toolkitSlugFromRequest,
   McpAuth,
   McpAuthLive,
   McpOrganizationAuth,
   McpOrganizationAuthLive,
+  type AuthorizedMcpOrganization,
   type McpAuthResult,
   type VerifiedToken,
 } from "./auth";
+import type { MovedToV2 } from "./moved-to-v2";
 import { annotateMcpRequest } from "./telemetry";
 import {
   authorizationServerMetadataResponse,
@@ -57,25 +71,73 @@ import {
 } from "./oauth-metadata";
 
 const AUTHORIZATION_SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server";
+const TOOLKIT_PROTECTED_RESOURCE_METADATA_PATH = `${PROTECTED_RESOURCE_METADATA_PATH}/toolkits/:toolkitSlug`;
 
 const NO_ORGANIZATION_MESSAGE = "No organization in session — log in via the web app first";
 
+/** Executor v2's MCP endpoint, the one to connect instead of this server. */
+const V2_MCP_URL = "https://mcp.executor.sh/mcp";
+
+// A token that names no organization, on a URL that names none either. New
+// sign-ups happen on Executor v2, so nearly every such account was created by
+// an MCP client's sign-in here and has no v1 organization at all: the fix is
+// to connect v2's MCP server. The rarer account that joined a v1 organization
+// after signing in holds a token minted before that membership; signing in
+// again gives it one that names the organization.
+const NO_ORGANIZATION_SELECTED_MESSAGE = `Executor has moved. This account has no organization on executor.sh/mcp: connect ${V2_MCP_URL} instead. If you belong to an organization on executor.sh, reconnect this server and sign in again to choose it.`;
+
+// A transient failure during the membership lookup must NOT masquerade as
+// "org revoked". The lookup reads the local mirror, so in steady state its
+// only failure is the database; the one path that still asks WorkOS (an
+// organization the mirror has never seen, resolved for a caller WorkOS
+// confirms as its member) can also fail with a DEFINITIVE 4xx denial (401
+// revoked/invalid API key, 403, 404 deleted org) that the SDK throws as a
+// typed exception. So the classification is:
+//   - lookup SUCCEEDS with `null`            -> genuine absence -> Forbidden
+//   - lookup FAILS with WorkOS 401/403/404   -> definitive denial -> Forbidden
+//       (fail CLOSED: WorkOS answered and said no; retrying cannot help)
+//   - lookup FAILS any other way (database, 429/5xx/timeout/network/no status)
+//       -> transient -> retryable 503, session preserved
+// The status rides on `WorkOSError.status` (threaded from the SDK exception at
+// the service boundary in auth/workos.ts); `isDefinitiveWorkOSDenial` is the
+// single predicate. This mirrors the JWKS/api-key `reason: "system"`
+// classification already used on the verify path.
+const ORGANIZATION_AUTHORIZE_UNAVAILABLE =
+  "Organization authorization temporarily unavailable - please retry";
+
+/**
+ * The principal cloud's auth hands the MCP handler: the shared shape plus the
+ * org's moved-to-v2 mark, which only the cloud handler reads.
+ */
+export type CloudPrincipal = Principal & { readonly movedToV2?: MovedToV2 };
+
 /**
  * Enrich a cloud {@link VerifiedToken} (which carries only accountId +
- * organizationId) into the full {@link Principal} the seam validates. The
- * envelope only uses `accountId` + `organizationId` for ownership; cloud
- * resolves org name/email inside the DO, so the cosmetic identity fields carry
- * empty placeholders. `organizationId` is guaranteed non-null here because the
- * Forbidden branch already rejected the no-org case before Authenticated.
+ * organizationId) into the full {@link Principal} the seam validates.
+ *
+ * The org name and slug come from the record the membership check just
+ * resolved — this is the whole point of `authorize` returning the record rather
+ * than an id. They used to be dropped here (`organizationName: ""`), which left
+ * the session Durable Object to re-read the same row over a fresh database
+ * connection on every cold init. `email` stays a placeholder: the envelope only
+ * uses `accountId` + `organizationId` for ownership, and nothing downstream
+ * reads it.
  */
-const principalFromToken = (token: VerifiedToken, organizationId: string): Principal => ({
+const principalFromToken = (
+  token: VerifiedToken,
+  organization: AuthorizedMcpOrganization,
+): CloudPrincipal => ({
   accountId: token.accountId,
-  organizationId,
-  organizationName: "",
+  organizationId: organization.id,
+  organizationName: organization.name,
+  ...(organization.slug === undefined ? {} : { organizationSlug: organization.slug }),
+  orgRoleModel: "organization",
+  orgRole: organization.memberRole,
   email: "",
   name: null,
   avatarUrl: null,
   roles: [],
+  ...(organization.movedToV2 ? { movedToV2: organization.movedToV2 } : {}),
 });
 
 export const cloudMcpAuthProviderLayer: Layer.Layer<
@@ -94,7 +156,22 @@ export const cloudMcpAuthProviderLayer: Layer.Layer<
         // The bare path is the only one mounted; `prepareMcpOrgScope` rewrites an
         // org-scoped discovery doc onto it and pins the org in the header we read.
         handler: (request) =>
-          Effect.succeed(protectedResourceMetadataResponse(mcpOrganizationFromRequest(request))),
+          Effect.succeed(
+            protectedResourceMetadataResponse(
+              mcpOrganizationFromRequest(request),
+              toolkitSlugFromRequest(request),
+            ),
+          ),
+      },
+      {
+        path: TOOLKIT_PROTECTED_RESOURCE_METADATA_PATH,
+        handler: (request) =>
+          Effect.succeed(
+            protectedResourceMetadataResponse(
+              mcpOrganizationFromRequest(request),
+              toolkitSlugFromRequest(request),
+            ),
+          ),
       },
       {
         path: AUTHORIZATION_SERVER_METADATA_PATH,
@@ -103,7 +180,10 @@ export const cloudMcpAuthProviderLayer: Layer.Layer<
     ];
 
     const resourceMetadataUrl = (request: Request): string =>
-      protectedResourceMetadataUrlFor(mcpOrganizationFromRequest(request));
+      protectedResourceMetadataUrlFor(
+        mcpOrganizationFromRequest(request),
+        toolkitSlugFromRequest(request),
+      );
 
     /**
      * Resolve a verified bearer to a final AuthOutcome by running the live org
@@ -127,40 +207,81 @@ export const cloudMcpAuthProviderLayer: Layer.Layer<
         // slug (`/acme/mcp`, what the install card prints) or a legacy org id
         // (`/org_xxx/mcp`), carried in the header by `prepareMcpOrgScope`; the
         // bare `/mcp` falls back to the token's `org_id`. Either way
-        // `orgAuth.authorize` resolves the selector and re-checks live WorkOS
-        // membership below, so the URL is a selector, not a trust boundary.
+        // `orgAuth.authorize` resolves the selector and re-checks membership
+        // against the local mirror below, so the URL is a selector, not a
+        // trust boundary.
         const organizationSelector = mcpOrganizationFromRequest(request) ?? token.organizationId;
         if (!organizationSelector) {
           yield* annotateMcpRequest(request, { token, parseBody });
-          return forbidden(NO_ORGANIZATION_MESSAGE, -32001);
+          return forbidden(NO_ORGANIZATION_SELECTED_MESSAGE, -32001);
         }
 
-        const organizationId = yield* orgAuth.authorize(token.accountId, organizationSelector).pipe(
-          Effect.catchCause((error) =>
-            Effect.gen(function* () {
-              yield* Effect.annotateCurrentSpan({
-                "mcp.auth.organization_authorize_error": Cause.pretty(error),
-              });
-              return null;
+        // Capture success-vs-failure explicitly instead of collapsing both into
+        // `null`, then classify the failure (see the classification table on
+        // ORGANIZATION_AUTHORIZE_UNAVAILABLE above): a definitive WorkOS 4xx
+        // denial fails CLOSED as Forbidden, anything else is a transient error
+        // that must become a retryable 503 with the session left intact.
+        const authorizeResult = yield* orgAuth
+          .authorize(token.accountId, organizationSelector)
+          .pipe(
+            Effect.result,
+            Effect.withSpan("mcp.auth.authorize_organization", {
+              attributes: {
+                "mcp.auth.organization_selector": organizationSelector,
+              },
             }),
-          ),
-          Effect.withSpan("mcp.auth.authorize_organization", {
-            attributes: { "mcp.auth.organization_selector": organizationSelector },
-          }),
-        );
+          );
 
         yield* annotateMcpRequest(request, { token, parseBody });
 
-        if (!organizationId) return forbidden(NO_ORGANIZATION_MESSAGE, -32001);
-        return authenticated(principalFromToken(token, organizationId));
+        if (Result.isFailure(authorizeResult)) {
+          if (isDefinitiveWorkOSDenial(authorizeResult.failure)) {
+            // WorkOS ANSWERED and said no (revoked key, forbidden, deleted
+            // org). Deterministic denial — same as a successful lookup with no
+            // membership, so the Forbidden/condemn path applies.
+            yield* Effect.annotateCurrentSpan({
+              "mcp.auth.outcome": "denied",
+              "mcp.auth.organization_authorize_error": String(authorizeResult.failure).slice(
+                0,
+                500,
+              ),
+            });
+            return forbidden(NO_ORGANIZATION_MESSAGE, -32001);
+          }
+          yield* Effect.annotateCurrentSpan({
+            "mcp.auth.outcome": "system_error",
+            "mcp.auth.system_error.reason": "organization_authorize",
+            "mcp.auth.organization_authorize_error": String(authorizeResult.failure).slice(0, 500),
+          });
+          return unavailable(ORGANIZATION_AUTHORIZE_UNAVAILABLE);
+        }
+
+        // Positive determination: the lookup succeeded. `null` here means the
+        // caller genuinely holds no active membership (revoked / never a member)
+        // — a real Forbidden, which the handler may act on by condemning the
+        // session.
+        const organization = authorizeResult.success;
+        if (!organization) return forbidden(NO_ORGANIZATION_MESSAGE, -32001);
+        return authenticated(principalFromToken(token, organization));
       });
 
     const toOutcome = (request: Request, result: McpAuthResult): Effect.Effect<AuthOutcome> => {
       if (Predicate.isTagged(result, "Authorized")) {
         return finishAuthorized(request, result.token);
       }
-      return annotateMcpRequest(request, { token: null, parseBody: false }).pipe(
-        Effect.as(unauthorized(bearerChallengeFor(result, mcpOrganizationFromRequest(request)))),
+      return annotateMcpRequest(request, {
+        token: null,
+        parseBody: false,
+      }).pipe(
+        Effect.as(
+          unauthorized(
+            bearerChallengeFor(
+              result,
+              mcpOrganizationFromRequest(request),
+              toolkitSlugFromRequest(request),
+            ),
+          ),
+        ),
       );
     };
 
@@ -174,7 +295,10 @@ export const cloudMcpAuthProviderLayer: Layer.Layer<
         Effect.result,
         Effect.flatMap((result) =>
           Result.isFailure(result)
-            ? annotateMcpRequest(request, { token: null, parseBody: false }).pipe(
+            ? annotateMcpRequest(request, {
+                token: null,
+                parseBody: false,
+              }).pipe(
                 Effect.flatMap(() =>
                   Effect.annotateCurrentSpan({
                     "mcp.auth.outcome": "system_error",

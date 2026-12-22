@@ -49,6 +49,7 @@ import type { PluginsProvider } from "./scoped-executor";
 import { requestScopedMiddleware } from "./request-scoped";
 import {
   McpServingRoutes,
+  McpDiscoveryRoutes,
   McpErrorReporterNoop,
   type McpAuthProvider,
   type McpErrorReporter,
@@ -56,6 +57,7 @@ import {
 } from "@executor-js/host-mcp";
 
 import { composePluginApi } from "../plugin-routes";
+import { makeNpmDistTagsRoute } from "./npm-dist-tags";
 import type { ErrorCapture } from "../observability";
 import {
   EngineDecoratorNoop,
@@ -67,13 +69,19 @@ import {
   type FailureRenderingStrategy,
 } from "./execution-stack-middleware";
 import { makeFixedExecutionMiddleware, FixedExecutionProvider } from "./fixed-execution-middleware";
-import { IdentityProvider, type IdentityFailure, type Principal } from "./identity";
+import {
+  IdentityProvider,
+  type IdentityFailure,
+  type Principal,
+  type ResolvedPrincipal,
+} from "./identity";
 import {
   makeAccountApiLayer,
   makeProtectedApiLayer,
   toApiHandler,
   type ApiHandler,
 } from "./host-foundation";
+import { makeOAuthClientIdMetadataRoute } from "./oauth-client-metadata";
 
 // A fully-resolved route/app Layer with its channels erased. Used at the
 // assembly boundaries (mirrors `toApiHandler`'s loose typing): each host's
@@ -127,8 +135,12 @@ export interface EngineProviders<REngine = never> {
 export interface McpProviders<RMcpAuth = never> {
   /** Resolve a request to an MCP `AuthOutcome` + declare the discovery routes. */
   readonly auth: Layer.Layer<McpAuthProvider, never, RMcpAuth>;
-  /** Owns the entire serving-session lifecycle (in-process Map vs DO). */
-  readonly sessions: Layer.Layer<McpSessionStore>;
+  /**
+   * Owns the entire serving-session lifecycle (in-process Map vs DO). Optional:
+   * a host that serves `/mcp` transport outside this envelope (the Cloudflare
+   * Agent bridge) omits it, and only the discovery routes are mounted.
+   */
+  readonly sessions?: Layer.Layer<McpSessionStore>;
   /** Forward an orchestration defect to the host's capture; default no-op. */
   readonly reporter?: Layer.Layer<McpErrorReporter>;
 }
@@ -411,7 +423,7 @@ export const make = <
   // `Unauthorized | NoOrganization | Unavailable`.
   const authenticate = (
     request: Request,
-  ): Effect.Effect<Principal, IdentityFailure, IdentityProvider> =>
+  ): Effect.Effect<ResolvedPrincipal, IdentityFailure, IdentityProvider> =>
     Effect.flatMap(IdentityProvider.asEffect(), (provider) => provider.authenticate(request));
 
   // The per-request layer combined into the middleware: cloud's `requestScoped`
@@ -562,7 +574,12 @@ export const make = <
   // `provideMerge(boot)` resolves the seams' residual requirements (the
   // long-lived DB handle, the control-plane services); the runtime contract is
   // the same — every route requirement is provided.
-  const routeLayers: AppRouteLayer[] = [apiLive];
+  const routeLayers: AppRouteLayer[] = [
+    makeOAuthClientIdMetadataRoute(config.mountPrefix) as AppRouteLayer,
+    // Un-prefixed `/v1/app/npm/dist-tags` powering the web shell's UpdateCard.
+    makeNpmDistTagsRoute() as AppRouteLayer,
+    apiLive,
+  ];
   if (mcpRouteLive) routeLayers.push(mcpRouteLive);
   for (const route of extensionRoutes) routeLayers.push(route);
 
@@ -605,6 +622,12 @@ const buildMcpRoutes = <RMcpAuth>(
   const mcpAuthLive = (mcp.auth as Layer.Layer<McpAuthProvider, never, IdentityProvider>).pipe(
     Layer.provide(identity),
   );
+  // No session store: the host serves `/mcp` transport elsewhere (the Cloudflare
+  // Agent bridge), so mount only the auth-declared discovery routes. The discovery
+  // handlers are captured from the auth seam at build, so no per-request seams.
+  if (!mcp.sessions) {
+    return McpDiscoveryRoutes.pipe(Layer.provide(mcpAuthLive));
+  }
   const mcpSeams = Layer.mergeAll(mcpAuthLive, mcp.sessions, mcp.reporter ?? McpErrorReporterNoop);
   return McpServingRoutes.pipe(HttpRouter.provideRequest(mcpSeams), Layer.provide(mcpAuthLive));
 };

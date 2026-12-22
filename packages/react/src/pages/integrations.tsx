@@ -1,28 +1,16 @@
-import { Suspense, useCallback, useMemo, useState } from "react";
-import { Link, useNavigate } from "@tanstack/react-router";
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { Suspense, useMemo, type ReactNode } from "react";
+import { Link } from "@tanstack/react-router";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
-import * as Exit from "effect/Exit";
 import { PlusIcon } from "lucide-react";
-import type { Integration, IntegrationDetectionResult } from "@executor-js/sdk/shared";
-import {
-  useIntegrationPlugins,
-  type IntegrationPlugin,
-  type IntegrationPreset,
-} from "@executor-js/sdk/client";
-import { detectIntegration, integrationsOptimisticAtom } from "../api/atoms";
+import type { Integration } from "@executor-js/sdk/shared";
+import { useIntegrationPlugins, type IntegrationPlugin } from "@executor-js/sdk/client";
+import { integrationsOptimisticAtom } from "../api/atoms";
 import { trackEvent } from "../api/analytics";
 import { McpInstallCard } from "../components/mcp-install-card";
+import { WorkspaceAdminHint } from "../components/workspace-admin-hint";
 import { Button } from "../components/button";
-import { Badge } from "../components/badge";
-import { Input } from "../components/input";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "../components/dialog";
+import { PageContainer, PageHeader } from "../components/page";
 import {
   CardStack,
   CardStackContent,
@@ -30,15 +18,22 @@ import {
   CardStackEntryActions,
   CardStackEntryContent,
   CardStackEntryDescription,
-  CardStackEntryMedia,
   CardStackEntryTitle,
+  CardStackHeader,
 } from "../components/card-stack";
 import {
+  IntegrationFavicon,
   integrationInferredUrl,
   integrationPresetIconUrl,
 } from "../components/integration-favicon";
+import { groupIntegrations, type IntegrationFamilyGroup } from "../lib/integration-grouping";
+import { IntegrationHealthSummary } from "../components/integration-health-summary";
 import { IntegrationIconWithAccount } from "../components/integration-icon-with-account";
 import { Skeleton } from "../components/skeleton";
+import { useExecutorDocumentTitle } from "../lib/document-title";
+import { ErrorState } from "../components/error-state";
+import { isAsyncResultLoading } from "../lib/async-result";
+import { useCanCreateWorkspaceConnections } from "../multiplayer/use-admin-nav";
 
 const KIND_TO_PLUGIN_KEY: Record<string, string> = {
   openapi: "openapi",
@@ -47,69 +42,60 @@ const KIND_TO_PLUGIN_KEY: Record<string, string> = {
   googleDiscovery: "google",
 };
 
-const detectionRank: Record<IntegrationDetectionResult["confidence"], number> = {
-  high: 3,
-  medium: 2,
-  low: 1,
-};
-
-const bestDetection = (
-  results: readonly IntegrationDetectionResult[],
-): IntegrationDetectionResult | undefined =>
-  [...results].sort((a, b) => detectionRank[b.confidence] - detectionRank[a.confidence])[0];
-
 // ---------------------------------------------------------------------------
 // Page
 // ---------------------------------------------------------------------------
 
 export function IntegrationsPage() {
+  useExecutorDocumentTitle("Integrations");
   const integrations = useAtomValue(integrationsOptimisticAtom);
-  const [connectOpen, setConnectOpen] = useState(false);
+  const refreshIntegrations = useAtomRefresh(integrationsOptimisticAtom);
+  const canCreate = useCanCreateWorkspaceConnections();
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="mx-auto max-w-4xl px-6 py-10 lg:px-10 lg:py-14">
-        <div className="mb-8 flex items-end justify-between gap-4">
-          <div>
-            <h1 className="font-display text-3xl tracking-tight text-foreground lg:text-4xl">
-              Integrations
-            </h1>
-            <p className="mt-1.5 text-[14px] text-muted-foreground">
-              Tool providers available in this workspace.
-            </p>
-          </div>
-          <Button
-            onClick={() => {
-              setConnectOpen(true);
-              trackEvent("integration_connect_dialog_opened");
-            }}
-            size="sm"
-            className="shrink-0 gap-1.5"
-          >
-            <PlusIcon className="size-4" />
-            Connect
-          </Button>
-        </div>
+    <PageContainer>
+      <PageHeader
+        title="Integrations"
+        description="Tool providers available in this workspace."
+        actions={
+          canCreate ? (
+            <Button asChild size="sm" className="gap-1.5">
+              <Link
+                to="/{-$orgSlug}/integrations/browse"
+                onClick={() => trackEvent("integration_browse_opened", { via: "header" })}
+              >
+                <PlusIcon className="size-4" />
+                Add integration
+              </Link>
+            </Button>
+          ) : (
+            <WorkspaceAdminHint allowed={false}>
+              <Button disabled size="sm">
+                <PlusIcon className="size-4" />
+                Add integration
+              </Button>
+            </WorkspaceAdminHint>
+          )
+        }
+      />
 
-        <div className="mb-8">
-          <McpInstallCard />
-        </div>
+      <div className="mb-8">
+        <McpInstallCard />
+      </div>
 
-        <div className="mb-8 border-t border-border/50" />
+      <div className="mb-8 border-t border-border/50" />
 
-        {AsyncResult.match(integrations, {
+      {isAsyncResultLoading(integrations) ? (
+        <IntegrationsGridSkeleton />
+      ) : (
+        AsyncResult.match(integrations, {
           onInitial: () => <IntegrationsGridSkeleton />,
-          onFailure: () => <p className="text-sm text-destructive">Failed to load integrations</p>,
+          onFailure: () => (
+            <ErrorState message="Failed to load integrations" onRetry={refreshIntegrations} />
+          ),
           onSuccess: ({ value }) => {
             if (value.length === 0) {
-              return (
-                <EmptyIntegrations
-                  onConnect={() => {
-                    setConnectOpen(true);
-                    trackEvent("integration_connect_dialog_opened");
-                  }}
-                />
-              );
+              return <EmptyIntegrations canCreate={canCreate} />;
             }
 
             return (
@@ -118,170 +104,9 @@ export function IntegrationsPage() {
               </div>
             );
           },
-        })}
-      </div>
-
-      <ConnectDialog open={connectOpen} onOpenChange={setConnectOpen} />
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Connect dialog — URL detection + manual plugin chooser + presets
-// ---------------------------------------------------------------------------
-
-// Heuristic: the input either looks like a URL (auto-detect) or a free-text
-// search query (filter the preset list). Anything with a scheme, slash, or
-// host-with-TLD is treated as a URL; everything else is search.
-const looksLikeUrl = (raw: string): boolean => {
-  const v = raw.trim();
-  if (v.length === 0) return false;
-  if (/^[a-z][a-z0-9+\-.]*:\/\//i.test(v)) return true;
-  if (v.includes("/")) return true;
-  if (/^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?$/i.test(v)) return true;
-  return false;
-};
-
-function ConnectDialog(props: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const integrationPlugins = useIntegrationPlugins();
-  const doDetect = useAtomSet(detectIntegration, { mode: "promiseExit" });
-  const navigate = useNavigate();
-
-  const [query, setQuery] = useState("");
-  const [detecting, setDetecting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const isUrl = looksLikeUrl(query);
-  const presetSearch = isUrl ? "" : query;
-
-  const closeAndReset = useCallback(() => {
-    setQuery("");
-    setError(null);
-    setDetecting(false);
-    props.onOpenChange(false);
-  }, [props]);
-
-  const handleDetect = useCallback(async () => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    setDetecting(true);
-    setError(null);
-    // Detection is read-only — it inspects a URL and returns candidates without
-    // mutating the catalog, so it invalidates nothing.
-    const exit = await doDetect({
-      payload: { url: trimmed },
-      reactivityKeys: [],
-    });
-    if (Exit.isFailure(exit)) {
-      trackEvent("integration_detect_submitted", { success: false });
-      setError("Detection failed. Try adding an integration manually.");
-      setDetecting(false);
-      return;
-    }
-    const results = exit.value;
-    if (results.length === 0) {
-      trackEvent("integration_detect_submitted", { success: false });
-      setError("Could not detect an integration type from this URL. Try adding manually.");
-      setDetecting(false);
-      return;
-    }
-    const detected = bestDetection(results);
-    if (!detected) {
-      trackEvent("integration_detect_submitted", { success: false });
-      setError("Could not detect an integration type from this URL. Try adding manually.");
-      setDetecting(false);
-      return;
-    }
-    trackEvent("integration_detect_submitted", {
-      success: true,
-      detected_kind: detected.kind,
-      confidence: detected.confidence,
-    });
-    const pluginKey = KIND_TO_PLUGIN_KEY[detected.kind] ?? detected.kind;
-    if (integrationPlugins.some((p) => p.key === pluginKey)) {
-      trackEvent("integration_add_started", { plugin_key: pluginKey, via: "detect" });
-      closeAndReset();
-      void navigate({
-        to: "/{-$orgSlug}/integrations/add/$pluginKey",
-        params: { pluginKey },
-        search: { url: trimmed, namespace: detected.slug },
-      });
-    } else {
-      setError(`Detected integration type "${detected.kind}" but no plugin is available for it.`);
-      setDetecting(false);
-    }
-  }, [query, doDetect, navigate, integrationPlugins, closeAndReset]);
-
-  return (
-    <Dialog
-      open={props.open}
-      onOpenChange={(open) => {
-        if (!open) closeAndReset();
-        else props.onOpenChange(open);
-      }}
-    >
-      <DialogContent className="sm:max-w-[560px]">
-        <DialogHeader>
-          <DialogTitle>Connect an integration</DialogTitle>
-          <DialogDescription>
-            Search the preset library, or paste a URL to auto-detect.
-          </DialogDescription>
-        </DialogHeader>
-
-        <div className="flex min-w-0 flex-col gap-5">
-          <div className="flex flex-col gap-2">
-            <div className="flex gap-2">
-              <Input
-                type="text"
-                value={query}
-                onChange={(e) => {
-                  setQuery((e.target as HTMLInputElement).value);
-                  setError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && isUrl) void handleDetect();
-                }}
-                placeholder="Search or paste a URL…"
-                disabled={detecting}
-                className="flex-1"
-              />
-              {isUrl && (
-                <Button onClick={() => void handleDetect()} disabled={detecting || !query.trim()}>
-                  {detecting ? "Detecting..." : "Detect"}
-                </Button>
-              )}
-            </div>
-            {error && <p className="text-xs text-destructive">{error}</p>}
-          </div>
-
-          <div className="flex flex-col gap-2">
-            <p className="text-xs font-medium text-foreground/80">Or add manually</p>
-            <div className="flex flex-wrap gap-2">
-              {integrationPlugins.map((p) => (
-                <Link
-                  key={p.key}
-                  to="/{-$orgSlug}/integrations/add/$pluginKey"
-                  params={{ pluginKey: p.key }}
-                  onClick={() => {
-                    trackEvent("integration_add_started", { plugin_key: p.key, via: "manual" });
-                    closeAndReset();
-                  }}
-                  className="rounded-md border border-border px-3 py-1.5 text-xs font-medium transition-colors hover:bg-muted"
-                >
-                  {p.label}
-                </Link>
-              ))}
-            </div>
-          </div>
-
-          <PresetGrid
-            plugins={integrationPlugins}
-            onPick={closeAndReset}
-            searchQuery={presetSearch}
-          />
-        </div>
-      </DialogContent>
-    </Dialog>
+        })
+      )}
+    </PageContainer>
   );
 }
 
@@ -289,7 +114,7 @@ function ConnectDialog(props: { open: boolean; onOpenChange: (open: boolean) => 
 // Empty state
 // ---------------------------------------------------------------------------
 
-function EmptyIntegrations(props: { onConnect: () => void }) {
+function EmptyIntegrations({ canCreate }: { readonly canCreate: boolean }) {
   return (
     <div className="mb-8 flex flex-col items-center justify-center rounded-2xl border border-dashed border-border py-16">
       <div className="mb-4 flex size-12 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
@@ -297,120 +122,28 @@ function EmptyIntegrations(props: { onConnect: () => void }) {
       </div>
       <p className="mb-1 text-[14px] font-medium text-foreground/70">No integrations yet</p>
       <p className="mb-5 text-[13px] text-muted-foreground/60">
-        Connect an integration to start curating tools.
+        {canCreate
+          ? "Connect an integration to start curating tools."
+          : "Ask a workspace admin to add an integration."}
       </p>
-      <Button onClick={props.onConnect} size="sm" className="gap-1.5">
-        <PlusIcon className="size-4" />
-        Connect an integration
-      </Button>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Preset grid (for inside the Connect dialog)
-// ---------------------------------------------------------------------------
-
-type PresetEntry = {
-  preset: IntegrationPreset;
-  pluginKey: string;
-  pluginLabel: string;
-};
-
-function PresetGrid(props: {
-  plugins: readonly IntegrationPlugin[];
-  onPick: () => void;
-  /** Controlled filter query forwarded from the dialog's unified
-   *  search/URL input. Empty string disables filtering. */
-  searchQuery?: string;
-}) {
-  const allPresets = useMemo(() => {
-    const entries: PresetEntry[] = [];
-    for (const plugin of props.plugins) {
-      for (const preset of plugin.presets ?? []) {
-        entries.push({
-          preset,
-          pluginKey: plugin.key,
-          pluginLabel: plugin.label,
-        });
-      }
-    }
-    return entries;
-  }, [props.plugins]);
-
-  const filtered = useMemo(() => {
-    const q = (props.searchQuery ?? "").trim().toLowerCase();
-    if (q.length === 0) return allPresets;
-    return allPresets.filter(({ preset, pluginLabel }) => {
-      const corpus = `${preset.name} ${preset.summary ?? ""} ${pluginLabel}`.toLowerCase();
-      return corpus.includes(q);
-    });
-  }, [allPresets, props.searchQuery]);
-
-  if (allPresets.length === 0) return null;
-
-  return (
-    <div className="flex min-w-0 flex-col gap-2">
-      <p className="text-xs font-medium text-foreground/80">Popular integrations</p>
-      <CardStack className="min-w-0">
-        {/* Fixed height keeps the dialog stable as the user filters; the
-         *  inner area scrolls when the list overflows and shows an empty
-         *  state when no presets match. */}
-        <CardStackContent className="h-64 overflow-y-auto">
-          {filtered.length === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-1 px-4 py-6 text-center">
-              <p className="text-sm text-muted-foreground">No matching presets</p>
-              <p className="text-xs text-muted-foreground/70">
-                Paste a URL above to auto-detect, or pick an integration type manually.
-              </p>
-            </div>
-          ) : (
-            filtered.map(({ preset, pluginKey, pluginLabel }) => {
-              const search: Record<string, string> = { preset: preset.id };
-              if (preset.url) search.url = preset.url;
-              return (
-                <CardStackEntry key={`${pluginKey}-${preset.id}`} asChild>
-                  <Link
-                    to="/{-$orgSlug}/integrations/add/$pluginKey"
-                    params={{ pluginKey }}
-                    search={search}
-                    onClick={() => {
-                      trackEvent("integration_add_started", {
-                        plugin_key: pluginKey,
-                        via: "preset",
-                        preset_id: preset.id,
-                      });
-                      props.onPick();
-                    }}
-                  >
-                    <CardStackEntryMedia>
-                      {preset.icon ? (
-                        <img
-                          src={preset.icon}
-                          alt=""
-                          className="size-5 object-contain"
-                          loading="lazy"
-                        />
-                      ) : (
-                        <svg viewBox="0 0 16 16" className="size-3.5" fill="none">
-                          <circle cx="8" cy="8" r="6" stroke="currentColor" strokeWidth="1.2" />
-                        </svg>
-                      )}
-                    </CardStackEntryMedia>
-                    <CardStackEntryContent>
-                      <CardStackEntryTitle>{preset.name}</CardStackEntryTitle>
-                      <CardStackEntryDescription>{preset.summary}</CardStackEntryDescription>
-                    </CardStackEntryContent>
-                    <CardStackEntryActions>
-                      <Badge variant="secondary">{pluginLabel}</Badge>
-                    </CardStackEntryActions>
-                  </Link>
-                </CardStackEntry>
-              );
-            })
-          )}
-        </CardStackContent>
-      </CardStack>
+      {canCreate ? (
+        <Button asChild size="sm" className="gap-1.5">
+          <Link
+            to="/{-$orgSlug}/integrations/browse"
+            onClick={() => trackEvent("integration_browse_opened", { via: "empty-state" })}
+          >
+            <PlusIcon className="size-4" />
+            Add an integration
+          </Link>
+        </Button>
+      ) : (
+        <WorkspaceAdminHint allowed={false}>
+          <Button disabled size="sm">
+            <PlusIcon className="size-4" />
+            Add an integration
+          </Button>
+        </WorkspaceAdminHint>
+      )}
     </div>
   );
 }
@@ -427,46 +160,101 @@ function IntegrationGrid(props: { integrations: readonly Integration[] }) {
     return out;
   }, [integrationPlugins]);
 
+  const items = useMemo(() => groupIntegrations(props.integrations), [props.integrations]);
+
+  const renderEntry = (integration: Integration) => {
+    const pluginKey = KIND_TO_PLUGIN_KEY[integration.kind] ?? integration.kind;
+    const plugin = pluginByKind.get(pluginKey);
+    const SummaryComponent = plugin?.summary;
+    const slug = String(integration.slug);
+    const name = integration.name || slug;
+    return (
+      <CardStackEntry key={slug} asChild searchText={`${name} ${slug} ${integration.kind}`}>
+        <Link
+          to="/{-$orgSlug}/integrations/$namespace"
+          params={{ namespace: slug }}
+          data-testid={`integration-entry-${slug}`}
+        >
+          <IntegrationIconWithAccount
+            icon={integrationPresetIconUrl(
+              { id: slug, kind: integration.kind, name, url: integration.displayUrl },
+              integrationPlugins,
+            )}
+            integrationId={slug}
+            url={integration.displayUrl ?? integrationInferredUrl({ id: slug, name }) ?? undefined}
+          />
+          <CardStackEntryContent>
+            <CardStackEntryTitle>{name}</CardStackEntryTitle>
+            <CardStackEntryDescription>{slug}</CardStackEntryDescription>
+          </CardStackEntryContent>
+          <CardStackEntryActions>
+            {SummaryComponent && (
+              <Suspense fallback={null}>
+                <SummaryComponent integrationId={slug} />
+              </Suspense>
+            )}
+            <IntegrationHealthSummary integration={integration.slug} />
+          </CardStackEntryActions>
+        </Link>
+      </CardStackEntry>
+    );
+  };
+
+  const rendered: ReactNode[] = [];
+  let flatRun: Integration[] = [];
+  const flushFlat = () => {
+    if (flatRun.length === 0) return;
+    const run = flatRun;
+    flatRun = [];
+    rendered.push(
+      <CardStack key={`flat-${String(run[0]!.slug)}`} searchable>
+        <CardStackContent>{run.map(renderEntry)}</CardStackContent>
+      </CardStack>,
+    );
+  };
+
+  for (const item of items) {
+    if (item.type === "single") {
+      flatRun.push(item.integration);
+      continue;
+    }
+    flushFlat();
+    rendered.push(
+      <IntegrationFamilyGroupCard
+        key={`group-${item.family}`}
+        group={item}
+        plugin={pluginByKind.get("openapi")}
+        renderEntry={renderEntry}
+      />,
+    );
+  }
+  flushFlat();
+
+  return <div className="space-y-3">{rendered}</div>;
+}
+
+function IntegrationFamilyGroupCard(props: {
+  group: IntegrationFamilyGroup;
+  plugin: IntegrationPlugin | undefined;
+  renderEntry: (integration: Integration) => ReactNode;
+}) {
+  const { group, plugin, renderEntry } = props;
+  const headerIcon =
+    plugin?.presets?.find((preset) => preset.family === group.family && preset.icon)?.icon ?? null;
   return (
-    <CardStack searchable>
-      <CardStackContent>
-        {props.integrations.map((integration) => {
-          const pluginKey = KIND_TO_PLUGIN_KEY[integration.kind] ?? integration.kind;
-          const plugin = pluginByKind.get(pluginKey);
-          const SummaryComponent = plugin?.summary;
-          const slug = String(integration.slug);
-          const name = integration.name || slug;
-          return (
-            <CardStackEntry key={slug} asChild searchText={`${name} ${slug} ${integration.kind}`}>
-              <Link to="/{-$orgSlug}/integrations/$namespace" params={{ namespace: slug }}>
-                <IntegrationIconWithAccount
-                  icon={integrationPresetIconUrl(
-                    { id: slug, kind: integration.kind, name, url: integration.displayUrl },
-                    integrationPlugins,
-                  )}
-                  sourceId={slug}
-                  url={
-                    integration.displayUrl ??
-                    integrationInferredUrl({ id: slug, name }) ??
-                    undefined
-                  }
-                />
-                <CardStackEntryContent>
-                  <CardStackEntryTitle>{name}</CardStackEntryTitle>
-                  <CardStackEntryDescription>{slug}</CardStackEntryDescription>
-                </CardStackEntryContent>
-                <CardStackEntryActions>
-                  {SummaryComponent && (
-                    <Suspense fallback={null}>
-                      <SummaryComponent sourceId={slug} />
-                    </Suspense>
-                  )}
-                </CardStackEntryActions>
-              </Link>
-            </CardStackEntry>
-          );
-        })}
-      </CardStackContent>
+    <CardStack collapsible defaultOpen data-testid={`integration-group-${group.family}`}>
+      <CardStackHeader>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="flex size-5 shrink-0 items-center justify-center">
+            <IntegrationFavicon icon={headerIcon} size={16} />
+          </span>
+          <span className="truncate">{group.label}</span>
+          <span className="shrink-0 font-mono text-xs font-normal text-muted-foreground">
+            {group.members.length}
+          </span>
+        </span>
+      </CardStackHeader>
+      <CardStackContent>{group.members.map(renderEntry)}</CardStackContent>
     </CardStack>
   );
 }

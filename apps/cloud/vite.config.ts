@@ -5,6 +5,7 @@ import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import executorVitePlugin from "@executor-js/vite-plugin";
+import { innerRendererPlugin, mcpAppsShellAsset } from "@executor-js/mcp-apps-shell/vite";
 import { unstable_readConfig } from "wrangler";
 
 import { routes } from "./tsr.routes";
@@ -65,6 +66,34 @@ export default defineConfig(({ command, mode }) => {
     delete (publicEnv as Record<string, string | undefined>).VITE_PUBLIC_OTLP_TRACES_URL;
   }
 
+  // Deps vite only discovers once a lazy-loaded React chunk actually renders
+  // (e.g. opening the MCP/OpenAPI "add integration" flow). Discovering them mid-run
+  // forces a re-optimize + full program reload; in workerd (apps/cloud's SSR
+  // worker) each reload stacks a new isolate's heap on top of the last one
+  // without freeing it, so a handful of reloads exhausts the worker's heap
+  // limit and crashes the dev server. Pre-bundling them at boot means vite
+  // never discovers them mid-run, so it never reloads. Keep this list scoped
+  // to deps actually imported by UI code (grep `from "effect/` under
+  // packages/react/src and packages/plugins/*/src/react, plus js-yaml pulled
+  // in via packages/plugins/openapi/src/sdk) rather than including the world.
+  // js-yaml is a transitive dep (via @executor-js/plugin-openapi), not hoisted
+  // into apps/cloud/node_modules under bun's isolated install, so a plain
+  // "js-yaml" specifier fails to resolve here and silently falls out of the
+  // pre-bundle. The "<pkg> > <dep>" syntax resolves it starting from that
+  // package's own node_modules instead.
+  const lateDiscoveredDeps = [
+    // Browser telemetry loads this after the initial route dependency scan.
+    "@opentelemetry/api",
+    "effect/Match",
+    "effect/Predicate",
+    "effect/Exit",
+    "effect/Option",
+    "effect/Cause",
+    "effect/Data",
+    "effect/Schema",
+    "@executor-js/plugin-openapi > js-yaml",
+  ];
+
   return {
     define: Object.fromEntries(
       Object.entries(publicEnv)
@@ -81,9 +110,32 @@ export default defineConfig(({ command, mode }) => {
       },
     },
     resolve: { tsconfigPaths: true },
+    // Client-side pre-bundle. See lateDiscoveredDeps comment above.
+    optimizeDeps: {
+      include: lateDiscoveredDeps,
+    },
+    // SSR/worker-side pre-bundle for the same deps, keyed under the "ssr"
+    // environment name that `cloudflare({ viteEnvironment: { name: "ssr" } })`
+    // below uses. The cloudflare plugin sets its own environments.ssr.optimizeDeps
+    // (entries/exclude for worker externals); vite merges include arrays rather
+    // than replacing them, so this only adds to that, it doesn't fight it.
+    environments: {
+      ssr: {
+        optimizeDeps: {
+          include: lateDiscoveredDeps,
+        },
+      },
+    },
     plugins: [
       devCrashGuard(),
       tailwindcss(),
+      // The artifact page hosts the MCP-Apps shell as a sandboxed iframe over
+      // the MCP-Apps protocol: `mcpAppsShellAsset` emits the built shell
+      // document and hands the page its URL, and `innerRendererPlugin` inlines
+      // the shell's own sandboxed inner frame from
+      // `virtual:executor-inner-renderer`.
+      mcpAppsShellAsset() as Plugin,
+      innerRendererPlugin(),
       executorVitePlugin(),
       cloudflare({ viteEnvironment: { name: "ssr" }, inspectorPort: false }),
       tanstackStart({
@@ -91,6 +143,16 @@ export default defineConfig(({ command, mode }) => {
         // tsr.config.json so `bunx tsr generate` produces the same tree).
         router: {
           virtualRouteConfig: routes,
+        },
+        // SPA mode: the console is 100% authenticated UI (marketing is its own
+        // Astro app, docs are a proxy), so nothing needs per-request React
+        // SSR. The shell is prerendered once at build; document requests still
+        // run the request-middleware chain (doc-gate auth redirects + session
+        // cookie rotation) but serve that static shell, which drops the whole
+        // React app from the worker bundle and takes per-request render cost
+        // to zero.
+        spa: {
+          enabled: true,
         },
       }),
       react(),

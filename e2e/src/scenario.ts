@@ -21,6 +21,7 @@ import { FetchHttpClient, type HttpClient } from "effect/unstable/http";
 import type { Target as TargetShape } from "./target";
 import { resolveTarget } from "../targets/registry";
 import { makeApiSurface } from "./surfaces/api";
+import { makeAutumnSurface } from "./surfaces/autumn";
 import { makeBrowserSurface } from "./surfaces/browser";
 import { makeCliSurface } from "./surfaces/cli";
 import { makeMcpSurface } from "./surfaces/mcp";
@@ -28,6 +29,7 @@ import { makeTelemetrySurface } from "./surfaces/telemetry";
 import { completeOAuthConsent, hasOpenCode, makeOpenCodeHome, warmUp } from "./clients/opencode";
 import {
   Api,
+  Autumn,
   Billing,
   Browser,
   Cli,
@@ -52,6 +54,14 @@ export const slugify = (text: string): string =>
 
 export interface ScenarioOptions {
   readonly timeout?: number;
+  /** When set, the scenario is registered as skipped (vitest `it.skip`) and its
+   *  body never runs. Use ONLY for a scenario blocked on a tracked, out-of-scope
+   *  issue; state the reason here so the skip is self-documenting in the source. */
+  readonly skip?: string;
+  /** When set, the scenario is registered as a Vitest expected failure. The body
+   *  still runs and records artifacts; Vitest keeps CI green only while the
+   *  tracked bug still reproduces. */
+  readonly expectedFailure?: string;
 }
 
 type AllServices =
@@ -62,6 +72,7 @@ type AllServices =
   | Browser
   | Mcp
   | Billing
+  | Autumn
   | OpenCode
   | TtlControl
   | Restart
@@ -100,6 +111,9 @@ const contextFor = (target: TargetShape, dir: string): Context.Context<AllServic
   if (process.env.E2E_MOTEL_URL) {
     context = Context.add(context, Telemetry, makeTelemetrySurface(process.env.E2E_MOTEL_URL));
   }
+  if (process.env.E2E_AUTUMN_URL) {
+    context = Context.add(context, Autumn, makeAutumnSurface(process.env.E2E_AUTUMN_URL));
+  }
   return context;
 };
 
@@ -108,12 +122,20 @@ export const scenario = (
   options: ScenarioOptions,
   body: Effect.Effect<void, unknown, AllServices | HttpClient.HttpClient>,
 ): void => {
+  if (options.skip) {
+    // Blocked on a tracked, out-of-scope issue (see the scenario's `skip`
+    // reason). Registered as skipped so the suite stays green and the gap stays
+    // visible in the test report rather than silently deleted.
+    it.skip(name, () => Effect.void);
+    return;
+  }
   const target = resolveTarget();
   const dir = join(RUNS_DIR, target.name, slugify(name));
   const context = contextFor(target, dir);
   const testFile = captureTestFile();
+  const register = options.expectedFailure ? it.live.fails : it.live;
 
-  it.live(
+  register(
     name,
     (testCtx) =>
       Effect.gen(function* () {

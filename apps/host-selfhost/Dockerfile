@@ -9,27 +9,25 @@
 #     -e EXECUTOR_WEB_BASE_URL=https://your.domain \
 #     -v executor-data:/data executor-selfhost
 
-# Match packageManager and CI so both frozen installs use the same lockfile format.
-FROM oven/bun:1.3.11 AS bun-base
-
-FROM bun-base AS prod-deps
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS prod-deps
 WORKDIR /app
 COPY . .
 RUN bun install --frozen-lockfile --production --ignore-scripts --filter @executor-js/host-selfhost \
-  && bun run apps/host-selfhost/scripts/package-runtime.ts
+  && bun run apps/host-selfhost/scripts/package-runtime.ts \
+  && mkdir -p /runtime-data
 
-FROM bun-base AS build
+FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS build
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 make g++ \
+  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY . .
-# Avoid unrelated native installs (better-sqlite3 needs Node and node-gyp).
-# Build the React bundle normally produced by prepare. The host builds its Vite plugin.
-RUN bun install --frozen-lockfile --ignore-scripts \
-  && bun run --cwd packages/react build
+RUN bun install --frozen-lockfile
 RUN cd apps/host-selfhost && bun run build
 
-FROM gcr.io/distroless/cc-debian12 AS runtime
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
 WORKDIR /app
-LABEL org.opencontainers.image.source="https://github.com/RhysSullivan/executor" \
+LABEL org.opencontainers.image.source="https://github.com/UsefulSoftwareCo/executor" \
       org.opencontainers.image.description="Single-container self-hosted Executor" \
       org.opencontainers.image.licenses="MIT"
 ENV NODE_ENV=production \
@@ -40,8 +38,10 @@ COPY --from=prod-deps /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=prod-deps /app/.selfhost-runtime /app
 COPY --from=build /app/apps/host-selfhost/dist /app/apps/host-selfhost/dist
 WORKDIR /app/apps/host-selfhost
+COPY --from=prod-deps --chown=65532:65532 /runtime-data /data
+USER 65532:65532
 VOLUME ["/data"]
 EXPOSE 4788
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=5 \
-  CMD bun -e "fetch('http://127.0.0.1:4788/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+  CMD ["bun", "-e", "fetch('http://127.0.0.1:4788/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["bun", "run", "dist-server/serve.js"]

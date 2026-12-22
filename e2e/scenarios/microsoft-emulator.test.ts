@@ -5,8 +5,12 @@ import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { composePluginApi } from "@executor-js/api/server";
 import { createEmulator, type Emulator, type IssuedCredential } from "@executor-js/emulate";
-import { MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG } from "@executor-js/plugin-microsoft";
-import { microsoftHttpPlugin } from "@executor-js/plugin-microsoft/api";
+import {
+  MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG,
+  microsoftCatalog,
+  microsoftGraphAdapter,
+} from "@executor-js/plugin-openapi/providers/microsoft";
+import { openApiHttpPlugin } from "@executor-js/plugin-openapi/api";
 import {
   AuthTemplateSlug,
   ConnectionName,
@@ -17,7 +21,9 @@ import {
 import { scenario } from "../src/scenario";
 import { Api, Target } from "../src/services";
 
-const api = composePluginApi([microsoftHttpPlugin()] as const);
+const api = composePluginApi([
+  openApiHttpPlugin({ presets: microsoftCatalog, specFormats: [microsoftGraphAdapter] }),
+] as const);
 
 type OAuthTemplateView = {
   readonly slug: string;
@@ -99,18 +105,26 @@ scenario(
 
       yield* Effect.ensuring(
         Effect.gen(function* () {
-          yield* client.microsoft.addGraph({
+          yield* client.openapi.addSpec({
             payload: {
-              presetIds: ["users"],
-              customScopes: [],
+              spec: { kind: "url", url: emulator.openapiUrl },
               slug: integration,
               name: "Microsoft Graph Emulator",
               baseUrl: emulator.url,
-              specUrl: emulator.openapiUrl,
+              family: "microsoft",
+              authenticationTemplate: [
+                {
+                  slug: MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG,
+                  kind: "oauth2",
+                  authorizationUrl: oauth.authorizationUrl,
+                  tokenUrl: oauth.tokenUrl,
+                  scopes: ["https://graph.microsoft.com/.default"],
+                },
+              ],
             },
           });
 
-          const config = yield* client.microsoft.getConfig({
+          const config = yield* client.openapi.getConfig({
             params: { slug: integration },
           });
           const appOnlyTemplate = config?.authenticationTemplate?.find(
@@ -119,7 +133,7 @@ scenario(
           );
           expect(
             appOnlyTemplate?.kind,
-            "the Microsoft source exposes an app-only OAuth method",
+            "the Microsoft integration exposes an app-only OAuth method",
           ).toBe("oauth2");
           expect(
             appOnlyTemplate?.kind === "oauth2" ? appOnlyTemplate.scopes : [],
@@ -202,7 +216,7 @@ scenario(
             params: { slug: oauthClient },
             payload: { owner: "org" },
           });
-          yield* client.microsoft.removeGraph({ params: { slug: integration } });
+          yield* client.openapi.removeSpec({ params: { slug: integration } });
         }).pipe(Effect.ignore),
       );
     }),

@@ -1,30 +1,58 @@
 import { makeCloudflareApp } from "./app";
-import type { CloudflareEnv } from "./config";
+import {
+  cloudflareAccessConfigErrorMessage,
+  missingCloudflareAccessVars,
+  type CloudflareEnv,
+} from "./config";
+import { mcpResourceFromPath } from "./mcp/resource";
 
-// The MCP session Durable Object class, bound as `MCP_SESSION` in wrangler.jsonc.
-// Must be exported at the Worker entry module scope for the runtime to find it.
-export { McpSessionDO } from "./mcp";
+// The MCP Durable Object classes, bound in wrangler.jsonc. They must be exported
+// at the Worker entry module scope for the runtime to find them.
+export { McpExecutionOwnerDirectoryDO, McpSessionDO } from "./mcp";
 
 // ---------------------------------------------------------------------------
-// The Worker fetch entry. `ExecutorApp.make`'s `toWebHandler()` produces a
-// `(Request) => Promise<Response>` — exactly a Worker handler — so the entry is
-// thin: build the app ONCE per isolate (memoized; the build runs the D1 schema
-// bring-up), then forward every request to its handler. `env` (the D1 binding +
-// Access vars) arrives with the request and is captured at build time.
+// The Worker fetch entry. Most requests go to `ExecutorApp.make`'s Effect web
+// handler. `/mcp` and `/mcp/toolkits/:slug` stay at this edge boundary because
+// `McpAgent.serve()` needs the Cloudflare `ExecutionContext` to pass
+// authenticated session props into the hibernatable Durable Object bridge.
 // ---------------------------------------------------------------------------
 
-let handlerPromise: Promise<(request: Request) => Promise<Response>> | null = null;
+let handlerPromise: Promise<{
+  readonly app: (request: Request) => Promise<Response>;
+  readonly mcp: (request: Request, env: CloudflareEnv, ctx: ExecutionContext) => Promise<Response>;
+}> | null = null;
 
-const resolveHandler = (env: CloudflareEnv): Promise<(request: Request) => Promise<Response>> => {
+const resolveHandler = (env: CloudflareEnv) => {
   if (!handlerPromise) {
-    handlerPromise = makeCloudflareApp(env).then(({ toWebHandler }) => toWebHandler().handler);
+    handlerPromise = makeCloudflareApp(env).then(({ toWebHandler, mcpAgentHandler }) => ({
+      app: toWebHandler().handler,
+      mcp: mcpAgentHandler,
+    }));
   }
   return handlerPromise;
 };
 
+const accessConfigErrorResponse = (missingVars: readonly string[]): Response =>
+  new Response(`${cloudflareAccessConfigErrorMessage(missingVars)}\n`, {
+    status: 503,
+    headers: {
+      "cache-control": "no-store",
+      "content-type": "text/plain; charset=utf-8",
+    },
+  });
+
 export default {
-  fetch: async (request: Request, env: CloudflareEnv): Promise<Response> => {
+  fetch: async (request: Request, env: CloudflareEnv, ctx: ExecutionContext): Promise<Response> => {
+    const missingAccessVars = missingCloudflareAccessVars(env);
+    if (missingAccessVars.length > 0) {
+      return accessConfigErrorResponse(missingAccessVars);
+    }
+
     const serve = await resolveHandler(env);
-    return serve(request);
+    const resource = mcpResourceFromPath(new URL(request.url).pathname);
+    if (resource !== null) {
+      return serve.mcp(request, env, ctx);
+    }
+    return serve.app(request);
   },
 };

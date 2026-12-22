@@ -13,9 +13,21 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+# CI is not a user. Without this, executor's own product telemetry reports to the
+# production PostHog project from every e2e shard: the analytics layer
+# (integration_added, execution_completed, artifact_*) and the
+# integrations-registry fetch, which lands as a `hit` event. Each shard is a
+# fresh container, so it mints a fresh anonymous id and arrives on a fresh
+# runner IP — inflating machine and user counts by roughly an order of
+# magnitude. Both opt-outs are the packages' documented CI/test hooks.
+env:
+  DO_NOT_TRACK: "1"
+  EXECUTOR_DISABLE_ANALYTICS: "1"
+  EXECUTOR_DISABLE_INTEGRATIONS_FETCH: "1"
+
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: write
       contents: write
@@ -42,7 +54,9 @@ jobs:
 
       - name: Update npm for trusted publishing
         run: |
-          npm install -g npm@latest
+          # npm 12.0.0 fails `publish --provenance` with "Cannot find module
+          # 'sigstore'" (npm/cli#9722); 11.x supports trusted publishing and works.
+          npm install -g npm@11
           npm --version
 
       - name: Install dependencies
@@ -52,7 +66,12 @@ jobs:
         id: changesets
         uses: changesets/action@v1
         with:
-          version: bun run changeset:version
+          # @changesets/changelog-github occasionally receives truncated
+          # GitHub GraphQL responses. The script retries only that transient
+          # failure mode. It must be a script file: the action splits this
+          # command itself rather than running it through a shell, so an
+          # inline `bash -c '...'` one-liner gets mangled at the quotes.
+          version: bash scripts/changeset-version-with-retry.sh
           commit: Version Packages
           title: Version Packages
           createGithubReleases: false
@@ -124,14 +143,11 @@ jobs:
           git tag "$RELEASE_TAG"
           git push "$auth_remote" "$RELEASE_TAG"
 
-      - name: Trigger CLI publish
-        if: steps.changesets.outputs.hasChangesets == 'false' && steps.detect_release.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.validate_release.outputs.tag }}
-        run: |
-          gh workflow run publish-executor-package.yml --ref "$RELEASE_TAG" -f tag="$RELEASE_TAG"
+      # Publishing is intentionally tag-driven: pushing the validated v* tag
+      # triggers publish-executor-package.yml. A second workflow_dispatch path
+      # races a duplicate publish for the same release.
 
-      # Desktop build downloads CLI binaries from the release, so it must
-      # run after CLI publish completes. Trigger it from the CLI workflow
-      # or manually via: gh workflow run publish-desktop.yml -f tag=vX.Y.Z
+      # Desktop compiles its own sidecar from the tag's source; it needs only
+      # the tag and the staged draft release, so publish-executor-package.yml
+      # triggers it as soon as those exist. Manual repair:
+      # gh workflow run publish-desktop.yml -f tag=vX.Y.Z

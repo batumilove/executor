@@ -1,9 +1,10 @@
 import { Effect, Match, Option, Schema } from "effect";
 import type { Layer } from "effect";
-import { FetchHttpClient, HttpClient } from "effect/unstable/http";
+import { HttpClient } from "effect/unstable/http";
 
 import {
   authToolFailure,
+  detectInsufficientScope,
   AuthTemplateSlug,
   definePlugin,
   IntegrationAlreadyExistsError,
@@ -14,8 +15,11 @@ import {
   ToolName,
   ToolResult,
   type AuthMethodDescriptor,
+  type HealthCheckCandidate,
+  type HealthCheckResult,
   type IntegrationConfig,
   type IntegrationRecord,
+  type OrgWriteDeniedError,
   type PluginCtx,
   type StorageFailure,
   type ToolAnnotations,
@@ -38,6 +42,7 @@ import {
   type IntrospectionResult,
   type IntrospectionType,
   type IntrospectionField,
+  type IntrospectionInputValue,
   type IntrospectionTypeRef,
 } from "./introspect";
 import { extract } from "./extract";
@@ -46,7 +51,8 @@ import {
   GraphqlIntrospectionError,
   GraphqlInvocationError,
 } from "./errors";
-import { invokeWithLayer } from "./invoke";
+import { effectiveOperationString, invokeWithLayer, type GraphqlInvokeOptions } from "./invoke";
+import { validateOperationString } from "./validate-selection";
 import { graphqlPresets } from "./presets";
 import { makeDefaultGraphqlStore, type GraphqlStore, type StoredOperation } from "./store";
 import {
@@ -80,6 +86,154 @@ const extractGraphqlErrorMessage = (errors: readonly unknown[]): string | undefi
     .find((message) => message !== undefined && message.length > 0);
 
 const GRAPHQL_PLUGIN_ID = "graphql";
+const GRAPHQL_HEALTH_OPERATION = "__schema";
+const GRAPHQL_HEALTH_CHECK = { operation: GRAPHQL_HEALTH_OPERATION };
+const GRAPHQL_HEALTH_CANDIDATE: HealthCheckCandidate = {
+  operation: GRAPHQL_HEALTH_OPERATION,
+  method: "post",
+  requiredArgCount: 0,
+  destructive: false,
+  summary: "Introspect the GraphQL schema",
+};
+const GRAPHQL_INVALID_SCHEMA_DETAIL =
+  "The endpoint responded without a GraphQL introspection schema. Check that the URL points to a GraphQL endpoint and that introspection is enabled.";
+const GRAPHQL_AUTH_DETAIL = "Check the credential and selected authentication method.";
+const GRAPHQL_NETWORK_DETAIL =
+  "The GraphQL endpoint could not be reached. Check the URL and upstream availability, then try again.";
+const GRAPHQL_INVALID_ENDPOINT_DETAIL =
+  "The GraphQL endpoint URL is invalid. Edit the integration configuration, then try again.";
+
+const truncateHealthDetail = (text: string, max = 240): string => {
+  const normalized = text.replaceAll(/\s+/g, " ").trim();
+  if (normalized.length <= max) return normalized;
+  return `${normalized.slice(0, max - 3)}...`;
+};
+
+const appendUpstreamMessage = (detail: string, message?: string): string =>
+  message && message.trim().length > 0
+    ? `${detail} Upstream said: ${truncateHealthDetail(message)}`
+    : detail;
+
+const isAuthMessage = (message: string | undefined): boolean =>
+  message !== undefined &&
+  /authoriz|authenticat|forbidden|permission|credential|api.?key|access denied|access token|invalid token|token expired|logged in|sign in/i.test(
+    message,
+  );
+
+/** Upstream error text can echo the request back (URLs with query params,
+ *  auth headers), so scrub every credential value out of anything that leaves
+ *  as `detail` so a probe can never leak the secret it authenticated with. */
+const scrubCredentialValues = (text: string, values: Record<string, string | null>): string =>
+  Object.values(values)
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .reduce((out, secret) => out.split(secret).join("[redacted]"), text);
+
+const missingCredentialVariables = (
+  method: GraphqlAuthMethod | undefined,
+  values: Record<string, string | null>,
+): readonly string[] => {
+  if (!method || method.kind === "none") return [];
+  const required =
+    method.kind === "oauth2" ? [TOKEN_VARIABLE] : requiredPlacementVariables(method.placements);
+  return required.filter((variable) => {
+    const value = values[variable];
+    return value == null || value.length === 0;
+  });
+};
+
+const healthFromIntrospectionError = (
+  error: GraphqlIntrospectionError,
+  checkedAt: number,
+): HealthCheckResult => {
+  const upstream = error.upstreamMessage;
+  const httpStatus = error.status;
+
+  // Classified first, and never as a credential problem: the endpoint was
+  // rejected before any request went out, so nothing upstream judged the
+  // credential. Sending the operator to re-enter a working secret would be a
+  // dead end — the URL in the integration config is what needs the edit.
+  if (error.reason === "invalid-endpoint") {
+    return {
+      status: "unknown",
+      checkedAt,
+      detail: GRAPHQL_INVALID_ENDPOINT_DETAIL,
+    };
+  }
+
+  if (httpStatus === 401 || httpStatus === 403 || isAuthMessage(upstream)) {
+    const statusDetail =
+      httpStatus === 401 || httpStatus === 403
+        ? `The endpoint rejected the credential with HTTP ${httpStatus}.`
+        : "The endpoint rejected the credential.";
+    return {
+      status: "expired",
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      checkedAt,
+      detail: appendUpstreamMessage(`${statusDetail} ${GRAPHQL_AUTH_DETAIL}`, upstream),
+      // `upstream_status` means "a non-2xx HTTP verdict" — any such status
+      // here claims it (401/403, but also e.g. a 400 whose body names an auth
+      // failure). An auth message inside an HTTP 200 body (the common GraphQL
+      // shape) has no HTTP verdict — omit the reason rather than mislabel it.
+      ...(httpStatus !== undefined && (httpStatus < 200 || httpStatus >= 300)
+        ? { reason: "upstream_status" as const }
+        : {}),
+    };
+  }
+
+  if (
+    error.reason === "invalid-json" ||
+    error.reason === "invalid-shape" ||
+    error.reason === "missing-schema"
+  ) {
+    return {
+      status: "degraded",
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      checkedAt,
+      detail: GRAPHQL_INVALID_SCHEMA_DETAIL,
+      // The response arrived but was unusable — no upstream HTTP verdict.
+      reason: "probe_failed",
+    };
+  }
+
+  if (error.reason === "network") {
+    return {
+      status: "degraded",
+      checkedAt,
+      detail: GRAPHQL_NETWORK_DETAIL,
+      reason: "probe_failed",
+    };
+  }
+
+  if (error.reason === "graphql-errors") {
+    return {
+      status: "degraded",
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      checkedAt,
+      detail: appendUpstreamMessage(
+        "Schema introspection returned GraphQL errors. Check that introspection is enabled and the credential can read the schema.",
+        upstream,
+      ),
+      // GraphQL errors ride an HTTP 200; the response body, not the status,
+      // is what failed the probe.
+      reason: "probe_failed",
+    };
+  }
+
+  return {
+    status: "degraded",
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    checkedAt,
+    ...(httpStatus !== undefined && (httpStatus < 200 || httpStatus >= 300)
+      ? { reason: "upstream_status" as const }
+      : { reason: "probe_failed" as const }),
+    detail: appendUpstreamMessage(
+      httpStatus !== undefined
+        ? `Schema introspection failed with HTTP ${httpStatus}. Check the endpoint and upstream status, then try again.`
+        : "Schema introspection failed. Check the endpoint and credential, then try again.",
+      upstream,
+    ),
+  };
+};
 
 // ---------------------------------------------------------------------------
 // Extension input shapes
@@ -164,7 +318,7 @@ const graphqlAuthToolFailure = (failure: GraphqlAuthRequiredError) =>
   authToolFailure({
     code: failure.code,
     message: failure.message,
-    source: { id: failure.integration, scope: failure.owner },
+    integration: { id: failure.integration, scope: failure.owner },
     credential: {
       kind: failure.credentialKind,
       ...(failure.credentialLabel ? { label: failure.credentialLabel } : {}),
@@ -217,36 +371,59 @@ const unwrapTypeName = (ref: IntrospectionTypeRef): string => {
   return "Unknown";
 };
 
-const buildSelectionSet = (
+// Composite (output) types require a sub-selection; leaves (scalars/enums) must
+// not have one. Anything we cannot resolve in the type map is treated as a leaf
+// (custom scalars live in the map as SCALAR; truly-unknown types are rare).
+const isCompositeType = (
   ref: IntrospectionTypeRef,
   types: ReadonlyMap<string, IntrospectionType>,
-  depth: number,
-  seen: Set<string>,
+): boolean => {
+  const kind = types.get(unwrapTypeName(ref))?.kind;
+  return kind === "OBJECT" || kind === "INTERFACE" || kind === "UNION";
+};
+
+// A field whose argument is non-null without a default cannot be selected by the
+// generator: it has no value to pass and emitting the field without the argument
+// is invalid (e.g. GitLab's `metadata.featureFlags(names:)`). Root-field required
+// arguments are different: those are threaded as operation variables (and
+// surfaced on the tool's input schema) in `buildOperationStringForField`.
+const hasRequiredArgWithoutDefault = (field: IntrospectionField): boolean =>
+  field.args.some(
+    (arg: IntrospectionInputValue) => arg.type.kind === "NON_NULL" && arg.defaultValue == null,
+  );
+
+// Build the DEFAULT selection set for a field's return type: every scalar/enum
+// leaf the generator can select without arguments. It deliberately does NOT
+// recurse into composite fields or guess at nested selections, for two reasons:
+//   - A real schema (GitLab has 4000+ types) makes any recursive auto-expansion
+//     either arbitrary (which N fields? how deep?) or so large the server
+//     rejects it for exceeding its query-complexity budget.
+//   - A bounded-but-arbitrary selection silently freezes a partial view at sync
+//     time. Instead, callers that want nested or list data pass an explicit
+//     `select` (see buildOperationStringForField / invoke), so the choice of
+//     deeper fields is the caller's, not a guess baked into the tool.
+// The result is always valid: selecting only leaves never needs a sub-selection,
+// and a composite type with no selectable leaves falls back to `__typename`.
+const buildDefaultSelectionSet = (
+  ref: IntrospectionTypeRef,
+  types: ReadonlyMap<string, IntrospectionType>,
 ): string => {
-  if (depth > 2) return "";
+  const objectType = types.get(unwrapTypeName(ref));
+  if (!objectType?.fields) return ""; // scalar / enum / unknown: no selection
+  if (objectType.kind === "SCALAR" || objectType.kind === "ENUM") return "";
 
-  const leafName = unwrapTypeName(ref);
-  if (seen.has(leafName)) return "";
+  const leaves = objectType.fields
+    .filter(
+      (f: IntrospectionField) =>
+        !f.name.startsWith("__") &&
+        !hasRequiredArgWithoutDefault(f) &&
+        !isCompositeType(f.type, types),
+    )
+    .map((f: IntrospectionField) => f.name);
 
-  const objectType = types.get(leafName);
-  if (!objectType?.fields) return "";
-
-  const kind = objectType.kind;
-  if (kind === "SCALAR" || kind === "ENUM") return "";
-
-  seen.add(leafName);
-
-  const subFields = objectType.fields
-    .filter((f: IntrospectionField) => !f.name.startsWith("__"))
-    .slice(0, 12)
-    .map((f: IntrospectionField) => {
-      const sub = buildSelectionSet(f.type, types, depth + 1, seen);
-      return sub ? `${f.name} ${sub}` : f.name;
-    });
-
-  seen.delete(leafName);
-
-  return subFields.length > 0 ? `{ ${subFields.join(" ")} }` : "";
+  // A composite type MUST have a non-empty selection; `__typename` is a leaf
+  // that exists on every composite, so it is a safe minimal fallback.
+  return leaves.length > 0 ? `{ ${leaves.join(" ")} }` : "{ __typename }";
 };
 
 // Name every generated operation: some servers reject anonymous operations, and
@@ -255,11 +432,23 @@ const buildSelectionSet = (
 const operationNameForField = (fieldName: string): string =>
   fieldName.charAt(0).toUpperCase() + fieldName.slice(1);
 
+interface BuiltOperation {
+  /** The operation with the default (scalar-leaf) selection. */
+  readonly operationString: string;
+  /** Everything up to (not including) the field's selection set:
+   *  `query Op($a: T) { field(a: $a)`. A caller-supplied `select` is wrapped as
+   *  `{ <select> }` and spliced between this prefix and the suffix at invoke
+   *  time, so the selection can be chosen per call without re-introspecting. */
+  readonly operationPrefix: string;
+  /** Closes the operation: ` }`. */
+  readonly operationSuffix: string;
+}
+
 const buildOperationStringForField = (
   kind: GraphqlOperationKind,
   field: IntrospectionField,
   types: ReadonlyMap<string, IntrospectionType>,
-): string => {
+): BuiltOperation => {
   const opType = kind === "query" ? "query" : "mutation";
   const opName = operationNameForField(field.name);
 
@@ -269,12 +458,16 @@ const buildOperationStringForField = (
   });
 
   const argPasses = field.args.map((arg) => `${arg.name}: $${arg.name}`);
-  const selectionSet = buildSelectionSet(field.type, types, 0, new Set());
+  const defaultSelection = buildDefaultSelectionSet(field.type, types);
 
   const varDefsStr = varDefs.length > 0 ? `(${varDefs.join(", ")})` : "";
   const argPassStr = argPasses.length > 0 ? `(${argPasses.join(", ")})` : "";
 
-  return `${opType} ${opName}${varDefsStr} { ${field.name}${argPassStr}${selectionSet ? ` ${selectionSet}` : ""} }`;
+  const operationPrefix = `${opType} ${opName}${varDefsStr} { ${field.name}${argPassStr}`;
+  const operationSuffix = ` }`;
+  const operationString = `${operationPrefix}${defaultSelection ? ` ${defaultSelection}` : ""}${operationSuffix}`;
+
+  return { operationString, operationPrefix, operationSuffix };
 };
 
 interface PreparedOperation {
@@ -283,6 +476,28 @@ interface PreparedOperation {
   readonly inputSchema: unknown;
   readonly binding: OperationBinding;
 }
+
+// Surface an optional `select` input on every tool so a caller can choose the
+// return fields per call. The default operation selects only scalar leaves; to
+// fetch nested or list data the caller passes a GraphQL selection set here, which
+// is spliced into the operation at invoke time. A real field argument named
+// `select` (rare) is left untouched.
+const withSelectInput = (inputSchema: unknown, returnTypeName: string): unknown => {
+  const base =
+    inputSchema && typeof inputSchema === "object"
+      ? (inputSchema as Record<string, unknown>)
+      : { type: "object", properties: {} };
+  const properties = {
+    ...((base.properties as Record<string, unknown> | undefined) ?? {}),
+  };
+  if (!("select" in properties)) {
+    properties.select = {
+      type: "string",
+      description: `Optional GraphQL selection set for the \`${returnTypeName}\` return type. Overrides the default, which selects only scalar fields. Provide the fields to return, with sub-selections for nested objects and arguments where required, e.g. "id name items { id title }". Omit for the default.`,
+    };
+  }
+  return { ...base, type: "object", properties };
+};
 
 const prepareOperations = (
   fields: readonly ExtractedField[],
@@ -320,21 +535,31 @@ const prepareOperations = (
 
     const key = `${extracted.kind}.${extracted.fieldName}`;
     const entry = fieldMap.get(key);
-    const operationString = entry
+    const built = entry
       ? buildOperationStringForField(entry.kind, entry.field, typeMap)
-      : `${extracted.kind} ${operationNameForField(extracted.fieldName)} { ${extracted.fieldName} }`;
+      : {
+          operationString: `${extracted.kind} ${operationNameForField(extracted.fieldName)} { ${extracted.fieldName} }`,
+          operationPrefix: undefined,
+          operationSuffix: undefined,
+        };
 
     const binding = OperationBinding.make({
       kind: extracted.kind,
       fieldName: extracted.fieldName,
-      operationString,
+      operationString: built.operationString,
       variableNames: extracted.arguments.map((a) => a.name),
+      ...(built.operationPrefix !== undefined && built.operationSuffix !== undefined
+        ? { operationPrefix: built.operationPrefix, operationSuffix: built.operationSuffix }
+        : {}),
     });
 
     return {
       toolName,
       description,
-      inputSchema: Option.getOrUndefined(extracted.inputSchema),
+      inputSchema: withSelectInput(
+        Option.getOrUndefined(extracted.inputSchema),
+        extracted.returnTypeName,
+      ),
       binding,
     };
   });
@@ -452,6 +677,98 @@ const introspectForConnection = (
   ).pipe(Effect.provide(httpClientLayer));
 };
 
+const checkGraphqlHealth = (input: {
+  readonly integration: IntegrationRecord;
+  readonly credential: {
+    readonly template: AuthTemplateSlug;
+    readonly values: Record<string, string | null>;
+  };
+  readonly spec?: { readonly operation: string };
+  readonly httpClientLayer: Layer.Layer<HttpClient.HttpClient>;
+}): Effect.Effect<HealthCheckResult, never> =>
+  Effect.gen(function* () {
+    const checkedAt = Date.now();
+    const decoded = yield* decodeGraphqlIntegrationConfig(input.integration.config).pipe(
+      Effect.option,
+    );
+    if (Option.isNone(decoded)) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: "The GraphQL integration configuration is invalid. Edit it, then try again.",
+      } satisfies HealthCheckResult;
+    }
+
+    const config = decoded.value;
+    const operation =
+      input.spec?.operation ??
+      (config.introspectionHash === undefined ? GRAPHQL_HEALTH_OPERATION : undefined);
+    if (operation === undefined) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: "No live schema health check is configured.",
+      } satisfies HealthCheckResult;
+    }
+    if (operation !== GRAPHQL_HEALTH_OPERATION) {
+      return {
+        status: "unknown",
+        checkedAt,
+        detail: `GraphQL health check operation "${operation}" is not supported. Use ${GRAPHQL_HEALTH_OPERATION}.`,
+      } satisfies HealthCheckResult;
+    }
+
+    const method = config.authenticationTemplate.find(
+      (candidate: GraphqlAuthMethod) => candidate.slug === String(input.credential.template),
+    );
+    const missing = missingCredentialVariables(method, input.credential.values);
+    if (missing.length > 0) {
+      return {
+        status: "expired",
+        checkedAt,
+        detail: `Enter a credential value for ${missing.join(", ")}, then try again.`,
+        reason: "credential_missing",
+      } satisfies HealthCheckResult;
+    }
+
+    const auth = introspectHeadersForConnection(
+      config,
+      input.credential.values,
+      input.credential.template,
+    );
+    const result = yield* introspect(
+      config.endpoint,
+      Object.keys(auth.headers).length > 0 ? auth.headers : undefined,
+      Object.keys(auth.queryParams).length > 0 ? auth.queryParams : undefined,
+    ).pipe(
+      Effect.provide(input.httpClientLayer),
+      Effect.map((introspection) => ({ ok: true as const, introspection })),
+      Effect.catchTag("GraphqlIntrospectionError", (error) =>
+        Effect.succeed({ ok: false as const, error }),
+      ),
+    );
+
+    if (!result.ok) {
+      const verdict = healthFromIntrospectionError(result.error, checkedAt);
+      return verdict.detail === undefined
+        ? verdict
+        : { ...verdict, detail: scrubCredentialValues(verdict.detail, input.credential.values) };
+    }
+
+    // No `identity`: the schema's root type name ("Query" almost everywhere)
+    // identifies nothing, and the accounts UI would show it as the account
+    // label. Introspection proves reachability, not who the credential is.
+    const queryType = result.introspection.__schema.queryType?.name;
+    return {
+      status: "healthy",
+      httpStatus: 200,
+      checkedAt,
+      ...(queryType != null
+        ? { responseSample: [{ path: "__schema.queryType.name", value: queryType }] }
+        : {}),
+    } satisfies HealthCheckResult;
+  });
+
 /** Introspect an integration's endpoint (with this connection's credential),
  *  prepare its operations, persist the bindings, and return them. Invoked from
  *  `invokeTool` on a cache miss — i.e. when an integration was registered
@@ -526,7 +843,9 @@ export const describeGraphqlAuthMethods = (
 ): readonly AuthMethodDescriptor[] => {
   const config = Option.getOrUndefined(decodeGraphqlIntegrationConfigOption(record.config));
   if (!config) return [];
-  return config.authenticationTemplate.map((method: GraphqlAuthMethod): AuthMethodDescriptor => {
+  const templates = config.authenticationTemplate;
+  if (templates.length === 0) return [describeNoneAuthMethod("none")];
+  return templates.map((method: GraphqlAuthMethod): AuthMethodDescriptor => {
     if (method.kind === "apikey") return describeApiKeyAuthMethod(method);
     if (method.kind === "oauth2") {
       return {
@@ -568,7 +887,7 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
         : [],
     });
 
-  /** Register the integration in the catalog. Registering a source is a
+  /** Register the integration in the catalog. Registering an integration is a
    *  catalog statement ("we use this GraphQL endpoint now") and MUST NOT make a
    *  network call or require auth — exactly like MCP defers discovery. Live
    *  introspection (and the operation bindings it yields) is deferred to
@@ -591,6 +910,7 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
         return yield* new IntegrationAlreadyExistsError({ slug });
       }
 
+      yield* ctx.core.integrations.authorizeWrite();
       return yield* addIntegrationTransaction(input, slug);
     });
 
@@ -604,13 +924,16 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
       // using that connection's credential.
       if (input.introspectionJson === undefined) {
         yield* ctx.transaction(
-          ctx.core.integrations.register({
-            slug,
-            name: baseConfig.name,
-            description: input.description?.trim() || baseConfig.name,
-            config: baseConfig,
-            canRemove: true,
-            canRefresh: true,
+          Effect.gen(function* () {
+            yield* ctx.core.integrations.register({
+              slug,
+              name: baseConfig.name,
+              description: input.description?.trim() || baseConfig.name,
+              config: baseConfig,
+              canRemove: true,
+              canRefresh: true,
+            });
+            yield* ctx.core.integrations.setHealthCheck(slug, GRAPHQL_HEALTH_CHECK);
           }),
         );
         return { slug: String(slug), name: baseConfig.name, toolCount: 0 };
@@ -635,6 +958,7 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
         introspectionHash,
       });
 
+      yield* ctx.core.integrations.authorizeWrite();
       yield* ctx.storage.putIntrospection(introspectionHash, snapshotJson);
 
       yield* ctx.transaction(
@@ -699,10 +1023,18 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
           : current.authenticationTemplate,
       });
 
-      yield* ctx.core.integrations.update(IntegrationSlug.make(slug), {
-        description: next.name,
-        config: next,
-      });
+      const integration = IntegrationSlug.make(slug);
+      yield* ctx.transaction(
+        Effect.gen(function* () {
+          yield* ctx.core.integrations.update(integration, {
+            description: next.name,
+            config: next,
+          });
+          if (next.introspectionHash === undefined) {
+            yield* ctx.core.integrations.setHealthCheck(integration, GRAPHQL_HEALTH_CHECK);
+          }
+        }),
+      );
     });
 
   /** Read the integration's decoded config (or `null` when absent / malformed).
@@ -724,7 +1056,7 @@ const makeGraphqlExtension = (ctx: PluginCtx<GraphqlStore>) => {
   const configureAuthMethods = (
     slug: string,
     input: GraphqlConfigureAuthInput,
-  ): Effect.Effect<readonly GraphqlAuthMethod[], StorageFailure> =>
+  ): Effect.Effect<readonly GraphqlAuthMethod[], OrgWriteDeniedError | StorageFailure> =>
     ctx.transaction(
       Effect.gen(function* () {
         const record = yield* ctx.core.integrations.get(IntegrationSlug.make(slug));
@@ -797,6 +1129,7 @@ export type GraphqlPluginExtension = ReturnType<typeof makeGraphqlExtension>;
 
 export interface GraphqlPluginOptions {
   readonly httpClientLayer?: Layer.Layer<HttpClient.HttpClient>;
+  readonly invokeOptions?: GraphqlInvokeOptions;
 }
 
 export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
@@ -825,8 +1158,23 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
 
     describeAuthMethods: describeGraphqlAuthMethods,
     describeIntegrationDisplay: describeGraphqlIntegrationDisplay,
+    listHealthCheckCandidates: ({ integration }) => {
+      const config = Option.getOrUndefined(
+        decodeGraphqlIntegrationConfigOption(integration.config),
+      );
+      return Effect.succeed(
+        config && config.introspectionHash === undefined ? [GRAPHQL_HEALTH_CANDIDATE] : [],
+      );
+    },
+    checkHealth: (input) =>
+      checkGraphqlHealth({
+        integration: input.integration,
+        credential: input.credential,
+        spec: input.spec,
+        httpClientLayer: options?.httpClientLayer ?? input.ctx.httpClientLayer,
+      }),
 
-    staticSources: (self: GraphqlPluginExtension) => [
+    staticIntegrations: (self: GraphqlPluginExtension) => [
       {
         id: "graphql",
         kind: "executor",
@@ -893,17 +1241,26 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
       template,
       storage,
       getValues,
+      httpClientLayer,
     }: {
       readonly config: IntegrationConfig;
       readonly template: AuthTemplateSlug | null;
       readonly storage: GraphqlStore;
       readonly getValues: () => Effect.Effect<Record<string, string | null>, unknown>;
+      readonly httpClientLayer: Layer.Layer<HttpClient.HttpClient>;
     }) =>
       Effect.gen(function* () {
+        const incomplete = (reason: string) => ({
+          tools: [] as readonly ToolDef[],
+          incomplete: true,
+          incompleteReason: reason,
+        });
         const decoded = yield* decodeGraphqlIntegrationConfig(config).pipe(Effect.option);
         if (Option.isNone(decoded)) return { tools: [] };
         const graphqlConfig = decoded.value;
-        const introspectionJson = yield* loadIntrospectionJson(storage, graphqlConfig);
+        const introspectionJson = yield* loadIntrospectionJson(storage, graphqlConfig).pipe(
+          Effect.catch(() => Effect.succeed(null)),
+        );
         // Live introspection (no stored snapshot) needs the connection's
         // credential inputs for auth-required endpoints; resolve them lazily.
         const values =
@@ -912,22 +1269,46 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
                 Effect.catch(() => Effect.succeed({} as Record<string, string | null>)),
               )
             : ({} as Record<string, string | null>);
-        const introspection = yield* introspectForConnection(
+        const introspectionResult = yield* introspectForConnection(
           graphqlConfig,
           introspectionJson,
           values,
           template,
-          options?.httpClientLayer ?? httpClientLayerFallback,
-        ).pipe(Effect.option);
-        if (Option.isNone(introspection)) return { tools: [] };
-        const extracted = yield* extract(introspection.value).pipe(Effect.option);
-        if (Option.isNone(extracted)) return { tools: [] };
-        const prepared = prepareOperations(extracted.value.result.fields, introspection.value);
+          options?.httpClientLayer ?? httpClientLayer,
+        ).pipe(
+          Effect.map((introspection) => ({ ok: true as const, introspection })),
+          Effect.catchTag("GraphqlIntrospectionError", (error) =>
+            Effect.succeed({ ok: false as const, error }),
+          ),
+        );
+        if (!introspectionResult.ok) {
+          // One classifier for introspection failures: the persisted sync
+          // verdict carries the same actionable text as a live health probe,
+          // scrubbed of the credential it authenticated with.
+          const verdict = healthFromIntrospectionError(introspectionResult.error, Date.now());
+          return incomplete(
+            scrubCredentialValues(verdict.detail ?? introspectionResult.error.message, values),
+          );
+        }
+        const introspection = introspectionResult.introspection;
+        const extracted = yield* extract(introspection).pipe(Effect.option);
+        if (Option.isNone(extracted)) {
+          return incomplete("GraphQL introspection result could not be converted to tools.");
+        }
+        const prepared = prepareOperations(extracted.value.result.fields, introspection);
         return {
           tools: buildToolDefs(prepared),
           definitions: extracted.value.definitions,
         };
-      }).pipe(Effect.catch(() => Effect.succeed({ tools: [] as readonly ToolDef[] }))),
+      }).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            tools: [] as readonly ToolDef[],
+            incomplete: true,
+            incompleteReason: "GraphQL tool catalog could not be resolved.",
+          }),
+        ),
+      ),
 
     // -----------------------------------------------------------------------
     // Invoke one of a connection's tools. Look up the operation by integration
@@ -972,6 +1353,27 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
           });
         }
 
+        // Parse-check a caller-supplied `select` locally, before any network
+        // call: reject a malformed selection (and any attempt to break out of the
+        // field's selection set) with a precise error instead of a confusing
+        // server response. Field- and argument-level validity is left to the
+        // server, which returns verbatim errors.
+        const selectArg = (args as Record<string, unknown> | undefined)?.select;
+        if (typeof selectArg === "string" && selectArg.trim().length > 0) {
+          const operationString = effectiveOperationString(
+            op.binding,
+            (args ?? {}) as Record<string, unknown>,
+          );
+          const selectionErrors = validateOperationString(operationString);
+          if (selectionErrors.length > 0) {
+            return ToolResult.fail({
+              code: "graphql_invalid_selection",
+              message: selectionErrors[0]!,
+              details: { errors: selectionErrors },
+            });
+          }
+        }
+
         const headers: Record<string, string> = { ...(config.headers ?? {}) };
         const queryParams: Record<string, string> = {
           ...(config.queryParams ?? {}),
@@ -988,7 +1390,14 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
             method.kind === "oauth2"
               ? [TOKEN_VARIABLE]
               : requiredPlacementVariables(method.placements)
-          ).filter((variable) => credential.values[variable] == null);
+          )
+            // An empty value is as unusable as an absent one, and forwarding it
+            // sends an empty credential upstream — the 401 that follows names the
+            // wrong problem. Matches the OpenAPI backing's check.
+            .filter((variable) => {
+              const value = credential.values[variable];
+              return value == null || value === "";
+            });
           if (missing.length > 0) {
             return yield* new GraphqlAuthRequiredError({
               code:
@@ -1017,8 +1426,49 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
           headers,
           queryParams,
           httpClientLayer,
+          options?.invokeOptions,
         );
 
+        // An HTTP auth wall is classified BEFORE the GraphQL-errors branch: a
+        // 401/403 body is usually not GraphQL-shaped at all (an auth
+        // gateway's OAuth error object), and even when it is, the transport
+        // status is the authoritative signal — labelling it graphql_errors
+        // would hide the credential problem from the agent entirely.
+        if (result.status === 401 || result.status === 403) {
+          // A scope-insufficient 403 is not fixable by re-authenticating
+          // the same grant; give it its own code so the agent stops looping
+          // through identical consent flows. Detection reads the RAW body and
+          // response headers (RFC 6750 WWW-Authenticate challenge), not the
+          // GraphQL projection.
+          const insufficientScope =
+            result.status === 403
+              ? detectInsufficientScope({ body: result.body, headers: result.headers })
+              : null;
+          if (insufficientScope) {
+            return authToolFailure({
+              code: "oauth_scope_insufficient",
+              status: result.status,
+              message: `The connection for GraphQL integration "${integration}" is authorized, but its grant does not cover the scope this operation requires. Re-authenticating with the same grant will return the same error; reconnect with broader access.`,
+              integration: { id: integration, scope: credential.owner },
+              credential: { kind: "oauth", label: "Upstream authorization" },
+              upstream: {
+                status: result.status,
+                details: { body: result.body },
+              },
+            });
+          }
+          return authToolFailure({
+            code: "connection_rejected",
+            status: result.status,
+            message: `Upstream rejected credentials for GraphQL integration "${integration}" with HTTP ${result.status}. Re-authenticate or update the connection before retrying this tool.`,
+            integration: { id: integration, scope: credential.owner },
+            credential: { kind: "upstream", label: "Upstream authorization" },
+            upstream: {
+              status: result.status,
+              details: { body: result.body },
+            },
+          });
+        }
         const errors = decodeGraphqlErrors(result.errors);
         if (errors !== undefined && errors.length > 0) {
           const firstMessage = extractGraphqlErrorMessage(errors);
@@ -1029,22 +1479,6 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
           });
         }
         if (result.status < 200 || result.status >= 300) {
-          if (result.status === 401 || result.status === 403) {
-            return authToolFailure({
-              code: "connection_rejected",
-              status: result.status,
-              message: `Upstream rejected credentials for GraphQL integration "${integration}" with HTTP ${result.status}. Re-authenticate or update the connection before retrying this tool.`,
-              source: { id: integration, scope: credential.owner },
-              credential: { kind: "upstream", label: "Upstream authorization" },
-              upstream: {
-                status: result.status,
-                details: {
-                  data: result.data,
-                  errors: result.errors,
-                },
-              },
-            });
-          }
           return ToolResult.fail({
             code: "graphql_http_error",
             status: result.status,
@@ -1058,9 +1492,19 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
         }
         return ToolResult.ok(result.data);
       }).pipe(
-        Effect.catchTag("GraphqlAuthRequiredError", (error) =>
-          Effect.succeed(graphqlAuthToolFailure(error)),
-        ),
+        Effect.catchTags({
+          GraphqlAuthRequiredError: (error) => Effect.succeed(graphqlAuthToolFailure(error)),
+          GraphqlInvocationError: (error) =>
+            error.reason === "invocation_timeout"
+              ? Effect.succeed(
+                  graphqlToolFailure(
+                    "graphql_request_timeout",
+                    error.message,
+                    error.timeoutMs === undefined ? undefined : { timeoutMs: error.timeoutMs },
+                  ),
+                )
+              : Effect.fail(error),
+        }),
       ),
 
     // Per-connection cleanup. Operation bindings are catalog-level (shared
@@ -1117,9 +1561,3 @@ export const graphqlPlugin = definePlugin((options?: GraphqlPluginOptions) => {
   // HTTP transport (routes/handlers/extensionService) is layered on by the
   // api-aware factory in `@executor-js/plugin-graphql/api`.
 });
-
-// The fallback HTTP layer for `resolveTools`. The hook input carries no `ctx`,
-// so when no explicit layer is passed to the plugin we use the same default the
-// executor wires into `ctx.httpClientLayer` (`FetchHttpClient.layer`). Hosts/
-// tests that need a custom transport pass `options.httpClientLayer`.
-const httpClientLayerFallback: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer;

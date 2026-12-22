@@ -25,15 +25,23 @@ import { Effect } from "effect";
 import { AccountHttpApi } from "@executor-js/api";
 import { composePluginApi } from "@executor-js/api/server";
 import { connectEmulator, type EmulatorClient, type IssuedCredential } from "@executor-js/emulate";
-import { MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG } from "@executor-js/plugin-microsoft";
-import { microsoftHttpPlugin } from "@executor-js/plugin-microsoft/api";
+import {
+  MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG,
+  microsoftCatalog,
+  microsoftGraphAdapter,
+} from "@executor-js/plugin-openapi/providers/microsoft";
+import { openApiHttpPlugin } from "@executor-js/plugin-openapi/api";
 import { ConnectionName, IntegrationSlug, OAuthClientSlug } from "@executor-js/sdk/shared";
 
+import { createEmulatorInstance } from "../src/emulator-instance";
 import { scenario } from "../src/scenario";
 import { Api, Browser, Mcp, Target } from "../src/services";
 import type { McpSession } from "../src/surfaces/mcp";
+import { visit } from "../src/surfaces/browser";
 
-const microsoftApi = composePluginApi([microsoftHttpPlugin()] as const);
+const microsoftApi = composePluginApi([
+  openApiHttpPlugin({ presets: microsoftCatalog, specFormats: [microsoftGraphAdapter] }),
+] as const);
 
 const unique = (prefix: string) => `${prefix}_${randomBytes(4).toString("hex")}`;
 
@@ -246,8 +254,6 @@ scenario(
 //    browser; the agent connects.
 // ---------------------------------------------------------------------------
 
-const EMULATOR_BASE = "https://microsoft.emulators.dev";
-
 const handoffForBrowserCode = (input: {
   readonly integration: string;
   readonly slug: string;
@@ -330,11 +336,11 @@ scenario(
     const connection = "machine";
     const template = MICROSOFT_CLIENT_CREDENTIALS_AUTH_TEMPLATE_SLUG;
 
-    // The hosted emulator mints a real-shaped client-credentials app and records
-    // every token exchange — the ledger is shared, so key everything off the
-    // unique minted clientId.
+    // A per-run hosted emulator instance mints a real-shaped client-credentials
+    // app and records every token exchange in its own isolated ledger.
+    const emulatorBase = yield* createEmulatorInstance("microsoft", "oauth-handoff");
     const emulator: EmulatorClient = yield* Effect.promise(() =>
-      connectEmulator({ baseUrl: EMULATOR_BASE, service: "microsoft" }),
+      connectEmulator({ baseUrl: emulatorBase, service: "microsoft" }),
     );
     const minted = yield* Effect.promise(() =>
       emulator.credentials.mint({ type: "oauth-client-credentials", name: "Executor E2E Graph" }),
@@ -345,14 +351,22 @@ scenario(
       Effect.gen(function* () {
         // Register the Microsoft Graph integration so the console has an OAuth
         // method to register a client against.
-        yield* client.microsoft.addGraph({
+        yield* client.openapi.addSpec({
           payload: {
-            presetIds: ["users"],
-            customScopes: [],
+            spec: { kind: "url", url: emulator.openapiUrl },
             slug: integration,
             name: "Microsoft Graph Emulator",
             baseUrl: emulator.baseUrl,
-            specUrl: emulator.openapiUrl,
+            family: "microsoft",
+            authenticationTemplate: [
+              {
+                slug: template,
+                kind: "oauth2",
+                authorizationUrl: oauth.authorizationUrl,
+                tokenUrl: oauth.tokenUrl,
+                scopes: ["https://graph.microsoft.com/.default"],
+              },
+            ],
           },
         });
 
@@ -387,7 +401,7 @@ scenario(
         //    pre-filled from the handoff. They type ONLY the secret.
         yield* browser.session(identity, async ({ page, step }) => {
           await step("Open the agent's handoff URL", async () => {
-            await page.goto(handoffUrl, { waitUntil: "networkidle" });
+            await visit(page, handoffUrl);
           });
 
           await step("The Register-OAuth-app form auto-opens, pre-filled", async () => {
@@ -411,7 +425,7 @@ scenario(
           });
 
           await step("Register the app", async () => {
-            await page.getByRole("button", { name: "Register app" }).click();
+            await page.getByRole("button", { name: "Register app", exact: true }).click();
             // onCreated returns to the Add-connection view — the register form closes.
             await page
               .getByRole("heading", { name: "Register OAuth app" })
@@ -471,7 +485,7 @@ scenario(
             payload: { owner: "org" },
           })
           .pipe(Effect.ignore);
-        yield* client.microsoft.removeGraph({ params: { slug: integration } }).pipe(Effect.ignore);
+        yield* client.openapi.removeSpec({ params: { slug: integration } }).pipe(Effect.ignore);
       }).pipe(Effect.ignore),
     );
   }),
