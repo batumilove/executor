@@ -1,5 +1,6 @@
 """Promotion fixture. Only system boundaries are simulated."""
 
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ def simulate(name):
 if __name__ == "__main__":
     from tempfile import TemporaryDirectory
 
+    os.environ.pop(a.LABEL, None)
     with TemporaryDirectory() as tmp, patch.object(a.subprocess, "run") as audit:
         a.POLICY = Path(tmp) / "policy"
         a.running = lambda: a.binary("93", "")

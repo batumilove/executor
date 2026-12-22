@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 source = Path(__file__).with_name("upgrade").read_text()
+clean_env = os.environ.copy()
+clean_env.pop("EXECUTOR_CANDIDATE_LABEL", None)
 for case in (
     "auto",
     "busy",
@@ -22,6 +24,7 @@ for case in (
     "rollback",
     "success",
     "labelled",
+    "labelled-running",
     "labelled-busy",
     "labelled-interim",
     "cooling",
@@ -123,7 +126,12 @@ systemctl() { if [[ $1 != show ]]; then echo "$*" >>calls; fi; if [[ $1 == show 
 flock() { true; }
 df() { echo 100000000; }
 sha256sum() { shasum -a 256 "$@"; }
-readlink() { if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"; elif [[ -f calls ]] && grep -q 'start executor-v2' calls; then echo "$bin"; else echo old; fi; }
+readlink() {
+    if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"
+    elif [[ $CASE == labelled-running ]] || { [[ -f calls ]] && grep -q 'start executor-v2' calls; }; then echo "$bin"
+    else echo old
+    fi
+}
 curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; return 1; fi; echo pair-fallback; }
 """
         body = body.replace(
@@ -155,7 +163,7 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             cwd=d,
             capture_output=True,
             text=True,
-            env=dict(os.environ, EXECUTOR_CANDIDATE_LABEL="preview") if case.startswith("labelled") else None,
+            env=dict(clean_env, EXECUTOR_CANDIDATE_LABEL="preview") if case.startswith("labelled") else clean_env,
         )
         ok = case in ("success", "critical", "auto", "labelled")
         assert result.returncode == (
@@ -181,6 +189,9 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 assert (root / "root/calls").read_text().count("stop executor-v2") == 1
             elif case not in ("rollback", "lost"):
                 assert not (root / "root/calls").exists()
+                if case == "labelled-running":
+                    assert not list((root / "root").glob("executor-release-*"))
+                    assert not policy.exists()
             else:
                 assert "Rolled back" in result.stderr, result
         if ok:
