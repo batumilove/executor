@@ -160,11 +160,10 @@ The same restraint applies to copy: it is part of the design (see Voice and cont
 
 The CSS is the runtime source of truth; this file is its serialization. Keep them in sync.
 
-**Fonts** are loaded from Google Fonts where each surface boots: `apps/marketing/src/layouts/Layout.astro`,
-`apps/cloud/src/routes/__root.tsx`, `apps/host-selfhost/web/index.html`,
-`apps/host-cloudflare/web/index.html` (Geist + Geist Mono), and `apps/docs/style.css` (Geist Mono,
-for the wordmark). The desktop renderer self-loads nothing and inherits the stacks from the app
-CSS. Stacks: `--font-sans: "Geist", ui-sans-serif, system-ui, sans-serif`;
+**Fonts** for the console are vendored in `packages/react/src/styles/fonts`.
+The shared `globals.css` declares Geist and Geist Mono for every console host.
+Marketing loads both families from Google Fonts in `apps/marketing/src/layouts/Layout.astro`.
+The docs load Geist Mono for the wordmark in `apps/docs/style.css`. Stacks: `--font-sans: "Geist", ui-sans-serif, system-ui, sans-serif`;
 `--font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace`. `--font-display` and the
 marketing `--font-serif` both resolve to Geist (there is no serif).
 

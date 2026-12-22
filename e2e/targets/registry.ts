@@ -4,7 +4,6 @@
 import type { Target } from "../src/target";
 import { cliTarget } from "./cli";
 import { cloudTarget } from "./cloud";
-import { cloudflareTarget } from "./cloudflare";
 import { desktopTarget } from "./desktop";
 import { localTarget } from "./local";
 import { selfhostTarget } from "./selfhost";
@@ -14,7 +13,6 @@ const factories: Record<string, () => Target> = {
   cloud: cloudTarget,
   selfhost: selfhostTarget,
   "selfhost-docker": selfhostDockerTarget,
-  cloudflare: cloudflareTarget,
   desktop: desktopTarget,
   // The packaged desktop bundle launches its own app per scenario, same as
   // `desktop` — no standard surfaces to carry. See desktop-packaged.globalsetup.

@@ -21,12 +21,12 @@ env:
   EXECUTOR_DISABLE_INTEGRATIONS_FETCH: "1"
 
 jobs:
-  # Per-platform matrix: build the executor binary, tar it, upload to R2.
+  # Build the binaries even when preview publication is disabled.
   # The wrapper npm package is built later by the `publish` job which just
   # needs to know which platforms made it this far.
   build-preview-binary:
     name: Build preview binary (${{ matrix.target }})
-    # Fork PRs don't receive repo secrets, so the R2 upload step can't
+    # Fork PRs don't receive repo secrets, so the upload step can't
     # authenticate. Skip the whole preview pipeline (publish `needs:` this
     # job and cascades to skipped) rather than failing the check.
     if: github.event.pull_request.head.repo.full_name == github.repository
@@ -72,31 +72,31 @@ jobs:
           EXECUTOR_PREVIEW_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bun run --filter=executor build:preview:tarball
 
-      # Keep both builds running on forks without a preview CDN.
-      - name: Upload preview binary to R2
-        if: vars.EXECUTOR_PREVIEW_CDN_URL != ''
-        # curl --aws-sigv4 handles large uploads directly against R2's S3
-        # endpoint. Simpler than aws-cli (endpoint validation quirks) or
-        # Bun.s3 (ConnectionRefused on ubuntu-24.04 for reasons unclear).
+      - name: Upload preview binary
+        if: vars.EXECUTOR_PREVIEW_CDN_URL != '' && vars.EXECUTOR_PREVIEW_UPLOAD_URL != '' && vars.EXECUTOR_PREVIEW_REGION != ''
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: https://${{ secrets.CLOUDFLARE_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          AWS_ACCESS_KEY_ID: ${{ secrets.EXECUTOR_PREVIEW_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.EXECUTOR_PREVIEW_SECRET_ACCESS_KEY }}
+          UPLOAD_URL: ${{ vars.EXECUTOR_PREVIEW_UPLOAD_URL }}
+          REGION: ${{ vars.EXECUTOR_PREVIEW_REGION }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           TARGET: ${{ matrix.target }}
         run: |
           tarball="apps/cli/dist/previews/${TARGET}.tar.gz"
-          echo "Uploading ${TARGET}.tar.gz → r2://executor-previews/$SHA/"
-          curl --fail-with-body --silent --show-error \
-            -X PUT "$R2_ENDPOINT/executor-previews/$SHA/${TARGET}.tar.gz" \
+          test -n "$AWS_ACCESS_KEY_ID"
+          test -n "$AWS_SECRET_ACCESS_KEY"
+          result=$(curl --proto '=https' --fail --silent --show-error \
+            --output /dev/null --write-out '%{http_code}' \
+            -X PUT "${UPLOAD_URL%/}/$SHA/${TARGET}.tar.gz" \
             --upload-file "$tarball" \
-            --aws-sigv4 "aws:amz:auto:s3" \
-            --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY"
+            --aws-sigv4 "aws:amz:$REGION:s3" \
+            --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY")
+          [[ "$result" == 2?? ]]
 
   publish:
     name: Publish
     needs: build-preview-binary
-    if: vars.EXECUTOR_PREVIEW_CDN_URL != ''
+    if: vars.EXECUTOR_PREVIEW_CDN_URL != '' && vars.EXECUTOR_PREVIEW_UPLOAD_URL != '' && vars.EXECUTOR_PREVIEW_REGION != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: read

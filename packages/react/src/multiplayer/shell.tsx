@@ -47,8 +47,7 @@ export type ShellNavItem = { readonly to: string; readonly label: string };
 
 /** Integrations lives at "/", plus the standard tool-management sections. Hosts
  *  spread this and append their own (e.g. API keys, Organization, Billing). A
- *  host only adds API keys if it actually serves them in-app (Cloudflare manages
- *  them in Access, so it omits the link). */
+ *  host only adds API keys if it actually serves them in-app. */
 export const defaultShellNavItems: ReadonlyArray<ShellNavItem> = [
   { to: "/", label: "Integrations" },
   { to: "/secrets", label: "Providers" },

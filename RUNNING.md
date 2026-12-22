@@ -23,6 +23,30 @@ are no `vendor/` submodules. Each fork is its own standalone repo
 develop on its `main`, publish a bump, then bump the dependency here. The
 `emulate` skill covers the emulator publish/deploy loop.
 
+## Hosting and previews in this fork
+
+Before updating an existing service, check the connected server version
+and the tools it exposes. The [Drive download command](apps/cli/DRIVE-DOWNLOADS.md)
+uses this repository's v1 API. On Executor v2, individual apps can have
+their own source, permissions and active version. Check the target app
+before choosing what to deploy.
+
+Use the [Docker guide](apps/docs/hosted/docker.mdx) to self-host this
+version of Executor. The Cloud and marketing apps still use a local Worker
+runtime for development. The fork has no Worker deployment scripts, public
+Worker routes or Worker preview jobs. Build and release jobs produce
+artifacts independently of the host that runs Executor.
+
+CLI preview builds run on same-repository pull requests. Publishing them
+is optional. To enable publication, configure the repository variables
+`EXECUTOR_PREVIEW_UPLOAD_URL` (an HTTPS S3-compatible bucket URL, including
+the desired prefix), `EXECUTOR_PREVIEW_REGION` and `EXECUTOR_PREVIEW_CDN_URL`
+(the public HTTPS URL for the same prefix). Use separate repository secrets
+`EXECUTOR_PREVIEW_ACCESS_KEY_ID` and `EXECUTOR_PREVIEW_SECRET_ACCESS_KEY` with
+write access limited to that prefix. The workflow uploads
+`<commit>/<platform>.tar.gz`. Leave the variables unset to build without
+uploading or publishing.
+
 ## Dev servers
 
 - Everything except desktop/cloud: `bun run dev` (turbo, from root)

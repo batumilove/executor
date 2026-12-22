@@ -496,7 +496,7 @@ const connectionCreateHandoffUrl = (
   if (input.owner !== undefined) search.set("owner", input.owner);
   if (input.template !== undefined) search.set("template", input.template);
   if (input.label !== undefined) search.set("label", input.label);
-  // Org-scoped hosts (cloud, self-host, cloudflare) serve the console under an
+  // Org-scoped hosts (cloud and self-host) serve the console under an
   // optional `/<org-slug>` segment. Pin the URL to the executor's bound org so
   // it opens that org directly instead of relying on the browser's last-active
   // org (which `OrgSlugGate` would otherwise canonicalize a bare URL to). When

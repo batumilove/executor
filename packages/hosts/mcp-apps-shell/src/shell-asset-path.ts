@@ -27,7 +27,7 @@ export const MCP_APPS_SHELL_STABLE_ASSET_PATH = "/assets/executor-mcp-apps-shell
  *
  * Exists because a fetch through a Workers ASSETS binding cannot be trusted
  * by status alone: with `not_found_handling: "single-page-application"`
- * (host-cloudflare), a miss returns the console's `index.html` with a 200.
+ * a miss can return the console's `index.html` with a 200.
  * Serving THAT as the shell resource would be the exact silent-hang failure
  * this seam exists to kill — the client loads a real document that never
  * speaks the MCP-Apps protocol. Loaders verify the marker and fail loudly.

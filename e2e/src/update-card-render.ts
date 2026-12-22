@@ -1,5 +1,5 @@
 // Shared body for the per-host "the update card renders" browser scenarios
-// (selfhost + selfhost-docker + cloudflare). Each host serves the same web
+// (selfhost + selfhost-docker). Each host serves the same web
 // shell, so the only thing worth proving per host is that the card actually
 // paints on THAT deployment's real, served UI. The published-version signal is
 // forced with a Playwright route mock so the screenshot is deterministic and
@@ -41,9 +41,8 @@ export const registerUpdateCardRenderScenario = (name: string): void =>
         await step("The sidebar surfaces the update-available card", async () => {
           await page.getByText("Update available").waitFor({ timeout: 30_000 });
           await page.getByText(`v${FORCED_LATEST}`).waitFor({ timeout: 5_000 });
-          // Self-host and Cloudflare upgrade via their own deploy (image pull /
-          // rebuild / redeploy), not npm: the card links to the host's upgrade
-          // guide and shows NO npm command.
+          // Self-hosted installations upgrade by replacing the container.
+          // The card links to the upgrade guide and omits the npm command.
           const guide = page.getByRole("link", { name: "Upgrade guide" });
           await guide.waitFor({ timeout: 5_000 });
           expect(await guide.getAttribute("href"), "links to the hosted upgrade docs").toContain(
@@ -51,7 +50,7 @@ export const registerUpdateCardRenderScenario = (name: string): void =>
           );
           expect(
             await page.getByText("npm i -g", { exact: false }).count(),
-            "the self-host / Cloudflare card shows no npm command",
+            "the self-host card shows no npm command",
           ).toBe(0);
         });
       });
@@ -59,7 +58,7 @@ export const registerUpdateCardRenderScenario = (name: string): void =>
   );
 
 // Regression for the "card always shows on Docker even on the latest version"
-// report: a placeholder build version (0.0.0-selfhost / 0.0.0-cloudflare) made
+// report: a placeholder build version (0.0.0-selfhost) made
 // the comparison permanently "behind". With the real version baked in, a
 // published version that is NOT newer must leave the card hidden, and the
 // sidebar footer must show the running version (the other half of the report).

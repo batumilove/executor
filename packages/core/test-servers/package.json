@@ -7,8 +7,7 @@
     ".": "./src/worker.ts"
   },
   "scripts": {
-    "deploy:cloudflare": "wrangler deploy",
-    "dev:cloudflare": "wrangler dev",
+    "dev:worker": "wrangler dev --local",
     "typecheck": "tsgo --noEmit",
     "test": "vitest run"
   },

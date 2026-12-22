@@ -21,10 +21,9 @@ Scenario directories map to vitest projects (`vitest.config.ts` is the
 authoritative list of targets and what each one includes):
 
 - `scenarios/*.test.ts` — cross-target; runs on cloud + selfhost by default,
-  and selected files also run on selfhost-docker and cloudflare
+  and selected files also run on selfhost-docker
 - `cloud/*.test.ts` — cloud-only (e.g. billing, WorkOS-session UI, telemetry)
 - `selfhost/*.test.ts` — selfhost-only (also runs on selfhost-docker)
-- `cloudflare/*.test.ts` — the Cloudflare self-host worker
 - `local/*.test.ts` — the single-user local app; each scenario boots its own
   `executor web`
 - `cli/*.test.ts` — the supervised CLI daemon inside guest VMs
@@ -59,12 +58,11 @@ scenario(
   `src/services.ts` (`Target`, `Api`, `Browser`, `Mcp`, `Billing`, `Cli`,
   `Telemetry`, …). There is no `needs` list: yielding a service the current
   target can't provide skips the test and records why in `skipped.json`.
-- Which target provides what (from `targets/*.ts`): `api` — everything except
-  local and the desktop targets; `browser` — cloud, selfhost, selfhost-docker,
-  cloudflare, local; `mcp-oauth` — cloud, selfhost, selfhost-docker,
-  cloudflare (dev-auth on cloudflare, so no real consent hop); `billing` —
-  cloud only. `Telemetry` and `Autumn` appear when the suite booted motel /
-  the Autumn emulator (cloud).
+- See `targets/*.ts` for the capabilities of each target. Cloud, selfhost
+  and selfhost-docker support `api`, `browser` and `mcp-oauth`. The CLI
+  targets also provide `api` and local provides `browser`. Only Cloud
+  provides `billing`. Its `Telemetry` and `Autumn` services require motel
+  and the Autumn emulator respectively.
 - Resources created in a test must be cleaned up with `Effect.ensuring` (a
   finalizer), not trailing statements — a mid-test failure must not leak state
   into the shared instance.
@@ -138,7 +136,7 @@ expect(span.span.tags["executor.tool.outcome"]).toBe("fail");
 cd e2e
 bun run test               # boots both dev servers, runs cloud + selfhost
 bun run test:cloud         # one target (also: test:selfhost, test:selfhost-docker,
-                           #   test:cloudflare, test:local, test:desktop, test:watch)
+                           #   test:local, test:desktop, test:watch)
 bun run ports              # print THIS checkout's derived ports
 bun run summary            # pass/fail digest per target from runs/
 # attach to an already-running server while iterating (use `bun run ports` URLs):

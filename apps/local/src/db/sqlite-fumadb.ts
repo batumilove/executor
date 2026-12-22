@@ -52,8 +52,7 @@ export const createSqliteFumaDb = async <const TTables extends FumaTables>(
   // CREATE TABLE IF NOT EXISTS for fresh files, plus ALTER TABLE ADD COLUMN for
   // every nullable column the running schema declares — so files created by an
   // earlier baseline gain new columns on boot instead of 500ing on first query.
-  // This is the same bring-up the self-host and Cloudflare hosts run; keeping
-  // local on it stops per-column drift between hosts. Idempotent.
+  // The local and self-hosted servers share this idempotent schema update.
   await ensureDrizzleRuntimeSchemaFromTables(drizzleDb, {
     tables: options.tables,
     namespace: options.namespace,

@@ -29,7 +29,7 @@ client.
 - **Governed by policy.** Each tool is allowed, gated behind approval, or
   blocked, with sensible defaults derived from the spec.
 - **Run it your way.** Local CLI, a desktop app, hosted Executor Cloud, or
-  self-hosted on Docker or Cloudflare. Same functionality, different packaging.
+  self-hosted with Docker. Same functionality, different packaging.
 
 ## How it works
 
@@ -71,13 +71,12 @@ install it, connect over MCP, and get your first integration working end to end.
 
 Every form exposes the same functionality, just packaged differently.
 
-| Form                       | Best for                                                                                                                  | Docs                                                     |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| **Executor Cloud**         | The fastest start. Use it from many agents (including cloud agents like ChatGPT) with nothing running locally. Free tier. | [Cloud](https://executor.sh/docs/hosted/cloud)           |
-| **CLI**                    | A headless or server environment. Runs a local background service.                                                        | [CLI](https://executor.sh/docs/local/cli)                |
-| **Desktop app**            | A regular desktop (Mac, Windows, Linux). The same runtime, as a native app.                                               | [Desktop](https://executor.sh/docs/local/desktop)        |
-| **Self-host (Docker)**     | Your own infrastructure, full control.                                                                                    | [Docker](https://executor.sh/docs/hosted/docker)         |
-| **Self-host (Cloudflare)** | Deploy as a Cloudflare Worker.                                                                                            | [Cloudflare](https://executor.sh/docs/hosted/cloudflare) |
+| Form                   | Best for                                                                                                                  | Docs                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| **Executor Cloud**     | The fastest start. Use it from many agents (including cloud agents like ChatGPT) with nothing running locally. Free tier. | [Cloud](https://executor.sh/docs/hosted/cloud)    |
+| **CLI**                | A headless or server environment. Runs a local background service.                                                        | [CLI](https://executor.sh/docs/local/cli)         |
+| **Desktop app**        | A regular desktop (Mac, Windows, Linux). The same runtime, as a native app.                                               | [Desktop](https://executor.sh/docs/local/desktop) |
+| **Self-host (Docker)** | Your own infrastructure, full control.                                                                                    | [Docker](apps/docs/hosted/docker.mdx)             |
 
 ## Connect an agent over MCP
 
@@ -184,7 +183,6 @@ apps/
   local/           the local runtime shared by the CLI and desktop
   cloud/           Executor Cloud (the hosted product)
   host-selfhost/   self-hosted server (Docker)
-  host-cloudflare/ Cloudflare Worker deployment
   marketing/       the executor.sh site
   docs/            the docs at executor.sh/docs
 packages/

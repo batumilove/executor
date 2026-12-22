@@ -2,8 +2,8 @@ import { useEffect, type ReactNode } from "react";
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 
 // ---------------------------------------------------------------------------
-// Org-slug URL canonicalization for org-scoped hosts (cloud, self-host,
-// cloudflare). Console routes live under an optional `{-$orgSlug}` segment, so
+// Org-slug URL canonicalization for Cloud and self-hosted servers.
+// Console routes live under an optional `{-$orgSlug}` segment, so
 // the same tree serves `/policies` and `/acme/policies`; this gate, mounted
 // inside the authenticated shell, pins the URL to the active org's slug:
 //

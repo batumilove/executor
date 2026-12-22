@@ -41,23 +41,6 @@ export default defineConfig({
         include: ["scenarios/**/*.test.ts", "selfhost/**/*.test.ts"],
         fileParallelism: false,
       }),
-      // The Cloudflare self-host worker (workerd via wrangler dev, dev-auth).
-      // Scoped to the cross-target scenarios wired for this host; the rest of
-      // scenarios/** is not yet validated against the worker. The full-graph
-      // scenario is included on purpose: workerd's 128MB isolate is the exact
-      // limit the streaming compile + content-addressed serve path defends, so
-      // it is the one host where that regression must be proven. Shares
-      // self-host's single-admin model.
-      project("cloudflare", {
-        include: [
-          "scenarios/browser-approval.test.ts",
-          "scenarios/mcp-approval-persistence.test.ts",
-          "scenarios/microsoft-graph-full.test.ts",
-          "scenarios/toolkits-mcp.test.ts",
-          "cloudflare/**/*.test.ts",
-        ],
-        fileParallelism: false,
-      }),
       // The Electron desktop app. Only desktop/** scenarios — the desktop
       // target provides none of the standard surfaces (each scenario
       // launches its own app via Playwright's electron driver), so running

@@ -4,17 +4,12 @@
   "compatibility_date": "2025-04-01",
   "compatibility_flags": ["nodejs_compat"],
   "main": "src/server.ts",
-  // The vite plugin fills in assets.directory (dist/client); the binding must
-  // be declared here or env.ASSETS does not exist at runtime.
+  "workers_dev": false,
+  "preview_urls": false,
+  // The Vite plugin sets assets.directory for the built client.
   "assets": {
     "binding": "ASSETS",
   },
-  "routes": [
-    {
-      "pattern": "executor.sh",
-      "custom_domain": true,
-    },
-  ],
   "limits": {
     "cpu_ms": 30000,
   },
@@ -124,8 +119,7 @@
       "localConnectionString": "postgresql://postgres:postgres@127.0.0.1:5433/postgres",
     },
   ],
-  // Plugin blob seam backend (multi-MB resolved specs). Bucket must exist
-  // before deploy: `wrangler r2 bucket create executor-cloud-blobs`.
+  // The local Worker runtime emulates blob storage for large resolved specs.
   "r2_buckets": [
     {
       "binding": "BLOBS",

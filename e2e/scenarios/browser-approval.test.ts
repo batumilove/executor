@@ -12,10 +12,8 @@
 // The policy is removed in an `ensuring` finalizer — a leaked require_approval
 // gate on a shared built-in tool would pause unrelated scenarios.
 //
-// Cross-target: runs on every host that wires browser approval (cloud's Durable
-// Object, self-host's in-process store, Cloudflare's DO). The host differences —
-// where the approval URL points, which engine holds the pause — are invisible
-// here; the scenario only drives the rendered console page.
+// The scenario drives the same console page for Cloud's Durable Object and
+// the self-hosted server's in-process approval store.
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { composePluginApi } from "@executor-js/api/server";
@@ -35,13 +33,8 @@ const coreApi = composePluginApi([] as const);
 // actually testing). That handshake hangs and mcporter's own code-wait times
 // out after 60s ("OAuth authorization required ... Waiting for browser
 // approval..." -> McpError -32001), before either scenario below reaches its
-// approval-gate assertions. Selfhost's forcedMcpConsent (Better Auth's own
-// OAuth server) and cloudflare's dev-auth direct client (no OAuth at all, see
-// src/surfaces/mcp.ts's `target.name === "cloudflare"` branch) don't go
-// through this path, so only cloud is quarantined here — this is a real
-// harness/product defect (suspect: cloud's mcporter<->WorkOS-emulator OAuth
-// session flow), not a stale assertion; needs a live-debugged fix, tracked
-// separately.
+// approval-gate assertions. Selfhost uses Better Auth's own OAuth server
+// through forcedMcpConsent, so only the Cloud handshake is quarantined here.
 const CLOUD_MCP_OAUTH_HANG_SKIP =
   process.env.E2E_TARGET === "cloud"
     ? "cloud's mcporter MCP-session OAuth login (listTools' consentStrategy handshake against the WorkOS emulator) hangs and times out after 60s, before the require_approval flow under test ever runs — suspect: cloud mcporter<->WorkOS-emulator OAuth session flow"

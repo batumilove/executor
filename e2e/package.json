@@ -10,7 +10,6 @@
     "test:cloud": "vitest run --project cloud",
     "test:selfhost": "vitest run --project selfhost",
     "test:selfhost-docker": "vitest run --project selfhost-docker",
-    "test:cloudflare": "vitest run --project cloudflare",
     "test:local": "vitest run --project local",
     "test:ci-shard": "vitest run --config scripts/ci-shard.vitest.config.ts",
     "test:watch": "vitest",

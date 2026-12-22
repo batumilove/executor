@@ -10,27 +10,32 @@ database, worker, or proxy to run.
 
 ## Run it
 
-Using the published image:
+To run this fork, build from the root of a clean checkout at the revision
+you want to use. The example publishes the port only on localhost so you can
+create the first account before allowing remote access.
 
 ```bash
+docker build -f apps/host-selfhost/Dockerfile -t executor-selfhost:local .
 docker run -d \
   --name executor-selfhost \
-  -p 4788:4788 \
+  -p 127.0.0.1:4788:4788 \
   -v executor-data:/data \
-  ghcr.io/usefulsoftwareco/executor-selfhost:latest
+  executor-selfhost:local
 ```
 
-Or build from a clone of the [repo](https://github.com/UsefulSoftwareCo/executor),
-from `apps/host-selfhost`:
+Open [http://localhost:4788](http://localhost:4788) and create the owner
+account. The first person to register becomes the owner. After setup, use
+the **Admin** page to issue single-use invitations. Check readiness at
+[`/api/health`](http://localhost:4788/api/health).
+
+Alternatively, use Compose from the repository root. The supplied Compose
+file publishes port 4788 on all host interfaces. Restrict network access
+during setup and keep the same Compose project name when upgrading so the
+container reuses its data volume.
 
 ```bash
-docker compose up -d --build
+docker compose -f apps/host-selfhost/docker-compose.yml up -d --build
 ```
-
-No configuration is required. Open [http://localhost:4788](http://localhost:4788);
-the first person to create an account becomes the owner. After that, people join
-through single-use invite links you mint from the **Admin** page, and open signup
-is closed.
 
 ## Storage
 
@@ -39,12 +44,14 @@ keys) lives in the data directory, mounted at **`/data`** in the container. Alwa
 mount a volume there so it survives restarts and upgrades:
 
 ```bash
--v executor-data:/data     # named volume (what compose uses)
+-v executor-data:/data     # named volume for docker run
 # or a host path:
 -v /srv/executor:/data
 ```
 
-Back it up by snapshotting that volume (or copying `/data`, primarily `data.db`).
+Back up the entire volume, including the generated keys. Compose normally
+prefixes its volume name with the project name. Verify the mounted volume
+before switching between Compose and `docker run`.
 `EXECUTOR_DATA_DIR` (default `/data`) sets the directory, and `EXECUTOR_DB_PATH`
 (default `<data dir>/data.db`) sets the database file.
 
@@ -81,12 +88,15 @@ Tracing is configured separately, and off unless you turn it on — see
   port). If it does not match, browser logins are rejected with an invalid-origin error.
 </Warning>
 
+For a reverse proxy running on the same host, use this variant of the
+run command with the image built above. Run only one container per data volume.
+
 ```bash
 docker run -d \
-  -p 4788:4788 \
+  -p 127.0.0.1:4788:4788 \
   -v executor-data:/data \
   -e EXECUTOR_WEB_BASE_URL=https://executor.example.com \
-  ghcr.io/usefulsoftwareco/executor-selfhost:latest
+  executor-selfhost:local
 ```
 
 For a headless deploy (CI or infra-as-code), set `EXECUTOR_BOOTSTRAP_ADMIN_EMAIL`

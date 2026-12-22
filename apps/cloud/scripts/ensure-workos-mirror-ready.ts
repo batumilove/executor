@@ -4,7 +4,7 @@
 // authorizes from it goes live, and fail the deploy if it cannot be.
 //
 //   bun run db:ensure-workos-mirror-ready:prod   # op run --env-file=.env.production
-//   (deploy.yml runs it after the migrations, before the cloud deploy)
+//   Run after the migrations and before switching the Cloud build.
 //
 // Readiness is the SAME rule the request path applies
 // (`src/auth/mirror-readiness-store.ts`): the one-off backfill has written

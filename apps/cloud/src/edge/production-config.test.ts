@@ -8,26 +8,23 @@ import { unstable_readConfig } from "wrangler";
 import { frontResponse } from "./front";
 import { parseV2Edge, v2EdgeResponse, type V2EdgeEnv, type V2Service } from "./marketing";
 
-// The deployed edge reads its v2 settings from wrangler.jsonc. These tests read
-// that file the way wrangler does and run the edge with the values it ships.
-// wrangler's config arrives untyped here, so it is decoded first.
+// Decode the same configuration that Wrangler uses. The local runtime needs
+// the service bindings, while public routes must stay disabled in this fork.
 const WranglerConfig = Schema.Struct({
   vars: Schema.Record(Schema.String, Schema.Unknown),
   services: Schema.Array(Schema.Struct({ binding: Schema.String, service: Schema.String })),
+  workers_dev: Schema.Boolean,
+  preview_urls: Schema.Boolean,
+  route: Schema.optional(Schema.Unknown),
+  routes: Schema.optional(Schema.Array(Schema.Unknown)),
 });
 const config = Schema.decodeUnknownSync(WranglerConfig)(
   unstable_readConfig({ config: fileURLToPath(new URL("../../wrangler.jsonc", import.meta.url)) }),
 );
 
-// The front Worker (wrangler.edge.jsonc) runs the same edge on executor.sh
-// before `executor-cloud`, with its own copy of the settings.
 const EdgeWranglerConfig = Schema.Struct({
+  ...WranglerConfig.fields,
   main: Schema.String,
-  vars: Schema.Record(Schema.String, Schema.Unknown),
-  services: Schema.Array(Schema.Struct({ binding: Schema.String, service: Schema.String })),
-  routes: Schema.Array(
-    Schema.Struct({ pattern: Schema.String, zone_name: Schema.optional(Schema.String) }),
-  ),
   placement: Schema.optional(Schema.Unknown),
 });
 const edgeConfig = Schema.decodeUnknownSync(EdgeWranglerConfig)(
@@ -105,10 +102,15 @@ describe("production v2 edge settings", () => {
   });
 });
 
-describe("the executor.sh front Worker's settings", () => {
-  it("runs the front entry on a zone route for every executor.sh path", () => {
+describe("the front Worker's settings", () => {
+  it("keeps the front entry without publishing either Worker", () => {
     expect(edgeConfig.main).toMatch(/src\/edge\/front\.ts$/);
-    expect(edgeConfig.routes).toEqual([{ pattern: "executor.sh/*", zone_name: "executor.sh" }]);
+    for (const worker of [config, edgeConfig]) {
+      expect(worker.workers_dev).toBe(false);
+      expect(worker.preview_urls).toBe(false);
+      expect(worker.route).toBeUndefined();
+      expect(worker.routes ?? []).toEqual([]);
+    }
   });
 
   // Placement would send every request it answers to the placed region,

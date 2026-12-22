@@ -22,7 +22,6 @@
     "db:migrate:dev": "op run --env-file=.env.op -- bun run scripts/migrate.ts",
     "build": "node scripts/build.mjs",
     "preview": "vite preview",
-    "deploy": "op run --env-file=.env.production -- bash -lc 'bun run build && wrangler deploy -c dist/server/wrangler.json'",
     "cf-typegen": "wrangler types",
     "typecheck": "tsgo --noEmit",
     "test": "node ../../node_modules/vitest/vitest.mjs run",

@@ -11,8 +11,8 @@
 // (the org partition — integration configs are catalog-level), key
 // `<prefix>/<sha256>`, id `JSON.stringify([namespace, key])`. That makes it
 // correct ONLY for hosts whose runtime blob backend is the FumaDB store
-// (local, selfhost) — a host that reads blobs elsewhere (the D1 host reads
-// R2) must not register it, or the rewritten pointers would dangle.
+// (local, selfhost). Hosts with other blob stores must skip this migration
+// to avoid dangling pointers.
 //
 // Idempotent: pointer-shaped configs (no inline field) plan zero updates,
 // and blob writes are content-addressed upserts.

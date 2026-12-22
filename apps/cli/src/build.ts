@@ -653,20 +653,19 @@ const buildWrapperPackage = async (binaries: Record<string, string>) => {
 
 // ---------------------------------------------------------------------------
 // Preview wrapper — a slim npm package for pkg.pr.new previews that fetches
-// the platform binary from our R2 bucket at install time.
+// the platform binary from the configured preview CDN at install time.
 //
 // The release wrapper points postinstall at GitHub Releases. For previews
-// there's no release, so we upload per-PR tarballs to R2 (keyed by commit
-// SHA) and have a dedicated postinstall download from there.
+// the preview bucket stores tarballs by commit SHA.
 //
 // CI splits this in two:
 //   1. A matrix job per platform runs `buildPreviewTarballs` to produce
-//      dist/previews/<platform>.tar.gz, which it uploads to R2.
+//      dist/previews/<platform>.tar.gz, optionally uploaded to the bucket.
 //   2. A single publish job runs `buildPreviewWrapperPackage` with an
 //      explicit list of platforms and hands the wrapper to pkg.pr.new.
 //
-// Both paths require EXECUTOR_PREVIEW_CDN_URL and EXECUTOR_PREVIEW_SHA so
-// the postinstall URL embeds the right commit.
+// The wrapper needs EXECUTOR_PREVIEW_CDN_URL and EXECUTOR_PREVIEW_SHA
+// to embed the right commit in the postinstall URL.
 // ---------------------------------------------------------------------------
 
 const buildPreviewTarballs = async (binaries: Record<string, string>) => {
@@ -1014,8 +1013,8 @@ process.exit(1);
 `;
 
 // ---------------------------------------------------------------------------
-// Preview postinstall — download per-PR tarballs from our R2 CDN instead of
-// GitHub Releases. The __CDN_BASE_URL__ placeholder is replaced at build time
+// Preview postinstall downloads per-PR tarballs from the configured CDN.
+// The __CDN_BASE_URL__ placeholder is replaced at build time
 // with `${cdnBase}/${sha}` so each preview fetches its own commit's binary.
 // ---------------------------------------------------------------------------
 

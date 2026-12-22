@@ -1,10 +1,7 @@
 // Repro for #1555: "Local HTTP MCP native elicitation times out before reaching
-// client". The Cloudflare counterpart (cloudflare/mcp-native-elicitation.test.ts,
-// green since #1522) proves the reverse request routes on the originating
-// tools/call stream there. This is the same scenario against the LOCAL daemon's
-// HTTP MCP endpoint, which the report says never delivers `elicitation/create`
-// and fails with McpNativeElicitationTransportError / -32001 request timed out.
-//
+// client". The daemon must deliver `elicitation/create` on the originating
+// tools/call stream before the request times out.
+
 // Same shape as the local browser-approval scenario (a require_approval policy
 // on a built-in read tool), but with `elicitation_mode=native` and a client that
 // advertises `capabilities.elicitation.form` and answers the request in-band —

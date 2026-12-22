@@ -20,14 +20,8 @@ import { HostConfig, PluginsProvider, RequestOrgSlug } from "./scoped-executor";
 // ---------------------------------------------------------------------------
 // Shared in-process MCP host helpers.
 //
-// Every host that serves MCP from one isolate (self-host, the Cloudflare QuickJS
-// host) builds its per-session McpServer the same way — assemble the scoped
-// engine via `makeExecutionStack`, wrap it with `createExecutorMcpServer` — and
-// reports orchestration defects through the same console `ErrorCapture` seam.
-// These two factories are the single home for that logic; a host supplies ONLY
-// its fully-provided execution-stack layer and its `ErrorCapture` layer. The
-// cross-isolate variant (cloud's Durable Object store) is the exception that
-// builds its engine inside the DO.
+// In-process hosts supply their execution stack and error capture layers.
+// Cloud builds its engine inside the session's Durable Object.
 // ---------------------------------------------------------------------------
 
 /** The five execution-stack seams a host fully provides (no residual). */
@@ -37,8 +31,7 @@ export type McpExecutionStackLayer = Layer.Layer<
 
 /**
  * Build the per-session MCP server factory over a host's execution stack:
- * `makeExecutionStack` → engine → `createExecutorMcpServer`. Hosts differ only
- * in the injected stack layer (libSQL vs D1, etc.).
+ * `makeExecutionStack` → engine → `createExecutorMcpServer`.
  */
 export const makeMcpBuildServer =
   (executionStack: McpExecutionStackLayer, hostOptions?: McpBuildHostOptions): McpBuildServer =>
@@ -118,8 +111,7 @@ export interface McpBuildHostOptions {
 /**
  * The standard console `McpErrorReporter` seam: route an orchestration defect
  * the MCP envelope would otherwise swallow into a 500 through the host's
- * `ErrorCapture`, so operators still see it. Hosts differ only in the capture
- * layer (self-host/Cloudflare console; cloud overrides with Sentry separately).
+ * `ErrorCapture`, so operators still see it. Cloud uses Sentry separately.
  */
 export const makeConsoleMcpErrorReporter = (
   errorCapture: Layer.Layer<ErrorCapture>,

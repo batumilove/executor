@@ -4,7 +4,7 @@ import * as React from "react";
 // Product-analytics seam — same DI shape as ./error-reporting: a module-level
 // client set by a provider the HOST mounts, and a free `trackEvent` function
 // callsites import directly (works outside React, e.g. oauth-popup callbacks).
-// No client mounted (local, self-host, cloudflare, tests) → every call is a
+// No client mounted (local, self-host, tests) → every call is a
 // no-op. Cloud mounts `AnalyticsProvider` with a posthog-backed client.
 //
 // `AnalyticsEvents` is the single catalog of every product event: names are

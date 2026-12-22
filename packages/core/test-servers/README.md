@@ -1,18 +1,16 @@
 # @executor-js/test-servers
 
-Deployable realistic protocol test servers for smoke and end-to-end tests.
+Local protocol servers for smoke and end-to-end tests.
 
 The Worker exposes OAuth-protected OpenAPI, GraphQL, and MCP endpoints from one
-origin. Tests can run against the in-process Worker export, `wrangler dev`, or a
-Cloudflare Workers deployment.
+origin. Tests can run against the in-process Worker export or a local Worker.
 
 ## Commands
 
 ```sh
 bun run test
 bun run typecheck
-bun run dev:cloudflare
-bun run deploy:cloudflare
+bun run dev:worker
 ```
 
 ## OAuth
@@ -47,7 +45,7 @@ Bearer access tokens that authorize the protocol endpoints.
 
 The OpenAPI spec includes OAuth2 authorization-code security metadata pointing
 back to this Worker origin, so clients can discover and complete the OAuth flow
-against the same deployed endpoint.
+against the same local endpoint.
 
 ## In-Process Use
 
@@ -57,5 +55,5 @@ import worker from "@executor-js/test-servers";
 const response = await worker.fetch(new Request("https://example.test/health"));
 ```
 
-The in-process path is what `src/worker.test.ts` uses, so the deployed Worker
-and the local test fixture exercise the same implementation.
+`src/worker.test.ts` uses the in-process path and exercises the same
+implementation as the local server.

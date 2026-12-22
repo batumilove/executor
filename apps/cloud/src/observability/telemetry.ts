@@ -60,7 +60,7 @@ const SERVICE_NAME = "executor-cloud";
 // `version_metadata` binding) so any span links back to the exact deploy in a
 // step-change investigation; "dev" is the documented default for hosts without
 // the binding (local dev, older test workers). `executor.commit_sha` rides
-// along when CI passed it (`wrangler deploy --var GIT_COMMIT_SHA:...`).
+// along when the host supplies GIT_COMMIT_SHA.
 const serviceVersion = (): string => env.CF_VERSION_METADATA?.id ?? "dev";
 
 // One id per isolate: distinguishes "many isolates each paying a cold cost"

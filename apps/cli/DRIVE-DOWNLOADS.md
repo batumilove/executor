@@ -1,5 +1,7 @@
 # Download original Drive blobs
 
+This command uses the v1 server and CLI in this repository. Check the connected server and the Drive tool schema first. On a managed Executor v2 installation, check the installed Google Drive app for `originals.get` and follow that app's instructions. It uses a different request and response format. Building this fork's Docker image does not update an installed v2 app.
+
 Use a trusted Executor server and CLI built with this change. Keep the current Google connection and permissions. Refresh the Google discovery spec and regenerate stored operation bindings if the Drive files.get tool does not advertise Range and alt. Existing persisted bindings are authoritative. Confirm the tool path with Executor's tool browser. Omit the leading tools. prefix.
 
 Create a private directory and use its canonical absolute path. For example, with a bundled Google connection named main and two example IDs, run

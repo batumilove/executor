@@ -6,7 +6,7 @@ import type { VirtualRouteNode } from "@tanstack/virtual-file-routes";
 // these paths (`Link to="/{-$orgSlug}/integrations/$namespace"` etc.), so every
 // app that renders the shared console MUST register them — historically each
 // app re-declared the same route files by hand and they drifted
-// (host-cloudflare shipped `/sources/*` while the shell linked
+// (legacy hosts shipped `/sources/*` while the shell linked
 // `/integrations/*`).
 //
 // `consoleRoutes()` makes the contract executable: app vite configs compose it
@@ -18,7 +18,7 @@ import type { VirtualRouteNode } from "@tanstack/virtual-file-routes";
 //
 // Every console route lives under an OPTIONAL `{-$orgSlug}` segment: the same
 // route matches both `/policies` and `/acme/policies`. Org-scoped hosts
-// (cloud, self-host, cloudflare) canonicalize bare URLs to the active
+// (cloud and self-host) canonicalize bare URLs to the active
 // organization's slug at their auth gate; local/desktop never set the param
 // and stay bare. Because the shared files are mounted by every app AND by this
 // package's own codegen, the prefix must be identical everywhere — the
