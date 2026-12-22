@@ -96,9 +96,10 @@ RUNNING=<parent>
             env=env,
         )
         result.stderr = result.stderr.decode()
-        assert (dest.exists()) == (case == "accepted"), (case, result.returncode, result.stderr)
+        accepted = case in ("accepted", "labelled")
+        assert (dest.exists()) == accepted, (case, result.returncode, result.stderr)
         assert not list((root / "opt").glob("executor-verify.*")), case
-        if case != "accepted":
+        if not accepted:
             assert result.returncode != 0, case
             return
         assert result.returncode == 0, result.stderr
