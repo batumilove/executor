@@ -22,6 +22,8 @@ for case in (
     "rollback",
     "success",
     "labelled",
+    "labelled-busy",
+    "labelled-interim",
     "cooling",
     "critical",
     "critical-blocked",
@@ -37,7 +39,7 @@ for case in (
             "run/executor-gate",
             "root/.executor-v2",
             "etc/systemd/system/executor-v2.service.d",
-            "opt/executor-v2-beta93-guarded" + ("-preview" if case == "labelled" else "") + "/package",
+            "opt/executor-v2-beta93-guarded" + ("-preview" if case.startswith("labelled") else "") + "/package",
             "usr/local/lib/executor-gate",
         ):
             (root / folder).mkdir(parents=True)
@@ -80,7 +82,7 @@ for case in (
                     }
                 )
             )
-        candidate = "opt/executor-v2-beta93-guarded" + ("-preview" if case == "labelled" else "") + "/"
+        candidate = "opt/executor-v2-beta93-guarded" + ("-preview" if case.startswith("labelled") else "") + "/"
         (root / "root/upgrade-queue").write_text("93")
         (root / candidate / "parent").write_text(
             str(root.resolve() / "opt/executor-v2-beta92-guarded/package/executor")
@@ -117,11 +119,11 @@ for case in (
         # Prefixes containing /root or /run can occur in already rewritten paths.
         body = body.replace(d + d, d)
         mocks = r"""
-systemctl() { echo "$*" >>calls; if [[ $1 == show ]]; then echo "${!#}"; fi; }
+systemctl() { if [[ $1 != show ]]; then echo "$*" >>calls; fi; if [[ $1 == show ]]; then echo "${!#}"; fi; }
 flock() { true; }
 df() { echo 100000000; }
 sha256sum() { shasum -a 256 "$@"; }
-readlink() { if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"; else echo "$bin"; fi; }
+readlink() { if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"; elif [[ -f calls ]] && grep -q 'start executor-v2' calls; then echo "$bin"; else echo old; fi; }
 curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; return 1; fi; echo pair-fallback; }
 """
         body = body.replace(
@@ -153,7 +155,7 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             cwd=d,
             capture_output=True,
             text=True,
-            env=dict(os.environ, EXECUTOR_CANDIDATE_LABEL="preview") if case == "labelled" else None,
+            env=dict(os.environ, EXECUTOR_CANDIDATE_LABEL="preview") if case.startswith("labelled") else None,
         )
         ok = case in ("success", "critical", "auto", "labelled")
         assert result.returncode == (
@@ -175,7 +177,9 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 and runtime.read_text() == "original"
                 and not renderer.exists()
             )
-            if case not in ("rollback", "lost"):
+            if case == "labelled-interim":
+                assert (root / "root/calls").read_text().count("stop executor-v2") == 1
+            elif case not in ("rollback", "lost"):
                 assert not (root / "root/calls").exists()
             else:
                 assert "Rolled back" in result.stderr, result
@@ -183,7 +187,7 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             assert json.loads(policy.read_text()) == {
                 "mode": "enabled" if automatic else "awaiting-phone",
                 "version": "93",
-                **({"label": "preview"} if case == "labelled" else {}),
+                **({"label": "preview"} if case.startswith("labelled") else {}),
             }
         if case in ("rollback", "lost"):
             assert json.loads(policy.read_text())["mode"] == "paused"

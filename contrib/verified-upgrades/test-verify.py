@@ -129,7 +129,12 @@ RUNNING=<parent>
         assert checked.returncode == 0 and "Source " + commit in checked.stdout, checked.stderr
         assert subprocess.run([str(gate), "status", "93"], capture_output=True, text=True, env=env).stdout.endswith("verified\n")
         unlabelled = subprocess.run([str(gate), "status", "93"], capture_output=True, text=True)
-        assert unlabelled.stdout.endswith("missing\n" if label else "verified\n"), unlabelled.stdout
+        assert unlabelled.stdout.endswith("staged\n" if label else "verified\n"), unlabelled.stdout
+        if label:
+            gate.write_text(body.replace(f"RUNNING={parent}", f"RUNNING={dest}/package/executor"))
+            active = subprocess.run([str(gate), "status", "93"], capture_output=True, text=True)
+            assert active.returncode == 0 and active.stdout.endswith("verified\n"), active
+            assert subprocess.run([str(gate), "promote-check", "93"], env=env, capture_output=True).returncode != 0
         print(case, "passed")
 
 
@@ -138,6 +143,7 @@ run("accepted", tgz(full))
 run("missing-asset", tgz({k: v for k, v in full.items() if "new-chunk" not in k}))
 run("no-assets-directory", tgz({"client/favicon.png": b"new", "client/index.html": b"x"}))
 run("apple-double", tgz({**full, "client/._favicon.png": b"x"}))
+run("invalid-path", tgz({**full, "client/../other": b"x"}))
 run("wrong-web-digest", tgz(full), digest="b" * 64)
 run("two-file-submission", tgz(full), legacy=True)
 run("labelled", tgz(full), label="preview")
