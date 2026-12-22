@@ -25,6 +25,12 @@ develop on its `main`, publish a bump, then bump the dependency here. The
 
 ## Hosting and previews in this fork
 
+Before updating an existing service, check the connected server version
+and the tools it exposes. The [Drive download command](packages/plugins/google/DRIVE-DOWNLOADS.md)
+uses this repository's v1 API. On Executor v2, individual apps can have
+their own source, permissions and active version. Check the target app
+before choosing what to deploy.
+
 Use the [Docker guide](apps/docs/hosted/docker.mdx) to self-host this
 version of Executor. The Cloud and marketing apps still use a local Worker
 runtime for development. The fork has no Worker deployment scripts, public

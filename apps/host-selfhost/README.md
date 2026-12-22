@@ -7,33 +7,33 @@ external database, worker, or proxy.
 
 ## Run it
 
-Using the published image:
+Build the checked-out revision from the repository root and start it on loopback.
 
 ```bash
+docker build -f apps/host-selfhost/Dockerfile -t executor-selfhost:local .
 docker run -d \
   --name executor-selfhost \
-  -p 4788:4788 \
+  -p 127.0.0.1:4788:4788 \
   -v executor-data:/data \
-  ghcr.io/rhyssullivan/executor-selfhost:latest
+  executor-selfhost:local
 ```
 
-Or build from a repository clone:
+Alternatively, run Compose from this directory. It publishes port 4788
+on all host interfaces. Restrict network access until setup is complete.
 
 ```bash
-# From this directory:
 docker compose up -d --build
-# then open http://localhost:4788 and create the admin account
 ```
 
-No configuration is required. A fresh instance shows a setup screen; the first
-person to create an account becomes the owner. After that, people join via
+Open [http://localhost:4788](http://localhost:4788) and create the first
+account to become the owner. After that, people join via
 single-use invite links you mint from the **Admin** page, and self-service
 signup is closed.
 
 See [`.env.example`](./.env.example) for optional settings (most importantly
 `EXECUTOR_WEB_BASE_URL` behind a domain / TLS) and the full
-[Self-Hosting guide](../../docs/self-hosting/guide.mdx) for first-run, inviting
-people, backups, reverse-proxy setup, and upgrades.
+[Docker guide](../docs/hosted/docker.mdx) for setup, invitations, backups
+and reverse-proxy configuration.
 
 ## Develop
 
