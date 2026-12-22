@@ -14,9 +14,14 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 
 import {
+  classifyThrownExecuteError,
+  CodeCompilationError,
   recoverExecutionBody,
+  SandboxHostTimeoutError,
+  SandboxRuntimeError,
   stripTypeScript,
   type CodeExecutor,
+  type ExecuteErrorKind,
   type ExecuteOutputItem,
   type ExecuteResult,
   type SandboxToolInvoker,
@@ -42,6 +47,20 @@ export type DynamicWorkerExecutorOptions = {
    * Timeout in milliseconds for code execution. Defaults to 5 minutes.
    */
   readonly timeoutMs?: number;
+  /**
+   * Extra wall-clock the host waits beyond `timeoutMs` before declaring the
+   * isolate wedged and delivering a `SandboxHostTimeoutError`. Defaults to 30s.
+   * The in-sandbox timer should always fire first for a healthy isolate; this
+   * margin only covers the case where that timer is defeated by a wedged RPC.
+   * Exposed primarily so tests can shrink the backstop; production leaves it
+   * unset.
+   */
+  readonly hostTimeoutGraceMs?: number;
+  /**
+   * Poll interval for the host-timeout watchdog, in milliseconds. Defaults to
+   * 1s. Exposed for tests; production leaves it unset.
+   */
+  readonly hostTimeoutPollMs?: number;
   /**
    * Controls outbound network access from sandboxed code.
    * - `null` (default): `fetch()` and `connect()` throw — fully isolated.
@@ -85,6 +104,14 @@ type WorkerRpcResponse = WorkerRpcSuccess | WorkerRpcFailure;
 // ---------------------------------------------------------------------------
 
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
+/**
+ * Extra wall-clock the host waits beyond the effective in-sandbox timeout
+ * before declaring the isolate wedged. The in-sandbox timer should always fire
+ * first for a healthy isolate; this margin covers scheduling jitter and the RPC
+ * unwind so a normally-timing-out execution reports its own descriptive timeout
+ * rather than this backstop.
+ */
+const HOST_TIMEOUT_GRACE_MS = 30_000;
 const ENTRY_MODULE = "executor.js";
 
 const normalizeErrorObject = (error: Error) => ({
@@ -159,6 +186,120 @@ const renderTransportMessage = (value: unknown): string => {
   }
 
   return String(value);
+};
+
+const serializedErrorName = (value: SerializedWorkerErrorValue): string | null =>
+  typeof value === "object" &&
+  value !== null &&
+  "name" in value &&
+  typeof (value as { name?: unknown }).name === "string"
+    ? (value as { name: string }).name
+    : null;
+
+/**
+ * Signatures of a compile error in the user's own code. Not all syntax
+ * errors are caught while stripping TypeScript: smart quotes from a
+ * paste, an unbalanced brace, and other plain-JS parse errors slip past
+ * sucrase and only fail when workerd compiles the generated module,
+ * surfacing as "Failed to start Worker: Uncaught SyntaxError: ...". The
+ * bare V8 phrasings ("Unexpected token ...", "Invalid or unexpected
+ * token") are matched too, since some surfaces report the inner message
+ * without the wrapper.
+ */
+const COMPILE_SIGNATURES = [
+  "Failed to start Worker",
+  "SyntaxError",
+  "Unexpected token",
+  "Invalid or unexpected token",
+] as const;
+
+/**
+ * Signatures of a sandbox runtime condition that is the user's own
+ * concern (or transient and retryable) rather than an executor defect: a
+ * non-serializable return value, the isolate's CPU or memory limit, and
+ * being momentarily at worker capacity. These are the real categories
+ * seen in production on the `executor.runtime.*` spans, all of which were
+ * being collapsed to an opaque internal error before the model could act
+ * on them.
+ */
+const RUNTIME_SIGNATURES = [
+  "could not be cloned",
+  "does not support serialization",
+  "Could not serialize",
+  "exceeded CPU",
+  "exceeded memory",
+  "Too many concurrent dynamic workers",
+] as const;
+
+export type SandboxFailureKind = "compilation" | "runtime" | "internal";
+
+/**
+ * Signatures of the serialization subset of `RUNTIME_SIGNATURES`, used to
+ * split `SandboxRuntimeError` into its two telemetry classes: the user
+ * returned something that can't cross the sandbox boundary vs the isolate
+ * hit a CPU/memory/capacity limit.
+ */
+const SERIALIZATION_SIGNATURES = [
+  "could not be cloned",
+  "does not support serialization",
+  "Could not serialize",
+] as const;
+
+const sandboxRuntimeErrorKind = (message: string): ExecuteErrorKind =>
+  SERIALIZATION_SIGNATURES.some((signature) => message.includes(signature))
+    ? "serialization_error"
+    : "resource_limit";
+
+/**
+ * Classify a sandbox rejection so the runtime knows whether to surface
+ * its message descriptively (the user's mistake or a transient,
+ * safe-to-report condition) or collapse it to an opaque internal error (a
+ * genuine, unexpected sandbox defect). Tool-invocation failures never
+ * reach here: the sandbox reports those through its own result envelope,
+ * so this only sees module compile failures, return-value serialization
+ * failures, isolate resource limits, and capacity rejections. Anything
+ * unrecognized stays "internal" and opaque, preserving the host's
+ * failure-channel boundary.
+ */
+export const classifySandboxFailure = (
+  serialized: SerializedWorkerErrorValue,
+  message: string,
+): SandboxFailureKind => {
+  const name = serializedErrorName(serialized);
+  if (
+    name === "SyntaxError" ||
+    COMPILE_SIGNATURES.some((signature) => message.includes(signature))
+  ) {
+    return "compilation";
+  }
+  if (
+    name === "DataCloneError" ||
+    RUNTIME_SIGNATURES.some((signature) => message.includes(signature))
+  ) {
+    return "runtime";
+  }
+  return "internal";
+};
+
+/**
+ * Map a raw sandbox rejection (a thrown value from the worker loader or
+ * the `evaluate` RPC) to the typed error its classification calls for.
+ * Compilation and runtime conditions carry the verbatim message through
+ * the descriptive channel; unrecognized defects stay opaque.
+ */
+const toSandboxFailure = (
+  cause: unknown,
+): CodeCompilationError | SandboxRuntimeError | DynamicWorkerExecutionError => {
+  const serialized = serializeWorkerErrorValue(cause);
+  const message = renderTransportMessage(serialized);
+  switch (classifySandboxFailure(serialized, message)) {
+    case "compilation":
+      return new CodeCompilationError({ runtime: "dynamic-worker", message, cause });
+    case "runtime":
+      return new SandboxRuntimeError({ runtime: "dynamic-worker", message, cause });
+    default:
+      return new DynamicWorkerExecutionError({ message });
+  }
 };
 
 export const serializeWorkerCause = (cause: Cause.Cause<unknown>): SerializedWorkerError => {
@@ -368,6 +509,14 @@ export type RunPromise = <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
 export class ToolDispatcher extends RpcTarget {
   readonly #invoker: SandboxToolInvoker;
   readonly #runPromise: RunPromise;
+  // Number of tool round-trips currently in flight. The host-side execution
+  // timeout is suspended while this is > 0: whenever the sandbox is blocked
+  // here it is demonstrably not wedged (the host owns the continuation and
+  // will resume it), so neither a slow tool call nor a minutes-long approval
+  // pause (which manifests as an in-flight dispatch awaiting an elicitation
+  // response) should count against the unresponsive-sandbox backstop.
+  #inFlight = 0;
+  #lastReturnedAt = Date.now();
 
   constructor(invoker: SandboxToolInvoker, runPromise: RunPromise) {
     super();
@@ -375,7 +524,32 @@ export class ToolDispatcher extends RpcTarget {
     this.#runPromise = runPromise;
   }
 
+  /** True while at least one tool round-trip is awaiting the host. */
+  get isDispatching(): boolean {
+    return this.#inFlight > 0;
+  }
+
+  /**
+   * Epoch millis when the most recent tool round-trip returned control to the
+   * sandbox (or dispatcher construction time if none has). Combined with
+   * `isDispatching`, lets the host measure only the stretches where the sandbox
+   * is expected to be computing on its own.
+   */
+  get lastReturnedAt(): number {
+    return this.#lastReturnedAt;
+  }
+
   async call(path: string, args: unknown): Promise<WorkerRpcResponse> {
+    this.#inFlight += 1;
+    try {
+      return await this.#dispatch(path, args);
+    } finally {
+      this.#inFlight -= 1;
+      this.#lastReturnedAt = Date.now();
+    }
+  }
+
+  #dispatch(path: string, args: unknown): Promise<WorkerRpcResponse> {
     return this.#runPromise(
       Effect.try({
         try: () => rehydrateBinary(args),
@@ -433,36 +607,55 @@ const startDynamicWorker = (
   options: DynamicWorkerExecutorOptions,
   code: string,
   timeoutMs: number,
-): Effect.Effect<DynamicWorkerEntrypoint, DynamicWorkerExecutionError> =>
-  Effect.try({
-    try: (): DynamicWorkerEntrypoint => {
-      const recoveredBody = recoverExecutionBody(code);
-      // The dynamic Worker isolate only accepts plain JavaScript; TS type
-      // syntax in user code (`: T`, `as T`, generics) would otherwise
-      // surface as "Unexpected token ':'" inside `evaluate()` and bubble
-      // out via DynamicWorkerExecutionError. Stripping here gives the
-      // model a clear syntax-error message at the front door instead.
-      const strippedBody = stripTypeScript(recoveredBody);
-      const executorModule = buildExecutorModule(strippedBody, timeoutMs);
-      const { [ENTRY_MODULE]: _, ...safeModules } = options.modules ?? {};
+): Effect.Effect<
+  DynamicWorkerEntrypoint,
+  DynamicWorkerExecutionError | CodeCompilationError | SandboxRuntimeError
+> =>
+  Effect.gen(function* () {
+    // The dynamic Worker isolate only accepts plain JavaScript; TS type
+    // syntax in user code (`: T`, `as T`, generics) would otherwise
+    // surface as "Unexpected token ':'" inside `evaluate()`. Stripping
+    // here means valid TS just works. But this step is also where a
+    // genuine syntax error (smart quotes from a paste, an unbalanced
+    // brace, `const = 5`) first surfaces, with the parser's precise
+    // "Unexpected token (line:col)" message. That is the user's mistake,
+    // not a sandbox defect, so it gets its own `CodeCompilationError`
+    // and flows back through the descriptive `ExecuteResult.error`
+    // channel rather than collapsing to an opaque internal error.
+    const strippedBody = yield* Effect.try({
+      try: () => stripTypeScript(recoverExecutionBody(code)),
+      catch: (cause) =>
+        new CodeCompilationError({
+          runtime: "dynamic-worker",
+          message: renderTransportMessage(serializeWorkerErrorValue(cause)),
+          cause,
+        }),
+    });
 
-      const worker = options.loader.get(`executor-${crypto.randomUUID()}`, () => ({
-        compatibilityDate: "2025-06-01",
-        compatibilityFlags: ["nodejs_compat"],
-        mainModule: ENTRY_MODULE,
-        modules: {
-          ...safeModules,
-          [ENTRY_MODULE]: executorModule,
-        },
-        globalOutbound: options.globalOutbound ?? null,
-      }));
+    return yield* Effect.try({
+      try: (): DynamicWorkerEntrypoint => {
+        const executorModule = buildExecutorModule(strippedBody, timeoutMs);
+        const { [ENTRY_MODULE]: _, ...safeModules } = options.modules ?? {};
 
-      return asDynamicWorkerEntrypoint(worker.getEntrypoint());
-    },
-    catch: (cause) =>
-      new DynamicWorkerExecutionError({
-        message: renderTransportMessage(serializeWorkerErrorValue(cause)),
-      }),
+        const worker = options.loader.get(`executor-${crypto.randomUUID()}`, () => ({
+          compatibilityDate: "2025-06-01",
+          compatibilityFlags: ["nodejs_compat"],
+          mainModule: ENTRY_MODULE,
+          modules: {
+            ...safeModules,
+            [ENTRY_MODULE]: executorModule,
+          },
+          globalOutbound: options.globalOutbound ?? null,
+        }));
+
+        return asDynamicWorkerEntrypoint(worker.getEntrypoint());
+      },
+      // A compile error that escaped the strip step, or a capacity
+      // rejection, can surface here at worker startup rather than at
+      // `evaluate`. Classify it so the user-actionable reason reaches the
+      // model instead of an opaque internal error.
+      catch: toSandboxFailure,
+    });
   }).pipe(
     Effect.withSpan("executor.runtime.startup", {
       attributes: {
@@ -474,23 +667,134 @@ const startDynamicWorker = (
     }),
   );
 
+// ---------------------------------------------------------------------------
+// Host-side execution timeout (unresponsive-sandbox backstop)
+// ---------------------------------------------------------------------------
+
+/** The subset of `ToolDispatcher` state the host watchdog observes. */
+export type DispatcherActivity = {
+  readonly isDispatching: boolean;
+  readonly lastReturnedAt: number;
+};
+
+export type HostTimeoutOptions = {
+  /** Effective in-sandbox timeout bound the sandbox itself enforces. */
+  readonly timeoutMs: number;
+  /** Extra wall-clock beyond the bound before declaring the isolate wedged. */
+  readonly graceMs: number;
+  /** Dispatcher activity — the host clock is suspended while it is dispatching. */
+  readonly dispatcher: DispatcherActivity;
+  /** Poll interval for the watchdog. Defaults to 1s. */
+  readonly pollMs?: number;
+  /** Emitted once when the backstop fires. */
+  readonly onTimeout?: (info: { readonly elapsedMs: number }) => void;
+  /** Clock injection for tests. Defaults to `Date.now`. */
+  readonly now?: () => number;
+};
+
+/**
+ * Race a (typed) evaluate Effect against a host-side watchdog that fires only
+ * when the sandbox has gone unresponsive: no result and no host round-trip for
+ * `timeoutMs + graceMs` of continuous compute time. The watchdog's reference
+ * point advances every time a tool round-trip returns and is held at `now`
+ * while a round-trip is in flight (a slow tool call or an approval pause), so
+ * those never trip it. A true wedge (isolate evicted / OOM, RPC hung without
+ * rejecting, no further dispatch) leaves the reference point stationary and the
+ * watchdog fires, failing with a `SandboxHostTimeoutError`.
+ *
+ * Takes the evaluate step as a pre-built Effect (not a raw promise) so the
+ * caller keeps its own error classification, and so a test can drive it with an
+ * Effect wrapping a never-settling promise (no live WorkerLoader needed).
+ */
+export const runEvaluateWithHostTimeout = <A, E>(
+  evaluated: Effect.Effect<A, E>,
+  options: HostTimeoutOptions,
+): Effect.Effect<A, E | SandboxHostTimeoutError> =>
+  Effect.gen(function* () {
+    const now = options.now ?? Date.now;
+    const bound = Math.max(0, options.timeoutMs) + Math.max(0, options.graceMs);
+    const pollMs = Math.max(1, options.pollMs ?? 1_000);
+    const start = now();
+
+    const completion = evaluated.pipe(
+      Effect.map((value): TimeoutRace<A> => ({ kind: "done", value })),
+    );
+
+    // Poll the dispatcher's activity. `reference` is the latest instant from
+    // which the sandbox is expected to be computing on its own: execution
+    // start, bumped forward to each round-trip's return, and pinned to `now`
+    // for as long as a round-trip is outstanding. The watchdog fires when the
+    // sandbox has been on its own for `bound` ms without producing a result.
+    const watchdog: Effect.Effect<TimeoutRace<A>> = Effect.gen(function* () {
+      for (;;) {
+        yield* Effect.sleep(pollMs);
+        const current = now();
+        const reference = options.dispatcher.isDispatching
+          ? current
+          : Math.max(start, options.dispatcher.lastReturnedAt);
+        if (current - reference >= bound) {
+          return { kind: "timeout", elapsedMs: current - start };
+        }
+      }
+    });
+
+    const outcome = yield* Effect.raceFirst(completion, watchdog);
+    if (outcome.kind === "timeout") {
+      options.onTimeout?.({ elapsedMs: outcome.elapsedMs });
+      return yield* new SandboxHostTimeoutError({
+        runtime: "dynamic-worker",
+        message: `execution exceeded ${bound}ms (sandbox unresponsive)`,
+        timeoutMs: bound,
+        elapsedMs: outcome.elapsedMs,
+      });
+    }
+    return outcome.value;
+  });
+
+type TimeoutRace<A> =
+  | { readonly kind: "done"; readonly value: A }
+  | { readonly kind: "timeout"; readonly elapsedMs: number };
+
 const evaluate = (
   options: DynamicWorkerExecutorOptions,
   code: string,
   toolInvoker: SandboxToolInvoker,
-): Effect.Effect<ExecuteResult, DynamicWorkerExecutionError> => {
+): Effect.Effect<
+  ExecuteResult,
+  DynamicWorkerExecutionError | CodeCompilationError | SandboxRuntimeError | SandboxHostTimeoutError
+> => {
   const timeoutMs = Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 
   return Effect.gen(function* () {
     const context = yield* Effect.context<never>();
     const dispatcher = new ToolDispatcher(toolInvoker, Effect.runPromiseWith(context));
     const entrypoint = yield* startDynamicWorker(options, code, timeoutMs);
-    const response = yield* Effect.tryPromise({
+    // The evaluate RPC rejects for module compile failures that escaped the
+    // strip step, non-serializable return values, isolate resource limits, and
+    // capacity. All are the user's concern or transient, so classify and
+    // surface them descriptively rather than opaquely.
+    const evaluated = Effect.tryPromise({
       try: () => entrypoint.evaluate(dispatcher),
-      catch: (cause) =>
-        new DynamicWorkerExecutionError({
-          message: renderTransportMessage(serializeWorkerErrorValue(cause)),
-        }),
+      catch: toSandboxFailure,
+    });
+    const graceMs = Math.max(0, options.hostTimeoutGraceMs ?? HOST_TIMEOUT_GRACE_MS);
+    const response = yield* runEvaluateWithHostTimeout(evaluated, {
+      timeoutMs,
+      graceMs,
+      pollMs: options.hostTimeoutPollMs,
+      dispatcher,
+      onTimeout: ({ elapsedMs }) => {
+        // Structured, greppable event for the alerting workstream. Kept off the
+        // trace span (which is interrupted by the race) so it always lands.
+        // oxlint-disable-next-line no-console -- boundary: structured host-timeout telemetry event
+        console.error(
+          JSON.stringify({
+            event: "mcp_execution_host_timeout",
+            elapsedMs,
+            timeoutMs: timeoutMs + graceMs,
+          }),
+        );
+      },
     }).pipe(
       Effect.withSpan("executor.runtime.evaluate", {
         attributes: { "executor.runtime": "dynamic-worker" },
@@ -500,6 +804,9 @@ const evaluate = (
     return {
       result: error ? null : response.result,
       error,
+      ...(response.error
+        ? { errorKind: classifyThrownExecuteError(serializedErrorName(response.error.primary)) }
+        : {}),
       output:
         Array.isArray(response.output) && response.output.length > 0 ? response.output : undefined,
       logs: response.logs,
@@ -517,6 +824,39 @@ const runInDynamicWorker = (
   toolInvoker: SandboxToolInvoker,
 ): Effect.Effect<ExecuteResult, DynamicWorkerExecutionError> =>
   evaluate(options, code, toolInvoker).pipe(
+    // A compile error or a reportable sandbox runtime condition (a
+    // non-serializable result, a CPU/memory limit, capacity) is the
+    // user's own concern or transient, not a sandbox defect. Fold both
+    // into the success channel as a descriptive `ExecuteResult.error` so
+    // the precise reason reaches the model, exactly as a thrown runtime
+    // error does, instead of being collapsed to an opaque internal error
+    // by the host failure path. Unrecognized defects stay on
+    // `DynamicWorkerExecutionError` and remain opaque.
+    Effect.catchTags({
+      CodeCompilationError: (error) =>
+        Effect.succeed({
+          result: null,
+          error: error.message,
+          errorKind: "syntax_error",
+        } satisfies ExecuteResult),
+      SandboxRuntimeError: (error) =>
+        Effect.succeed({
+          result: null,
+          error: error.message,
+          errorKind: sandboxRuntimeErrorKind(error.message),
+        } satisfies ExecuteResult),
+      // A wedged isolate that the in-sandbox timer failed to catch is
+      // unrecoverable, but reporting it as a delivered, descriptive error beats
+      // the original symptom (open-ended silence). Fold it into the success
+      // channel like the other safe-to-report conditions so it reaches the
+      // model instead of collapsing to an opaque internal error.
+      SandboxHostTimeoutError: (error) =>
+        Effect.succeed({
+          result: null,
+          error: error.message,
+          errorKind: "timeout",
+        } satisfies ExecuteResult),
+    }),
     Effect.withSpan("executor.code.exec.dynamic_worker", {
       attributes: { "executor.runtime": "dynamic-worker" },
     }),
@@ -531,4 +871,7 @@ export const makeDynamicWorkerExecutor = (
 ): CodeExecutor<DynamicWorkerExecutionError> => ({
   execute: (code: string, toolInvoker: SandboxToolInvoker) =>
     runInDynamicWorker(options, code, toolInvoker),
+  // The effective in-sandbox bound, exposed so hosts can reason about the
+  // execution budget. `evaluate` clamps to a 100ms floor identically.
+  timeoutMs: Math.max(100, options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
 });

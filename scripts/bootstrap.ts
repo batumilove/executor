@@ -23,6 +23,13 @@ const run = (label: string, cmd: string, args: ReadonlyArray<string>) => {
 // apps' vite dev servers fail without in a fresh worktree.
 run("dependencies (+ prepare builds)", "bun", ["install"]);
 
+// Assert load-bearing patched dependencies actually installed in patched form.
+// A bun cache edge case can leave a stale, unpatched dist in node_modules even
+// though the lockfile records the patch (bun reports "no changes"). That would
+// silently drop the agents MCP transport hang fix; fail here so a fresh
+// checkout or worktree surfaces it immediately instead of at deploy time.
+run("verify patched deps", "bun", ["run", "scripts/check-patched-deps.ts"]);
+
 // e2e browser scenarios need Playwright's chromium; the cache is shared
 // per-machine so this is a fast no-op when already present.
 run("playwright chromium", "bunx", ["playwright", "install", "chromium"]);
@@ -30,5 +37,11 @@ run("playwright chromium", "bunx", ["playwright", "install", "chromium"]);
 if (!existsSync(resolve(repoRoot, "node_modules/.bin/vitest"))) {
   throw new Error("bootstrap: vitest missing after install — bun install likely failed");
 }
+
+// Point git at the tracked .githooks dir so the pre-commit hook auto-formats
+// staged code with oxfmt. hooksPath is local config, never cloned or copied
+// into worktrees, so every fresh checkout and agent worktree must re-set it;
+// without it, unformatted commits slip through and CI's `format` job fails.
+run("git hooks", "git", ["config", "core.hooksPath", ".githooks"]);
 
 console.log("\n[bootstrap] done — `cd e2e && bun run test` runs the full suite.");

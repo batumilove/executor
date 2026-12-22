@@ -7,6 +7,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { ResumeApprovalPage, ResumeApprovalPageView } from "../pages/resume-approval";
 import { getExecutorServerAuthorizationHeader } from "../api/server-connection";
 import type { ElicitationAction } from "../components/elicitation-approval";
+import { useExecutorDocumentTitle } from "../lib/document-title";
 
 const SearchParams = Schema.toStandardSchemaV1(
   Schema.Struct({
@@ -84,6 +85,7 @@ type LocalMcpResumeInput = {
   readonly executionId: string;
   readonly action: ElicitationAction;
   readonly content?: Record<string, unknown>;
+  readonly persist?: string;
 };
 
 const resumeLocalMcpExecution = Atom.fn<LocalMcpResumeInput>()((input) =>
@@ -105,7 +107,11 @@ const resumeLocalMcpExecution = Atom.fn<LocalMcpResumeInput>()((input) =>
             },
             body: JSON.stringify(
               input.action === "accept"
-                ? { action: input.action, content: input.content ?? {} }
+                ? {
+                    action: input.action,
+                    content: input.content ?? {},
+                    ...(input.persist === undefined ? {} : { persist: input.persist }),
+                  }
                 : { action: input.action },
             ),
           },
@@ -143,6 +149,7 @@ export const Route = createFileRoute("/{-$orgSlug}/resume/$executionId")({
 });
 
 function RouteComponent() {
+  useExecutorDocumentTitle("Resume");
   const { executionId } = Route.useParams();
   const { mcp_session_id: mcpSessionId } = Route.useSearch();
   if (mcpSessionId) {
@@ -157,12 +164,18 @@ function LocalMcpResumeApproval(props: { executionId: string; mcpSessionId: stri
   );
   const doResume = useAtomSet(resumeLocalMcpExecution, { mode: "promiseExit" });
   const resume = useCallback(
-    (executionId: string, action: ElicitationAction, content?: Record<string, unknown>) =>
+    (
+      executionId: string,
+      action: ElicitationAction,
+      content?: Record<string, unknown>,
+      persist?: string,
+    ) =>
       doResume({
         mcpSessionId: props.mcpSessionId,
         executionId,
         action,
         content,
+        persist,
       }),
     [doResume, props.mcpSessionId],
   );

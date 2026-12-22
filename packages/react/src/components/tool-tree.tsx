@@ -3,7 +3,7 @@ import { ChevronRightIcon, MoreHorizontalIcon, SearchIcon, XIcon } from "lucide-
 import type { EffectivePolicy, Owner, ToolPolicyAction } from "@executor-js/sdk/shared";
 import { ownerLabel, useOwnerDisplay } from "../api/owner-display";
 import { trackEvent } from "../api/analytics";
-import { toPolicyPattern } from "../lib/policy-pattern";
+import { accountPolicyPattern, toPolicyPattern } from "../lib/policy-pattern";
 import { Badge } from "./badge";
 import { Button } from "./button";
 import { Input } from "./input";
@@ -41,6 +41,9 @@ export interface ToolSummary {
   /** Name of the connection (account) that produced this tool. Present only in
    *  the account-grouped view; ignored in the flat tree. */
   readonly connection?: string;
+  /** Integration that produced this tool. Used to disambiguate same-name
+   *  connections from different integrations in grouped views. */
+  readonly integration?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -53,9 +56,10 @@ export interface ToolSummary {
 // ---------------------------------------------------------------------------
 
 export type AccountGroup = {
-  /** Stable key `${owner}:${connection}`. */
+  /** Stable key `${owner}:${integration}:${connection}`. */
   readonly key: string;
   readonly owner: Owner;
+  readonly integration: string;
   readonly connection: string;
   /** Section header, e.g. "Personal · axiom-mcp". */
   readonly label: string;
@@ -69,14 +73,18 @@ export type AccountGroup = {
  * Pure — unit-testable without React.
  */
 export const buildAccountGroups = (tools: readonly ToolSummary[]): readonly AccountGroup[] => {
-  const byKey = new Map<string, { owner: Owner; connection: string; tools: ToolSummary[] }>();
+  const byKey = new Map<
+    string,
+    { owner: Owner; integration: string; connection: string; tools: ToolSummary[] }
+  >();
   for (const tool of tools) {
     const owner: Owner = tool.owner ?? "org";
+    const integration = tool.integration ?? "";
     const connection = tool.connection ?? "";
-    const key = `${owner}:${connection}`;
+    const key = `${owner}:${integration}:${connection}`;
     let group = byKey.get(key);
     if (!group) {
-      group = { owner, connection, tools: [] };
+      group = { owner, integration, connection, tools: [] };
       byKey.set(key, group);
     }
     group.tools.push(tool);
@@ -85,14 +93,20 @@ export const buildAccountGroups = (tools: readonly ToolSummary[]): readonly Acco
   const ownerRank = (owner: Owner): number => (owner === "org" ? 0 : 1);
   return [...byKey.values()]
     .sort(
-      (a, b) => ownerRank(a.owner) - ownerRank(b.owner) || a.connection.localeCompare(b.connection),
+      (a, b) =>
+        ownerRank(a.owner) - ownerRank(b.owner) ||
+        a.integration.localeCompare(b.integration) ||
+        a.connection.localeCompare(b.connection),
     )
     .map((group) => ({
-      key: `${group.owner}:${group.connection}`,
+      key: `${group.owner}:${group.integration}:${group.connection}`,
       owner: group.owner,
+      integration: group.integration,
       connection: group.connection,
       label: group.connection
-        ? `${ownerLabel(group.owner)} · ${group.connection}`
+        ? `${ownerLabel(group.owner)} · ${
+            group.integration ? `${group.integration} / ` : ""
+          }${group.connection}`
         : ownerLabel(group.owner),
       tools: group.tools,
     }));
@@ -283,6 +297,10 @@ export function ToolTree(props: {
    *  emit the tool's full dotted id; group rows emit `prefix.*`. */
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
   onClearPolicy?: (pattern: string) => void;
+  /** Maps the displayed row path into the persisted policy pattern for the
+   *  flat tree. Ignored in the account-grouped view, where every row writes a
+   *  pattern pinned to its own account (`integration.<owner>.<conn>.<tool>`). */
+  patternForDisplay?: (displayPattern: string) => string;
   /** Sorted user-authored policies (most-precedent first). Used to
    *  decide whether a node has its own exact-pattern user rule today
    *  (so the menu can show a "Clear" option). Optional — when absent,
@@ -293,6 +311,8 @@ export function ToolTree(props: {
    *  beneath each section. The same tool name can appear under two accounts (NOT
    *  deduped). When false/unset, render one flat tree (unchanged). */
   groupByConnection?: boolean;
+  /** Label shown when this tree has no tools and no active filter. */
+  emptyLabel?: string;
 }) {
   const {
     tools,
@@ -300,6 +320,7 @@ export function ToolTree(props: {
     onSelect,
     onSetPolicy,
     onClearPolicy,
+    patternForDisplay = toPolicyPattern,
     policies,
     groupByConnection,
   } = props;
@@ -333,8 +354,20 @@ export function ToolTree(props: {
 
   // Keyboard shortcuts — `/` focuses search, Escape clears
   useEffect(() => {
+    const isEditing = (el: Element | null) =>
+      el instanceof HTMLElement &&
+      (el.isContentEditable ||
+        el.tagName === "INPUT" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "SELECT");
     const handler = (e: KeyboardEvent) => {
-      if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {
+      if (
+        e.key === "/" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !isEditing(document.activeElement)
+      ) {
         e.preventDefault();
         searchRef.current?.focus();
       }
@@ -358,6 +391,7 @@ export function ToolTree(props: {
     onSelect,
     onSetPolicy,
     onClearPolicy,
+    patternForDisplay,
     exactPatterns,
     search,
     terms,
@@ -392,27 +426,60 @@ export function ToolTree(props: {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {filteredTools.length === 0 ? (
           <div className="p-4 text-center text-xs text-muted-foreground">
-            {terms.length > 0 ? "No tools match your filter" : "No tools available"}
+            {terms.length > 0
+              ? "No tools match your filter"
+              : (props.emptyLabel ?? "No tools available")}
           </div>
         ) : groupByConnection ? (
-          accountGroups.map((group) => (
-            <section key={group.key}>
-              <header className="sticky top-0 z-10 flex items-center gap-2 border-b border-border/30 bg-muted/40 px-3 py-1.5 backdrop-blur-sm">
-                {ownerDisplay.showOwnerLabels ? (
-                  <Badge variant="outline" className="shrink-0 text-[10px]">
-                    {ownerLabel(group.owner)}
-                  </Badge>
-                ) : null}
-                <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
-                  {group.connection || ownerDisplay.label(group.owner)}
-                </span>
-                <span className="shrink-0 tabular-nums text-xs text-muted-foreground">
-                  {group.tools.length}
-                </span>
-              </header>
-              <ToolTreeBody key={group.key} tools={group.tools} {...bodyProps} />
-            </section>
-          ))
+          accountGroups.map((group) => {
+            // Rows inside an account section author rules for THAT account
+            // only: two connections of one integration are different
+            // credentials, so a rule set under one must not govern the other.
+            const accountPattern = accountPolicyPattern(group.owner, group.connection);
+            const wholeAccountPattern = accountPattern(`${group.integration}.*`);
+            const wholeAccountRule = exactPatterns.get(wholeAccountPattern);
+            const accountLabel =
+              group.integration && group.connection
+                ? `${group.integration} / ${group.connection}`
+                : group.connection || ownerDisplay.label(group.owner);
+            return (
+              <section key={group.key}>
+                <header className="group/tt-row sticky top-0 z-10 flex items-center gap-2 border-b border-border/30 bg-muted/40 px-3 py-1.5 backdrop-blur-sm">
+                  {ownerDisplay.showOwnerLabels ? (
+                    <Badge variant="outline" className="shrink-0 text-[10px]">
+                      {ownerLabel(group.owner)}
+                    </Badge>
+                  ) : null}
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+                    {accountLabel}
+                  </span>
+                  <span className="shrink-0 tabular-nums text-xs text-muted-foreground">
+                    {group.tools.length}
+                  </span>
+                  {onSetPolicy && group.integration && group.connection ? (
+                    <PolicyActionMenu
+                      pattern={wholeAccountPattern}
+                      current={wholeAccountRule}
+                      onSet={onSetPolicy}
+                      onClear={onClearPolicy}
+                      triggerLabel={`Set policy for ${accountLabel}`}
+                      triggerClassName={
+                        wholeAccountRule
+                          ? undefined
+                          : "opacity-0 group-hover/tt-row:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                      }
+                    />
+                  ) : null}
+                </header>
+                <ToolTreeBody
+                  key={group.key}
+                  tools={group.tools}
+                  {...bodyProps}
+                  patternForDisplay={accountPattern}
+                />
+              </section>
+            );
+          })
         ) : (
           <ToolTreeBody tools={filteredTools} {...bodyProps} />
         )}
@@ -433,6 +500,7 @@ function ToolTreeBody(props: {
   onSelect: (toolId: string) => void;
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
   onClearPolicy?: (pattern: string) => void;
+  patternForDisplay: (displayPattern: string) => string;
   exactPatterns: ReadonlyMap<string, ToolPolicyAction>;
   search: string;
   terms: readonly string[];
@@ -444,6 +512,7 @@ function ToolTreeBody(props: {
     onSelect,
     onSetPolicy,
     onClearPolicy,
+    patternForDisplay,
     exactPatterns,
     search,
     terms,
@@ -510,7 +579,8 @@ function ToolTreeBody(props: {
             search={search}
             onSetPolicy={onSetPolicy}
             onClearPolicy={onClearPolicy}
-            exactRule={exactPatterns.get(toPolicyPattern(row.tool.name))}
+            patternForDisplay={patternForDisplay}
+            exactRule={exactPatterns.get(patternForDisplay(row.tool.name))}
           />
         ) : (
           <ToolGroupRow
@@ -524,7 +594,8 @@ function ToolTreeBody(props: {
             search={search}
             onSetPolicy={onSetPolicy}
             onClearPolicy={onClearPolicy}
-            exactRule={exactPatterns.get(toPolicyPattern(`${row.path}.*`))}
+            patternForDisplay={patternForDisplay}
+            exactRule={exactPatterns.get(patternForDisplay(`${row.path}.*`))}
           />
         ),
       )}
@@ -610,6 +681,7 @@ function ToolGroupRow(props: {
   search: string;
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
   onClearPolicy?: (pattern: string) => void;
+  patternForDisplay: (displayPattern: string) => string;
   exactRule?: ToolPolicyAction;
 }) {
   const showActions = !!props.onSetPolicy;
@@ -647,7 +719,7 @@ function ToolGroupRow(props: {
           )}
         >
           <PolicyActionMenu
-            pattern={toPolicyPattern(`${props.path}.*`)}
+            pattern={props.patternForDisplay(`${props.path}.*`)}
             current={props.exactRule}
             onSet={props.onSetPolicy!}
             onClear={props.onClearPolicy}
@@ -668,6 +740,7 @@ function ToolLeafRow(props: {
   search: string;
   onSetPolicy?: (pattern: string, action: ToolPolicyAction) => void;
   onClearPolicy?: (pattern: string) => void;
+  patternForDisplay: (displayPattern: string) => string;
   exactRule?: ToolPolicyAction;
 }) {
   const label = props.tool.name.split(".").pop() ?? props.tool.name;
@@ -719,7 +792,7 @@ function ToolLeafRow(props: {
           )}
         >
           <PolicyActionMenu
-            pattern={toPolicyPattern(props.tool.name)}
+            pattern={props.patternForDisplay(props.tool.name)}
             current={props.exactRule}
             onSet={props.onSetPolicy!}
             onClear={props.onClearPolicy}

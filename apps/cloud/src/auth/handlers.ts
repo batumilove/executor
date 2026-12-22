@@ -1,6 +1,8 @@
+import { ADMIN_MFA_COOKIE, readAdminMfaProof } from "./admin-mfa-proof";
 import { HttpApi, HttpApiBuilder } from "effect/unstable/httpapi";
-import { HttpServerResponse } from "effect/unstable/http";
-import { Duration, Effect, Predicate } from "effect";
+import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http";
+import { Clock, Duration, Effect, Predicate } from "effect";
+import { isValidOrgSlug } from "@executor-js/api";
 
 import {
   AUTH_PATHS,
@@ -8,28 +10,40 @@ import {
   CloudAuthPublicApi,
   McpExecutionNotFoundError,
   McpSessionForbiddenError,
+  OrganizationDeletionForbidden,
+  OrganizationCreationMoved,
+  OrganizationDeletionIncomplete,
+  OrganizationFrozen,
+  OrganizationStateUnavailable,
+  ORGANIZATION_CREATION_MOVED_MESSAGE,
 } from "./api";
-import { NoOrganization } from "@executor-js/api/server";
+import { MemberDirectory, NoOrganization } from "@executor-js/api/server";
 // Pure constants/codec module (no React) — safe in the backend graph.
 import { AUTH_HINT_COOKIE } from "@executor-js/react/multiplayer/auth-hint";
 import { SessionContext, SessionCookies } from "./middleware";
 import { encodeLoginState, decodeLoginState } from "./login-state";
 import { safeReturnTo } from "./return-to";
 import { UserStoreService } from "./context";
+import { mirrorMembership, mirrorSignIn } from "./mirror-feeders";
 import { env } from "cloudflare:workers";
 import { WorkOSError } from "./errors";
-import { WorkOSClient } from "./workos";
-import { AutumnService } from "../extensions/billing/service";
+import { WorkOSClient, isPendingOrganizationInvitation } from "./workos";
+import { AutumnService, autumnStatusOf } from "../extensions/billing/service";
+import { forkReportMemberSeats } from "../extensions/billing/member-seats";
+import { LAST_ORG_COOKIE } from "./last-org-cookie";
 import {
-  hasPaidOrganizationSubscription,
-  isOverFreeOrganizationLimit,
-  shouldApplyFreeOrganizationLimit,
-} from "../extensions/billing/plans";
-import { authorizeOrganization, resolveOrganization } from "./organization";
-import type {
-  McpSessionApprovalResult,
-  McpSessionResumeApprovalResult,
-} from "../mcp/session-durable-object";
+  ORG_SELECTOR_HEADER,
+  authorizeOrganization,
+  authorizeOrganizationSelector,
+  markOrganizationDeleted,
+  resolveOrganization,
+  type AuthorizeOrganizationOptions,
+} from "./organization";
+import { mcpSessionStub } from "@executor-js/cloudflare/mcp/session-stub";
+import { liveV2ImportSource, v2ImportAnswer } from "./v2-import";
+import { liveV2MovedSource } from "./v2-moved";
+import { assertOrgWritable, orgFreezeRefusal } from "../org/move-to-v2";
+import { v2SignUpUrl } from "../edge/marketing";
 
 const COOKIE_OPTIONS = {
   path: "/",
@@ -82,34 +96,45 @@ const timingSafeEqual = (a: string, b: string): boolean => {
   return diff === 0;
 };
 
-const requireSessionOrganizationId = Effect.gen(function* () {
-  const session = yield* SessionContext;
-  if (!session.organizationId) {
-    return yield* new NoOrganization();
-  }
-  return {
-    ...session,
-    organizationId: session.organizationId,
-  };
-});
+const requestHeaders = Effect.map(HttpServerRequest.HttpServerRequest.asEffect(), (req) => ({
+  ...req.headers,
+}));
 
-const getMcpSessionStub = (mcpSessionId: string) =>
-  Effect.try({
-    try: () => {
-      const ns = env.MCP_SESSION;
-      return ns.get(ns.idFromString(mcpSessionId));
-    },
-    catch: () => undefined,
-  }).pipe(Effect.orElseSucceed(() => null));
+const firstPathSegment = (path: string): string | null => {
+  const pathname = path.split(/[?#]/, 1)[0] ?? "";
+  const segment = pathname.split("/")[1];
+  return segment && isValidOrgSlug(segment) ? segment : null;
+};
 
-const requireMcpSessionStub = (mcpSessionId: string, executionId: string) =>
+const requestedOrgSelectorFromReturnTo = (returnTo: string): string | null =>
+  firstPathSegment(returnTo);
+
+const selectedOrganization = (options: AuthorizeOrganizationOptions = {}) =>
   Effect.gen(function* () {
-    const stub = yield* getMcpSessionStub(mcpSessionId);
-    if (!stub) {
-      return yield* new McpExecutionNotFoundError({ executionId });
+    const session = yield* SessionContext;
+    const headers = yield* requestHeaders;
+    const selector = headers[ORG_SELECTOR_HEADER] ?? session.organizationId;
+    if (!selector) {
+      return yield* new NoOrganization();
     }
-    return stub;
+
+    const org = yield* authorizeOrganizationSelector(session.accountId, selector, options).pipe(
+      Effect.catch(() => Effect.fail(new NoOrganization())),
+    );
+    if (!org) {
+      return yield* new NoOrganization();
+    }
+
+    return {
+      ...session,
+      organizationId: org.id,
+      memberRole: org.memberRole,
+    };
   });
+
+const requireSelectedOrganization = selectedOrganization();
+
+const getMcpSessionStub = (mcpSessionId: string) => mcpSessionStub(env.MCP_SESSION, mcpSessionId);
 
 const failMcpApprovalResult = (
   result: { readonly status: "not_found" | "forbidden" },
@@ -132,8 +157,8 @@ const deleteResponseCookie = (response: HttpServerResponse.HttpServerResponse, n
   HttpServerResponse.setCookieUnsafe(response, name, "", DELETE_COOKIE_OPTIONS);
 
 // ---------------------------------------------------------------------------
-// Single non-protected API surface — public (login/callback) + session
-// (me/logout/organizations/switch-organization). The session group has SessionAuth on it.
+// Single non-protected API surface — public (login/callback/logout) + session
+// (me/organizations/switch-organization). The session group has SessionAuth on it.
 // ---------------------------------------------------------------------------
 
 export const NonProtectedApi = HttpApi.make("cloudWeb").add(CloudAuthPublicApi).add(CloudAuthApi);
@@ -173,58 +198,114 @@ export const CloudAuthPublicHandlers = HttpApiBuilder.group(
         Effect.gen(function* () {
           const workos = yield* WorkOSClient;
           const users = yield* UserStoreService;
+          // Hosted invitations can start at WorkOS without app-issued state.
+          // Discard that unbound code and start a fresh browser-bound login.
+          // Exchanging it here would allow login CSRF.
+          if (query.state === undefined) {
+            return deleteResponseCookie(
+              HttpServerResponse.redirect(AUTH_PATHS.login, { status: 302 }),
+              STATE_COOKIE,
+            );
+          }
+
           const cookieState = request.cookies[STATE_COOKIE] ?? null;
-          // CSRF check is only enforced when the redirect carries a state
-          // value — some WorkOS-initiated redirects don't include one.
-          // When state is present, it MUST match the cookie we set on
-          // /login.
-          if (query.state !== undefined) {
-            if (!cookieState || !timingSafeEqual(cookieState, query.state)) {
-              return deleteResponseCookie(
-                HttpServerResponse.text("Invalid login state", { status: 400 }),
-                STATE_COOKIE,
-              );
-            }
+          // Only exchange codes bound to the state cookie set on /login.
+          if (!cookieState || !timingSafeEqual(cookieState, query.state)) {
+            return deleteResponseCookie(
+              HttpServerResponse.text("Invalid login state", { status: 400 }),
+              STATE_COOKIE,
+            );
           }
 
           const result = yield* workos.authenticateWithCode(query.code);
 
-          // Mirror the account locally
-          yield* users.use((s) => s.ensureAccount(result.user.id));
+          // ONE membership list for the whole callback. It feeds the mirror
+          // (the user + every org they hold a membership in, all already in
+          // hand) and it is the membership check for every landing-org
+          // candidate below, so the callback makes no per-candidate WorkOS
+          // call. The user's account row is minted by the mirror's user
+          // upsert. The list's fetch instant, taken before the read, stamps
+          // the organization names it carries (see `mirrorSignIn`).
+          const fetchedAt = new Date(yield* Clock.currentTimeMillis);
+          const memberships = yield* workos.listUserMemberships(result.user.id);
+          yield* mirrorSignIn(result.user, memberships.data, fetchedAt);
 
           let sealedSession = result.sealedSession;
 
-          // If the auth response didn't surface an org but the user is already
-          // an *active* member of one, rehydrate the session with it. Pending
-          // memberships (which represent unaccepted invitations on WorkOS's
-          // side) are skipped — refreshing into one 400s, and silently
-          // attaching an unaccepted org would also bypass invite consent.
-          // If they have no active memberships, leave the session org-less —
-          // AuthGate's onboarding flow surfaces pending invites and the
-          // create-org form. We never auto-create organizations on login.
-          if (!result.organizationId && sealedSession) {
-            const memberships = yield* workos.listUserMemberships(result.user.id);
+          // Resume where the SSR gate interrupted them. The state passed the
+          // CSRF check above, but it's still a
+          // round-tripped value, so the returnTo inside it is re-validated like
+          // any other untrusted path.
+          const returnTo = safeReturnTo(decodeLoginState(query.state)?.returnTo) ?? "/";
+          const requestedOrgSelector = requestedOrgSelectorFromReturnTo(returnTo);
+
+          // An org SLUG (both candidate sources below are slug-validated, so
+          // an `org_…` id never reaches here) resolves to its id only when the
+          // list above holds an ACTIVE membership in it. Pending memberships
+          // are skipped because refreshing into one 400s and would bypass
+          // invite consent. A slug that fails to resolve (unknown, or a store
+          // hiccup) is not a candidate, the same as an org the user is not in.
+          const activeOrganizationIds = new Set(
+            memberships.data.filter((m) => m.status === "active").map((m) => m.organizationId),
+          );
+          const activeOrganizationFor = (slug: string) =>
+            users
+              .use("getOrganizationBySlug", (s) => s.getOrganizationBySlug(slug))
+              .pipe(
+                Effect.map((org) => (org && activeOrganizationIds.has(org.id) ? org.id : null)),
+                Effect.orElseSucceed(() => null),
+              );
+
+          // Prefer the org in the URL that sent the user to login. If the URL
+          // is bare, or not an org route, prefer the org this browser last
+          // worked in (the last-org cookie — it outlives the session precisely
+          // so a fresh login lands where the user left off), then WorkOS's
+          // org, then the first active membership for org-less sessions.
+          // The cookie is membership-checked like any selector, so a stale
+          // one just falls through.
+          let targetOrganizationId = requestedOrgSelector
+            ? yield* activeOrganizationFor(requestedOrgSelector)
+            : null;
+          if (!targetOrganizationId && !requestedOrgSelector) {
+            const lastOrgSlug = request.cookies[LAST_ORG_COOKIE];
+            targetOrganizationId =
+              lastOrgSlug && isValidOrgSlug(lastOrgSlug)
+                ? yield* activeOrganizationFor(lastOrgSlug)
+                : null;
+          }
+          targetOrganizationId ??= result.organizationId ?? null;
+          if (!targetOrganizationId && !requestedOrgSelector) {
             const existingActive = memberships.data.find((m) => m.status === "active");
-            if (existingActive) {
-              // Best-effort refresh — if WorkOS rejects (e.g. the membership
-              // was just revoked), fall through to an org-less session rather
-              // than 500ing the entire callback.
-              const refreshed = yield* workos
-                .refreshSession(sealedSession, existingActive.organizationId)
-                .pipe(Effect.orElseSucceed(() => null));
-              if (refreshed) sealedSession = refreshed;
-            }
+            targetOrganizationId = existingActive?.organizationId ?? null;
+          }
+
+          // Seat changes the app never sees a mutation for (invitation
+          // acceptance in AuthKit, SSO JIT provisioning, join by domain,
+          // WorkOS dashboard edits) all end in a sign-in, so every login
+          // reconciles the landed org's billed seat count. Forked: billing
+          // must not delay the login.
+          if (targetOrganizationId) {
+            yield* forkReportMemberSeats(targetOrganizationId);
+          }
+
+          if (
+            targetOrganizationId &&
+            targetOrganizationId !== result.organizationId &&
+            sealedSession
+          ) {
+            // Best-effort refresh: if WorkOS rejects, fall through with the
+            // original session instead of 500ing the entire callback.
+            const refreshed = yield* workos
+              .refreshSession(sealedSession, targetOrganizationId)
+              .pipe(Effect.orElseSucceed(() => null));
+            if (refreshed) sealedSession = refreshed;
           }
 
           if (!sealedSession) {
-            return HttpServerResponse.text("Failed to create session", { status: 500 });
+            return HttpServerResponse.text("Failed to create session", {
+              status: 500,
+            });
           }
-
-          // Resume where the SSR gate interrupted them. The state passed the
-          // CSRF check above whenever it's present, but it's still a
-          // round-tripped value — so the returnTo inside it is re-validated
-          // like any other untrusted path.
-          const returnTo = safeReturnTo(decodeLoginState(query.state)?.returnTo) ?? "/";
 
           return deleteResponseCookie(
             setResponseCookie(
@@ -234,6 +315,47 @@ export const CloudAuthPublicHandlers = HttpApiBuilder.group(
               RESPONSE_COOKIE_OPTIONS,
             ),
             STATE_COOKIE,
+          );
+        }),
+      )
+      .handleRaw("logout", ({ request }) =>
+        Effect.gen(function* () {
+          const workos = yield* WorkOSClient;
+          // The session this browser presents, NOT one the middleware vouched
+          // for — signing out of a session that has already ended must still
+          // sign the browser out (see the group declaration in ./api.ts).
+          const sealedSession = request.cookies["wos-session"] ?? "";
+
+          // WorkOS's documented sign-out: send the browser through the WorkOS
+          // logout endpoint, which ends the AuthKit session upstream and then
+          // redirects to the registered sign-out URL. Without this hop, the
+          // hosted session survives and the next "Sign in" silently
+          // re-authenticates (issue #1445). Fail-open when the cookie won't
+          // unseal — there is then nothing to end upstream, and local sign-out
+          // must still complete, so fall back to "/".
+          const origin = env.VITE_PUBLIC_SITE_URL ?? "";
+          const logoutUrl = sealedSession
+            ? yield* workos.logoutUrl(sealedSession, origin ? `${origin}/` : undefined)
+            : null;
+
+          const response = HttpServerResponse.redirect(logoutUrl ?? "/", {
+            status: 302,
+          });
+
+          // Drop only what this browser actually presented. Both cookies are
+          // SameSite=Lax, so a cross-site form POST carries neither — it gets
+          // the bare redirect and cannot be used to sign anyone out.
+          if (!sealedSession && request.cookies[AUTH_HINT_COOKIE] === undefined) return response;
+
+          // The auth-hint travels with the session: leaving it behind would
+          // make the next page load optimistically paint the app shell for a
+          // signed-out browser.
+          return deleteResponseCookie(
+            deleteResponseCookie(
+              HttpServerResponse.setHeader(response, "Clear-Site-Data", '"cache", "storage"'),
+              "wos-session",
+            ),
+            AUTH_HINT_COOKIE,
           );
         }),
       )
@@ -282,29 +404,31 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
           };
         }),
       )
-      .handleRaw("logout", () =>
-        Effect.succeed(
-          // The auth-hint travels with the session: leaving it behind would
-          // make the next page load optimistically paint the app shell for a
-          // signed-out browser.
-          deleteResponseCookie(
-            deleteResponseCookie(HttpServerResponse.redirect("/", { status: 302 }), "wos-session"),
-            AUTH_HINT_COOKIE,
-          ),
-        ),
-      )
       .handle("organizations", () =>
         Effect.gen(function* () {
-          const workos = yield* WorkOSClient;
+          const directory = yield* MemberDirectory;
           const session = yield* SessionContext;
 
-          const memberships = yield* workos.listUserMemberships(session.accountId);
+          // The caller's memberships (active + pending, as WorkOS listed them
+          // before) from the local mirror — one indexed read, no WorkOS call.
+          const memberships = yield* directory.membershipsOf(session.accountId);
           // Resolve through the mirror (not WorkOS directly) so each org's
           // URL slug is minted/read — the switcher navigates to `/<slug>`.
+          // An org marked deleted (its deletion is in progress or failed
+          // part-way, see deleteOrganization) refuses every session, so it
+          // is not a place the switcher can go.
           const organizations = yield* Effect.all(
-            memberships.data.map((m) =>
+            memberships.map((m) =>
               resolveOrganization(m.organizationId).pipe(
-                Effect.map((org) => ({ id: org.id, name: org.name, slug: org.slug })),
+                Effect.map((org) =>
+                  org.deletedAt === null
+                    ? {
+                        id: org.id,
+                        name: org.name,
+                        slug: org.slug,
+                      }
+                    : null,
+                ),
                 Effect.orElseSucceed(() => null),
               ),
             ),
@@ -317,78 +441,192 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
           };
         }),
       )
-      .handle("createOrganization", ({ payload }) =>
+      .handle("v2Import", () =>
+        Effect.gen(function* () {
+          const session = yield* requireSelectedOrganization;
+          return yield* v2ImportAnswer({
+            env,
+            importSource: liveV2ImportSource,
+            movedSource: liveV2MovedSource,
+            userId: session.accountId,
+            organizationId: session.organizationId,
+          });
+        }),
+      )
+      // v1 creates no organizations; Executor v2 does. Nothing is written to
+      // WorkOS, the mirror or billing: the request is answered with where to go.
+      .handle("createOrganization", () =>
+        Effect.fail(
+          new OrganizationCreationMoved({
+            message: ORGANIZATION_CREATION_MOVED_MESSAGE,
+            url: v2SignUpUrl(env)?.href ?? null,
+          }),
+        ),
+      )
+      .handle("deleteOrganization", ({ payload }) =>
         Effect.gen(function* () {
           const workos = yield* WorkOSClient;
           const users = yield* UserStoreService;
-          const session = yield* SessionContext;
           const autumn = yield* AutumnService;
 
-          const name = payload.name.trim();
-          const memberships = yield* workos.listUserMemberships(session.accountId);
-          const activeMemberships = memberships.data.filter(
-            (membership) => membership.status === "active",
+          // Target the caller's currently-selected org (honors the org-selector
+          // header, same as the other org-scoped auth handlers). NoOrganization
+          // when the session has no org to act on. An org already MARKED
+          // deleted still resolves here — and only here — so an admin whose
+          // earlier attempt failed after the mark can send it again and finish.
+          const session = yield* selectedOrganization({ deleted: "allow" });
+          const organizationId = session.organizationId;
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const verifiedSession = yield* workos.authenticateSealedSession(session.sealedSession);
+          const proof = verifiedSession
+            ? yield* readAdminMfaProof(
+                env.WORKOS_COOKIE_PASSWORD,
+                { userId: verifiedSession.userId, sessionId: verifiedSession.sessionId },
+                "verified",
+                request.cookies[ADMIN_MFA_COOKIE],
+                yield* Clock.currentTimeMillis,
+              )
+            : null;
+          if (!proof) return yield* new OrganizationDeletionForbidden();
+
+          // Admin-only. `requireSelectedOrganization` already read the caller's
+          // mirrored membership, required it ACTIVE (a pending admin invite is
+          // not an admin) and reported its role, so the gate is that one
+          // value: a member removed or demoted moments ago is denied once the
+          // write-through or the Events reconciler has landed the change.
+          if (session.memberRole !== "admin") {
+            return yield* new OrganizationDeletionForbidden();
+          }
+
+          // The typed confirmation must match the org's current name — the same
+          // label the settings page shows. Trimmed on both sides.
+          const org = yield* users.use("getOrganization", (s) => s.getOrganization(organizationId));
+          if (!org || payload.confirmName.trim() !== org.name.trim()) {
+            return yield* new OrganizationDeletionForbidden();
+          }
+
+          // An organization moving to v2 (or moved) is not deleted from
+          // under the move: v2 is copying it, or already serves it.
+          yield* assertOrgWritable(organizationId).pipe(
+            Effect.catchTags({
+              OrgFrozenError: (error) => {
+                const refusal = orgFreezeRefusal(error);
+                return Effect.fail(
+                  new OrganizationFrozen({ code: refusal.code, message: refusal.message }),
+                );
+              },
+              OrgMoveStateReadError: (error) => {
+                const refusal = orgFreezeRefusal(error);
+                return Effect.fail(
+                  new OrganizationStateUnavailable({
+                    code: refusal.code,
+                    message: refusal.message,
+                  }),
+                );
+              },
+            }),
           );
 
-          if (isOverFreeOrganizationLimit(activeMemberships)) {
-            const paidOrganizationIds = yield* Effect.all(
-              activeMemberships.map((membership) =>
-                autumn
-                  .use((client) =>
-                    client.customers.getOrCreate({ customerId: membership.organizationId }),
-                  )
-                  .pipe(
-                    Effect.map((customer) =>
-                      hasPaidOrganizationSubscription(customer.subscriptions)
-                        ? membership.organizationId
-                        : null,
-                    ),
+          // Four steps, each idempotent, so a request that failed part-way
+          // can be sent again and finish the job. The local purge is the LAST
+          // step that can fail: it removes the org's membership rows — the
+          // admin's own among them, the row that admits the retry above — so
+          // nothing that can fail may run after it, or the retry it needs
+          // would be refused at the door. And the WorkOS delete comes AFTER
+          // billing: it is the one step that makes the org unrecoverable
+          // outside this database, so nothing that can fail runs between it
+          // and the purge except the purge itself — a billing failure leaves
+          // the WorkOS org intact, the memberships still live there, and the
+          // retry admitted by WorkOS and mirror alike.
+          //
+          // 1. Mark the org deleted LOCALLY. Membership is authorized from the
+          //    local mirror (`authorizeOrganization`), not from WorkOS, so
+          //    this — not the WorkOS delete — is what revokes every member's
+          //    access, and it happens before anything that can fail leaves
+          //    the org half-deleted. From here on every session is refused
+          //    at once, whether or not the steps below land.
+          yield* markOrganizationDeleted(organizationId);
+
+          // 2. Cancel billing. A 404 — "no such customer" — is a retry after
+          //    this step landed (or an org that was never provisioned):
+          //    nothing to cancel, and not a failure. Matched on the status,
+          //    not Autumn's `customer_not_found` code, because the delete
+          //    endpoint answers an unknown customer with a bare 404 (and the
+          //    Autumn emulator serves no delete route at all). Any other
+          //    Autumn failure surfaces as an incomplete deletion: the WorkOS
+          //    delete and the purge below must not run until billing is
+          //    cancelled, because after them the admin can no longer send
+          //    the request again.
+          yield* autumn
+            .use((client) => client.customers.delete({ customerId: organizationId }))
+            .pipe(
+              Effect.catchIf(
+                (failure) =>
+                  Predicate.isTagged(failure, "AutumnCustomerNotFoundError") ||
+                  autumnStatusOf(failure) === 404,
+                () =>
+                  Effect.logInfo(
+                    "deleteOrganization: Autumn has no customer for the org; nothing to cancel",
+                    { organizationId },
                   ),
               ),
-              { concurrency: 3 },
-            ).pipe(
-              Effect.catchTag("AutumnError", () => Effect.fail(new WorkOSError())),
-              Effect.map((ids) => new Set(ids.filter(Predicate.isNotNull))),
+              Effect.tapError(() =>
+                Effect.logError(
+                  "deleteOrganization: org marked deleted but the Autumn customer could not be deleted; retry the deletion",
+                  { organizationId },
+                ),
+              ),
+              Effect.mapError(() => new OrganizationDeletionIncomplete({ step: "billing" })),
             );
 
-            if (shouldApplyFreeOrganizationLimit(activeMemberships, paidOrganizationIds)) {
-              return yield* new WorkOSError();
-            }
-          }
-
-          const org = yield* workos.createOrganization(name);
-          yield* workos.createMembership(org.id, session.accountId, "admin");
-          // `upsertOrganization` mints the slug at insert — no separate heal step.
-          const mirrored = yield* users.use((s) =>
-            s.upsertOrganization({ id: org.id, name: org.name }),
-          );
-
-          // Try to attach the new org to the current session. This can fail
-          // (or silently return a session still scoped to the old org) when
-          // the caller's current session is stale — most commonly after the
-          // user was removed from the org their cookie is pinned to. In that
-          // case we can't repair the session in-place, so we clear the
-          // cookie and fail loudly; the frontend will bounce to login and
-          // the callback's rehydrate path will pick up the new membership.
-          const refreshed = yield* workos.refreshSession(session.sealedSession, org.id);
-          const verified = refreshed ? yield* workos.authenticateSealedSession(refreshed) : null;
-
-          if (!refreshed || !verified || verified.organizationId !== org.id) {
-            yield* Effect.logWarning(
-              "createOrganization: unable to attach new org to current session",
-              {
-                userId: session.accountId,
-                newOrgId: org.id,
-                refreshReturnedSession: refreshed != null,
-                verifiedOrgId: verified?.organizationId ?? null,
-              },
+          // 3. Delete the WorkOS org (cascades its memberships, invitations,
+          //    and domains there). "Already deleted" (404) is a retry after
+          //    the purge failed, not a failure: fall through.
+          yield* workos
+            .deleteOrganization(organizationId)
+            .pipe(
+              Effect.catchTag("WorkOSError", (error) =>
+                error.status === 404
+                  ? Effect.logInfo(
+                      "deleteOrganization: WorkOS org already deleted; finishing the deletion",
+                      { organizationId },
+                    )
+                  : Effect.fail(error),
+              ),
             );
-            (yield* SessionCookies).set("wos-session", "", DELETE_COOKIE_OPTIONS);
-            return yield* new WorkOSError();
-          }
 
-          (yield* SessionCookies).set("wos-session", refreshed, RESPONSE_COOKIE_OPTIONS);
-          return { id: org.id, name: org.name, slug: mirrored.slug };
+          // 4. Purge all local tenant data, secrets, and the org's memberships
+          //    in one transaction, keeping the org row as a tombstone marked
+          //    deleted (step 1's mark stands; a login that fetched its
+          //    membership list before the deletion cannot re-mint the org
+          //    afterwards). If this fails, the org is already unreachable
+          //    (step 1) but its secrets/tenant rows linger — alert loudly,
+          //    surface the failure, and the admin retries: the transaction
+          //    rolled back, so their membership row still admits them (read
+          //    from the mirror even while it is not ready — WorkOS no longer
+          //    lists the org's members); step 1 keeps its mark, and steps 2
+          //    and 3 tolerate the gone customer and org, so the retry reaches
+          //    this purge again.
+          const deletedAt = new Date(yield* Clock.currentTimeMillis);
+          yield* users
+            .use("deleteOrganizationCascade", (s) =>
+              s.deleteOrganizationCascade(organizationId, deletedAt),
+            )
+            .pipe(
+              Effect.tapError(() =>
+                Effect.logError(
+                  "deleteOrganization: org marked deleted, removed from WorkOS and Autumn, but local purge failed, tenant data and secrets orphaned; retry the deletion",
+                  { organizationId },
+                ),
+              ),
+            );
+
+          // The caller's session is pinned to the now-deleted org — clear it so
+          // the browser bounces to login and rehydrates to another membership
+          // (or, with none left, is sent on to Executor v2).
+          (yield* SessionCookies).set("wos-session", "", DELETE_COOKIE_OPTIONS);
+
+          return { success: true };
         }),
       )
       .handle("pendingInvitations", () =>
@@ -397,9 +635,7 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
           const session = yield* SessionContext;
 
           const invitations = yield* workos.listInvitationsByEmail(session.email);
-          const pending = invitations.data.filter(
-            (i) => i.state === "pending" && i.organizationId !== null,
-          );
+          const pending = invitations.data.filter(isPendingOrganizationInvitation);
 
           // Resolve org names + inviter identities in parallel. Treat
           // individual failures as "skip the field" rather than failing the
@@ -411,7 +647,7 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
             pending.map((inv) =>
               Effect.gen(function* () {
                 const org = yield* workos
-                  .getOrganization(inv.organizationId!)
+                  .getOrganization(inv.organizationId)
                   .pipe(Effect.orElseSucceed(() => null));
                 if (!org) return null;
                 const inviter = inv.inviterUserId
@@ -460,14 +696,40 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
           // Mirror the org locally so domain tables can FK against it; the
           // upsert mints the slug at insert — no separate heal step.
           const org = yield* workos.getOrganization(invitation.organizationId);
-          const mirrored = yield* users.use((s) =>
-            s.upsertOrganization({ id: org.id, name: org.name }),
+          const mirrored = yield* users.use("upsertOrganization", (s) =>
+            s.upsertOrganization({
+              id: org.id,
+              name: org.name,
+              updatedAt: new Date(org.updatedAt),
+            }),
           );
 
-          // Attach the just-accepted org to the current session. Same shape
-          // as createOrganization: refresh + verify; if we can't pin the
-          // session in-place, clear the cookie and let the user bounce
-          // through login again. The acceptance has already succeeded
+          // Write-through: acceptance returns the invitation, not the
+          // membership it activated, so this is the one feeder that reads the
+          // membership back (a rare path; one extra call). WorkOS activates it
+          // as part of acceptance, so its absence is worth a warning — the
+          // Events reconciler will still land it.
+          const membership = yield* workos.getUserOrgMembership(org.id, session.accountId);
+          if (membership) {
+            yield* mirrorMembership(membership);
+          } else {
+            yield* Effect.logWarning(
+              "acceptInvitation: accepted invitation has no membership yet",
+              {
+                userId: session.accountId,
+                organizationId: org.id,
+              },
+            );
+          }
+
+          // The membership is active in WorkOS from this point even if
+          // attaching the session below fails, so reconcile the org's billed
+          // seat count now.
+          yield* forkReportMemberSeats(org.id);
+
+          // Attach the just-accepted org to the current session: refresh +
+          // verify; if we can't pin the session in-place, clear the cookie
+          // and let the user bounce through login again. The acceptance has already succeeded
           // server-side, so the next login will pick up the membership.
           const refreshed = yield* workos.refreshSession(session.sealedSession, org.id);
           const verified = refreshed ? yield* workos.authenticateSealedSession(refreshed) : null;
@@ -489,14 +751,13 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
       )
       .handle("getMcpPaused", ({ params }) =>
         Effect.gen(function* () {
-          const owner = yield* requireSessionOrganizationId;
-          const stub = yield* requireMcpSessionStub(params.mcpSessionId, params.executionId);
-          const result = yield* Effect.promise(
-            () =>
-              stub.getPausedExecutionForApproval(params.executionId, {
-                accountId: owner.accountId,
-                organizationId: owner.organizationId,
-              }) as Promise<McpSessionApprovalResult>,
+          const owner = yield* requireSelectedOrganization;
+          const stub = getMcpSessionStub(params.mcpSessionId);
+          const result = yield* Effect.promise(() =>
+            stub.getPausedExecutionForApproval(params.executionId, {
+              accountId: owner.accountId,
+              organizationId: owner.organizationId,
+            }),
           );
 
           if (result.status !== "ok") {
@@ -511,21 +772,24 @@ export const CloudSessionAuthHandlers = HttpApiBuilder.group(
       )
       .handle("resumeMcpExecution", ({ params, payload }) =>
         Effect.gen(function* () {
-          const owner = yield* requireSessionOrganizationId;
-          const stub = yield* requireMcpSessionStub(params.mcpSessionId, params.executionId);
-          const result = yield* Effect.promise(
-            () =>
-              stub.resumeExecutionForApproval(
-                params.executionId,
-                {
-                  accountId: owner.accountId,
-                  organizationId: owner.organizationId,
-                },
-                {
-                  action: payload.action,
-                  content: payload.content as Record<string, unknown> | undefined,
-                },
-              ) as Promise<McpSessionResumeApprovalResult>,
+          const owner = yield* requireSelectedOrganization;
+          const stub = getMcpSessionStub(params.mcpSessionId);
+          const result = yield* Effect.promise(() =>
+            stub.resumeExecutionForApproval(
+              params.executionId,
+              {
+                accountId: owner.accountId,
+                organizationId: owner.organizationId,
+                orgRole: owner.memberRole,
+              },
+              {
+                action: payload.action,
+                content: payload.content as Record<string, unknown> | undefined,
+                ...(payload.action === "accept" && payload.persist !== undefined
+                  ? { meta: { persist: payload.persist } }
+                  : {}),
+              },
+            ),
           );
 
           if (result.status !== "ok") {

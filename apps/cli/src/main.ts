@@ -5,16 +5,22 @@ import { isDeepStrictEqual } from "node:util";
 import { createInterface } from "node:readline/promises";
 import { downloadDrive } from "./drive-download";
 
-import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-// Make sibling binaries (if any are added later) discoverable on $PATH so
-// child processes spawned without an absolute path still find them.
+import { delimiter, dirname, join, resolve } from "node:path";
+// Make sibling binaries and standard GUI-missing CLI install locations
+// discoverable on $PATH so child processes spawned without an absolute path
+// still find them.
 const execDir = dirname(process.execPath);
-if (process.env.PATH && !process.env.PATH.includes(execDir)) {
-  process.env.PATH = `${execDir}:${process.env.PATH}`;
-}
+const prependPathEntries = (entries: ReadonlyArray<string>): void => {
+  const current = process.env.PATH?.split(delimiter).filter(Boolean) ?? [];
+  const next = [...entries.filter((entry) => !current.includes(entry)), ...current];
+  process.env.PATH = next.join(delimiter);
+};
+prependPathEntries([
+  execDir,
+  ...(process.platform === "darwin" ? ["/opt/homebrew/bin", "/usr/local/bin"] : []),
+]);
 
 // Pre-load QuickJS WASM for compiled binaries — must run before server imports
 const wasmOnDisk = join(execDir, "emscripten-module.wasm");
@@ -61,22 +67,33 @@ if (sentryDsn) {
 import { Argument as Args, Command, Flag as Options } from "effect/unstable/cli";
 import { BunRuntime, BunServices } from "@effect/platform-bun";
 import { HttpApiClient } from "effect/unstable/httpapi";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http";
+import {
+  FetchHttpClient,
+  HttpClient,
+  HttpClientError,
+  HttpClientRequest,
+} from "effect/unstable/http";
 import { FileSystem, Path as PlatformPath } from "effect";
 import type { PlatformError } from "effect/PlatformError";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 
-import { ExecutorApi } from "@executor-js/api";
+import { ExecutorApi, checkForUpdate } from "@executor-js/api";
 import {
   getExecutorServerAuthorizationHeader,
   normalizeExecutorServerConnection,
   normalizeExecutorServerOrigin,
+  resolveExecutorServerConfiguredHeaders,
+  resolveExecutorServerRequestHeaders,
   type ExecutorLocalServerKind,
   type ExecutorLocalServerManifest,
   type ExecutorServerConnection,
   type ExecutorServerConnectionInput,
+  type ExecutorServerHeaders,
 } from "@executor-js/sdk/shared";
 import {
   decodeAccessTokenClaims,
@@ -88,12 +105,12 @@ import {
 } from "./device-login";
 import {
   startServer,
-  runMcpStdioServer,
-  getExecutor,
   rotateLocalAuthToken,
   localAuthTokenPath,
+  findDataDirOwnershipHeld,
+  type ServerInstance,
+  type StartServerOptions,
 } from "@executor-js/local";
-import { makeQuickJsExecutor } from "@executor-js/runtime-quickjs";
 import { fetchIntegrations } from "./integrations";
 import {
   buildDaemonSpawnSpec,
@@ -104,6 +121,7 @@ import {
   parseDaemonBaseUrl,
   planServiceInstall,
   spawnDetached,
+  terminateSpawnedDetachedProcess,
   waitForReachable,
   waitForUnreachable,
 } from "./daemon";
@@ -124,14 +142,14 @@ import {
 import {
   canAutoStartCliServerConnection,
   chooseCliServerConnectionWithActiveLocal,
+  describeUnauthorizedCliServer,
   parseCliExecutorServerConnection,
+  profileNameFromConnectionKey,
   type CliServerConnectionSource,
   withCliServerAuthFallback,
 } from "./server-connection";
 import {
-  acquireLocalServerStartLock,
   readLocalServerManifest,
-  releaseLocalServerStartLock,
   removeLocalServerManifestIfOwnedBy,
   resolveExecutorDataDir,
   writeLocalServerManifest,
@@ -157,7 +175,7 @@ import {
   buildDescribeToolCode,
   filterToolPathChildren,
   buildInvokeToolCode,
-  buildListSourcesCode,
+  buildListIntegrationsCode,
   buildSearchToolsCode,
   extractExecutionId,
   extractPausedInteraction,
@@ -179,7 +197,11 @@ import embeddedWebUI from "./embedded-web-ui.gen";
 
 const { version: CLI_VERSION } = await import("../package.json");
 const DEFAULT_PORT = 4788;
+/** Canonical public docs (Mintlify), matching the web shell's DEFAULT_DOCS_URL. */
+const DOCS_URL = "https://executor.sh/docs";
 const DEFAULT_BASE_URL = `http://localhost:${DEFAULT_PORT}`;
+const DESKTOP_SIDECAR_READY_SENTINEL = "EXECUTOR_READY";
+const DESKTOP_SIDECAR_ATTACHED_SENTINEL = "EXECUTOR_ATTACHED";
 const DAEMON_BOOT_TIMEOUT_MS = 15_000;
 const DAEMON_BOOT_POLL_MS = 150;
 const DAEMON_STOP_TIMEOUT_MS = 10_000;
@@ -189,14 +211,18 @@ const SERVICE_BOOT_TIMEOUT_MS = 45_000;
 // Helpers
 // ---------------------------------------------------------------------------
 
+const shouldEmitDesktopSidecarSentinels = (): boolean => process.env.EXECUTOR_CLIENT === "desktop";
+
 const waitForShutdownSignal = () =>
   Effect.callback<void, never>((resume) => {
     const shutdown = () => resume(Effect.void);
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
+    process.once("SIGHUP", shutdown);
     return Effect.sync(() => {
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
+      process.off("SIGHUP", shutdown);
     });
   });
 
@@ -207,9 +233,9 @@ const waitForShutdownSignal = () =>
 const isServerReachable = (baseUrl: string): Effect.Effect<boolean> =>
   isExecutorServerReachable({ baseUrl });
 
-const readActiveLocalServerManifest = (): Effect.Effect<
+const readReachableLocalServerHint = (): Effect.Effect<
   ExecutorLocalServerManifest | null,
-  Error,
+  never,
   FileSystem.FileSystem | PlatformPath.Path
 > =>
   Effect.gen(function* () {
@@ -225,16 +251,10 @@ const readActiveLocalServerManifest = (): Effect.Effect<
       return null;
     }
 
-    return yield* Effect.fail(
-      new Error(
-        [
-          `A local Executor ${manifest.kind} is registered at ${manifest.connection.origin} (pid ${manifest.pid}) but is not reachable.`,
-          "Refusing to start another local server against the same data directory.",
-          "Stop the existing process or remove the stale server-control manifest after verifying the process is not using the database.",
-        ].join("\n"),
-      ),
-    );
+    return null;
   });
+
+const readActiveLocalServerManifest = readReachableLocalServerHint;
 
 const normalizeDaemonScopeDir = (dir: string): string => {
   const resolved = resolve(dir);
@@ -265,6 +285,48 @@ interface ExecuteCodeResult {
   readonly connection: ExecutorServerConnection;
   readonly outcome: ExecuteCodeOutcome;
 }
+
+type LocalServerStartResult =
+  | { readonly kind: "started"; readonly server: ServerInstance }
+  | { readonly kind: "attached"; readonly manifest: ExecutorLocalServerManifest };
+
+const attachToOwnedDataDirServerOrFail = (input: {
+  readonly lockPath: string;
+}): Effect.Effect<ExecutorLocalServerManifest, Error, FileSystem.FileSystem | PlatformPath.Path> =>
+  Effect.gen(function* () {
+    const manifest = yield* readReachableLocalServerHint();
+    if (manifest) return manifest;
+
+    const path = yield* PlatformPath.Path;
+    const dataDir = resolveExecutorDataDir(path);
+    return yield* Effect.fail(
+      new Error(
+        [
+          "Executor data directory is owned by another live process, but no reachable local server was advertised.",
+          `Data directory: ${dataDir}`,
+          `Ownership lock: ${input.lockPath}`,
+          "Wait for the existing process to finish starting, or stop it and retry.",
+        ].join("\n"),
+      ),
+    );
+  });
+
+const startServerOrAttachOwnedDataDir = (
+  options: StartServerOptions,
+): Effect.Effect<LocalServerStartResult, Error, FileSystem.FileSystem | PlatformPath.Path> =>
+  Effect.tryPromise({
+    try: () => startServer(options),
+    catch: (cause) => cause,
+  }).pipe(
+    Effect.map((server) => ({ kind: "started" as const, server })),
+    Effect.catch((cause) => {
+      const ownership = findDataDirOwnershipHeld(cause);
+      if (!ownership) return Effect.fail(toError(cause));
+      return attachToOwnedDataDirServerOrFail({ lockPath: ownership.lockPath }).pipe(
+        Effect.map((manifest) => ({ kind: "attached" as const, manifest })),
+      );
+    }),
+  );
 
 const parseDaemonUrl = (baseUrl: string) =>
   Effect.try({
@@ -305,6 +367,11 @@ const makeLocalServerManifest = (input: {
     };
   });
 
+// Friendly, intentionally racy fast-path: it reads the server.json hint to fail
+// early with a helpful message when another local server is already up. It is
+// NOT the ownership gate — the DB ownership lock inside startServer
+// (openOwnedLocalDatabase) is. A stale/missing manifest only costs the nice
+// message; the kernel lock still refuses a second owner.
 const assertNoOtherActiveLocalServer = (): Effect.Effect<
   void,
   Error,
@@ -421,9 +488,124 @@ const resolveDaemonTarget = (baseUrl: string) =>
     };
   });
 
+const waitForDaemonStartupTarget = (input: {
+  readonly requestedBaseUrl: string;
+}): Effect.Effect<string | null, never, FileSystem.FileSystem | PlatformPath.Path> =>
+  Effect.gen(function* () {
+    let readyBaseUrl: string | null = null;
+    let requestedFallbackBaseUrl: string | null = null;
+    const ready = yield* waitForReachable({
+      check: Effect.gen(function* () {
+        // Prefer the manifest: it is written after the server has opened the
+        // owned DB and started serving, and it carries the bearer token the next
+        // API call needs. A bare health response on the requested URL is only a
+        // last-ditch fallback; keep polling for the manifest so tool calls do
+        // not race ahead without auth.
+        const manifest = yield* readReachableLocalServerHint();
+        if (manifest) {
+          readyBaseUrl = manifest.connection.origin;
+          return true;
+        }
+
+        if (yield* isServerReachable(input.requestedBaseUrl)) {
+          requestedFallbackBaseUrl = input.requestedBaseUrl;
+        }
+
+        return false;
+      }),
+      timeoutMs: DAEMON_BOOT_TIMEOUT_MS,
+      intervalMs: DAEMON_BOOT_POLL_MS,
+    });
+
+    return ready ? readyBaseUrl : requestedFallbackBaseUrl;
+  });
+
 // Serialize daemon startup behind a filesystem lock so concurrent CLI invocations don't
 // each spawn their own daemon. The post-lock pointer recheck catches the case where
 // another invocation finished bootstrapping while we were waiting for the lock.
+// A storm of concurrent cold starts should elect ONE owner with the rest
+// attaching, never N-1 hard failures. Each attempt either wins the per-scope
+// start lock and spawns the daemon, or waits for the current holder's manifest.
+// Re-acquiring after a wait timeout is what recovers the one window the wait
+// alone cannot: acquireDaemonStartLock reclaims a STALE lock at acquisition, so
+// a holder that took the lock then died BEFORE spawning (no daemon, no manifest)
+// is recovered when a loser loops back and re-acquires.
+const MAX_DAEMON_ELECTION_ATTEMPTS = 3;
+
+/** The stable message acquireDaemonStartLock fails with on genuine lock
+ * contention. Only this should be treated as "another process is electing";
+ * any other failure (e.g. an unwritable data dir) must propagate, not masquerade
+ * as a race the caller should wait out. */
+const isStartLockContention = (error: Error): boolean =>
+  error.message.includes("Another daemon startup is already in progress");
+
+const spawnDaemonAsLockHolder = (input: {
+  host: string;
+  scopeId: string;
+  preferredPort: number;
+  allowedHosts: ReadonlyArray<string>;
+}): Effect.Effect<string, Error, FileSystem.FileSystem | PlatformPath.Path> =>
+  Effect.gen(function* () {
+    const existing = yield* readDaemonPointer({ hostname: input.host, scopeId: input.scopeId });
+    if (existing && isPidAlive(existing.pid)) {
+      const existingUrl = daemonBaseUrl(existing.hostname, existing.port);
+      if (yield* isServerReachable(existingUrl)) {
+        return existingUrl;
+      }
+    }
+
+    const selectedPort = yield* chooseDaemonPort({
+      preferredPort: input.preferredPort,
+      hostname: input.host,
+    });
+
+    if (selectedPort !== input.preferredPort) {
+      console.error(
+        `Port ${input.preferredPort} is in use. Starting daemon on available port ${selectedPort} instead.`,
+      );
+    }
+
+    const spec = yield* Effect.try({
+      try: () =>
+        buildDaemonSpawnSpec({
+          port: selectedPort,
+          hostname: input.host,
+          isDevMode,
+          scriptPath: script,
+          executablePath: process.execPath,
+          allowedHosts: input.allowedHosts,
+        }),
+      catch: (cause) =>
+        cause instanceof Error
+          ? cause
+          : new Error(`Failed to build daemon command: ${String(cause)}`),
+    });
+
+    const startBaseUrl = daemonBaseUrl(input.host, selectedPort);
+    console.error(`Starting daemon on ${input.host}:${selectedPort}...`);
+    const child = yield* spawnDetached({
+      command: spec.command,
+      args: spec.args,
+      env: process.env,
+    });
+
+    const readyBaseUrl = yield* waitForDaemonStartupTarget({ requestedBaseUrl: startBaseUrl });
+
+    if (!readyBaseUrl) {
+      yield* terminateSpawnedDetachedProcess(child).pipe(Effect.ignore);
+      return yield* Effect.fail(
+        new Error(
+          [
+            `Daemon did not become reachable at ${startBaseUrl} and no reachable local server manifest appeared within ${DAEMON_BOOT_TIMEOUT_MS}ms.`,
+            `Run in foreground to inspect logs: ${cliPrefix} daemon run --foreground --port ${selectedPort} --hostname ${input.host}`,
+          ].join("\n"),
+        ),
+      );
+    }
+
+    return readyBaseUrl;
+  });
+
 const spawnAndWaitForDaemon = (input: {
   host: string;
   scopeId: string;
@@ -431,73 +613,44 @@ const spawnAndWaitForDaemon = (input: {
   allowedHosts: ReadonlyArray<string>;
 }): Effect.Effect<string, Error, FileSystem.FileSystem | PlatformPath.Path> =>
   Effect.gen(function* () {
-    const lock = yield* acquireDaemonStartLock({ hostname: input.host, scopeId: input.scopeId });
+    const requestedBaseUrl = daemonBaseUrl(input.host, input.preferredPort);
 
-    try {
-      const existing = yield* readDaemonPointer({ hostname: input.host, scopeId: input.scopeId });
-      if (existing && isPidAlive(existing.pid)) {
-        const existingUrl = daemonBaseUrl(existing.hostname, existing.port);
-        if (yield* isServerReachable(existingUrl)) {
-          return existingUrl;
-        }
-      }
-
-      const selectedPort = yield* chooseDaemonPort({
-        preferredPort: input.preferredPort,
+    for (let attempt = 1; attempt <= MAX_DAEMON_ELECTION_ATTEMPTS; attempt++) {
+      const acquired = yield* acquireDaemonStartLock({
         hostname: input.host,
-      });
+        scopeId: input.scopeId,
+      }).pipe(
+        Effect.map((lock) => ({ held: true as const, lock })),
+        Effect.catch((error) =>
+          isStartLockContention(error)
+            ? Effect.succeed({ held: false as const, lock: null })
+            : Effect.fail(error),
+        ),
+      );
 
-      if (selectedPort !== input.preferredPort) {
-        console.error(
-          `Port ${input.preferredPort} is in use. Starting daemon on available port ${selectedPort} instead.`,
+      if (acquired.held) {
+        const lock = acquired.lock;
+        return yield* spawnDaemonAsLockHolder(input).pipe(
+          Effect.ensuring(releaseDaemonStartLock(lock).pipe(Effect.ignore)),
         );
       }
 
-      const spec = yield* Effect.try({
-        try: () =>
-          buildDaemonSpawnSpec({
-            port: selectedPort,
-            hostname: input.host,
-            isDevMode,
-            scriptPath: script,
-            executablePath: process.execPath,
-            allowedHosts: input.allowedHosts,
-          }),
-        catch: (cause) =>
-          cause instanceof Error
-            ? cause
-            : new Error(`Failed to build daemon command: ${String(cause)}`),
-      });
-
-      const startBaseUrl = daemonBaseUrl(input.host, selectedPort);
-      console.error(`Starting daemon on ${input.host}:${selectedPort}...`);
-      yield* spawnDetached({
-        command: spec.command,
-        args: spec.args,
-        env: process.env,
-      });
-
-      const ready = yield* waitForReachable({
-        check: isServerReachable(startBaseUrl),
-        timeoutMs: DAEMON_BOOT_TIMEOUT_MS,
-        intervalMs: DAEMON_BOOT_POLL_MS,
-      });
-
-      if (!ready) {
-        return yield* Effect.fail(
-          new Error(
-            [
-              `Daemon did not become reachable at ${startBaseUrl} within ${DAEMON_BOOT_TIMEOUT_MS}ms.`,
-              `Run in foreground to inspect logs: ${cliPrefix} daemon run --foreground --port ${selectedPort} --hostname ${input.host}`,
-            ].join("\n"),
-          ),
-        );
-      }
-
-      return startBaseUrl;
-    } finally {
-      yield* releaseDaemonStartLock(lock).pipe(Effect.ignore);
+      // Lost the lock: wait for the current holder to advertise a manifest.
+      const ready = yield* waitForDaemonStartupTarget({ requestedBaseUrl });
+      if (ready) return ready;
+      // Timed out with no manifest. The holder may have died mid-startup; loop to
+      // re-acquire, which reclaims its now-stale lock.
     }
+
+    return yield* Effect.fail(
+      new Error(
+        [
+          `Could not elect or attach to a local Executor daemon after ${MAX_DAEMON_ELECTION_ATTEMPTS} attempts.`,
+          "A daemon startup may be stuck. Stop any partial daemon and retry, or run it in the foreground:",
+          `${cliPrefix} daemon run --foreground --port ${input.preferredPort} --hostname ${input.host}`,
+        ].join("\n"),
+      ),
+    );
   });
 
 // Auto-start a local daemon on demand so commands like `executor call` work without the
@@ -605,13 +758,10 @@ const resolveRequestedExecutorServerConnection = (
 // login. The refreshed tokens are written back to the originating profile.
 const OAUTH_REFRESH_SKEW_SECONDS = 60;
 
-const profileNameFromKey = (key: string): string | null =>
-  key.startsWith("profile:") ? key.slice("profile:".length) : null;
-
 const refreshOAuthConnection = (
   connection: ExecutorServerConnection,
   deadline?: AbortSignal,
-): Effect.Effect<ExecutorServerConnection, never, FileSystem.FileSystem | PlatformPath.Path> =>
+): Effect.Effect<ExecutorServerConnection, Error, FileSystem.FileSystem | PlatformPath.Path> =>
   Effect.gen(function* () {
     const auth = connection.auth;
     if (!auth || auth.kind !== "oauth") return connection;
@@ -622,6 +772,10 @@ const refreshOAuthConnection = (
     const { refreshToken, tokenEndpoint, clientId } = auth;
     if (!refreshToken || !tokenEndpoint || !clientId) return connection;
 
+    const headers = yield* resolveExecutorServerConfiguredHeaders(connection, process.env).pipe(
+      Effect.mapError(toError),
+    );
+
     const refreshed = yield* Effect.tryPromise({
       try: (signal) =>
         refreshDeviceTokens({
@@ -629,6 +783,8 @@ const refreshOAuthConnection = (
           clientId,
           refreshToken,
           signal: deadline ? AbortSignal.any([signal, deadline]) : signal,
+          serverOrigin: connection.origin,
+          headers,
         }),
       catch: toError,
       // On a failed refresh, keep the existing token and let the eventual 401
@@ -649,7 +805,7 @@ const refreshOAuthConnection = (
       },
     });
 
-    const profileName = profileNameFromKey(connection.key);
+    const profileName = profileNameFromConnectionKey(connection.key);
     if (profileName) {
       yield* upsertCliServerConnectionProfile({
         name: profileName,
@@ -831,7 +987,7 @@ const executeCode = (input: {
 }): Effect.Effect<ExecuteCodeResult, Error, FileSystem.FileSystem | PlatformPath.Path> =>
   Effect.gen(function* () {
     const connection = yield* resolveExecutorServerConnection(input.target);
-    const client = yield* makeApiClient(connection);
+    const client = yield* makeApiClient(connection, input.target);
     const response = yield* client.executions.execute({
       payload: {
         code: input.code,
@@ -920,19 +1076,36 @@ const printExecutionOutcome = (input: {
 // Typed API client
 // ---------------------------------------------------------------------------
 
-const makeApiClient = (connection: ExecutorServerConnection) => {
-  const authorization = getExecutorServerAuthorizationHeader(connection);
-  return HttpApiClient.make(ExecutorApi, {
-    baseUrl: connection.apiBaseUrl,
-    ...(authorization
-      ? {
-          transformClient: HttpClient.mapRequest((request) =>
-            HttpClientRequest.setHeader(request, "authorization", authorization),
-          ),
-        }
-      : {}),
+const makeApiClient = (connection: ExecutorServerConnection, target: ServerTarget = {}) =>
+  Effect.gen(function* () {
+    const headers = yield* resolveExecutorServerRequestHeaders(connection, process.env).pipe(
+      Effect.mapError(toError),
+    );
+    return yield* HttpApiClient.make(ExecutorApi, {
+      baseUrl: connection.apiBaseUrl,
+      ...(Object.keys(headers).length > 0
+        ? {
+            transformClient: HttpClient.mapRequest((request) =>
+              HttpClientRequest.setHeaders(request, headers),
+            ),
+          }
+        : {}),
+      // A 401 on an endpoint that doesn't model it is a sign-in problem: rewrite
+      // the transport-level error into the login hint. Without this the client
+      // fails decoding the unexpected status and prints the opaque
+      // `Decode error (401 GET .../api/tools)`. Declared 401s (typed API errors)
+      // decode before this catch and pass through untouched.
+      transformResponse: (effect) =>
+        Effect.catchIf(
+          effect,
+          (cause) => HttpClientError.isHttpClientError(cause) && cause.response?.status === 401,
+          () =>
+            Effect.fail(
+              new Error(describeUnauthorizedCliServer({ connection, cliPrefix, target })),
+            ),
+        ),
+    });
   }).pipe(Effect.provide(FetchHttpClient.layer));
-};
 
 // ---------------------------------------------------------------------------
 // Foreground session
@@ -952,38 +1125,33 @@ const runForegroundSession = (input: {
     );
 
     try {
-      const startupLock = yield* acquireLocalServerStartLock();
-      let server: Awaited<ReturnType<typeof startServer>> | null = null;
-      let baseUrl: string | null = null;
-
-      try {
-        yield* assertNoOtherActiveLocalServer();
-        server = yield* Effect.promise(() =>
-          startServer({
-            port: input.port,
-            hostname: input.hostname,
-            allowedHosts: input.allowedHosts,
-            authToken: input.authToken,
-            embeddedWebUI,
-          }),
-        );
-        baseUrl = `http://${displayHost}:${server.port}`;
-        yield* publishLocalServerManifest({
-          kind: "foreground",
-          connection: normalizeExecutorServerConnection({
-            kind: "http",
-            origin: baseUrl,
-            displayName: "CLI web",
-            auth: { kind: "bearer", token: server.authToken },
-          }),
-        });
-      } finally {
-        yield* releaseLocalServerStartLock(startupLock).pipe(Effect.ignore);
+      // No process-level startup lock: the DB ownership lock acquired inside
+      // startServer (openOwnedLocalDatabase) is the real gate. server.json is
+      // only an attach hint, and assertNoOtherActiveLocalServer is a friendly
+      // fast-path that may race without being unsafe.
+      yield* assertNoOtherActiveLocalServer();
+      const startResult = yield* startServerOrAttachOwnedDataDir({
+        port: input.port,
+        hostname: input.hostname,
+        allowedHosts: input.allowedHosts,
+        authToken: input.authToken,
+        embeddedWebUI,
+      });
+      if (startResult.kind === "attached") {
+        console.log(`Executor is already running at ${startResult.manifest.connection.origin}.`);
+        return;
       }
-
-      if (!server || !baseUrl) {
-        return yield* Effect.fail(new Error("Failed to start local Executor server."));
-      }
+      const server = startResult.server;
+      const baseUrl = `http://${displayHost}:${server.port}`;
+      yield* publishLocalServerManifest({
+        kind: "foreground",
+        connection: normalizeExecutorServerConnection({
+          kind: "http",
+          origin: baseUrl,
+          displayName: "CLI web",
+          auth: { kind: "bearer", token: server.authToken },
+        }),
+      });
 
       try {
         console.log(`Executor is ready.`);
@@ -999,6 +1167,17 @@ const runForegroundSession = (input: {
             console.log(`   Extra CORS origins: ${input.allowedHosts.join(", ")}`);
           }
         }
+
+        // Best-effort upgrade nudge. `checkForUpdate` never throws and bounds
+        // its own registry fetch, so a slow or offline registry just yields no
+        // notice rather than stalling the prompt. Quiet when up to date or when
+        // EXECUTOR_DISABLE_UPDATE_CHECK is set.
+        const update = yield* Effect.promise(() => checkForUpdate(CLI_VERSION));
+        if (update.updateAvailable && update.latestVersion) {
+          console.log(`\nUpdate available: ${update.currentVersion} -> ${update.latestVersion}`);
+          console.log(`Run ${update.command} to update.`);
+        }
+
         console.log(`\nPress Ctrl+C to stop.`);
 
         yield* waitForShutdownSignal();
@@ -1025,92 +1204,89 @@ const runDaemonSession = (input: {
     const scopeId = currentDaemonScopeId();
 
     try {
-      const startupLock = yield* acquireLocalServerStartLock();
-      let server: Awaited<ReturnType<typeof startServer>> | null = null;
-      let daemonPort: number | null = null;
-      let token: string | null = null;
+      // No process-level startup lock: the DB ownership lock acquired inside
+      // startServer (openOwnedLocalDatabase) is the real gate. server.json and
+      // the daemon pointer are attach/dedup hints, and the checks below are
+      // friendly fast-paths that may race without being unsafe.
 
-      try {
-        // A supervised daemon (launchd/systemd) is the OS-guaranteed singleton
-        // — kickstart -k kills the old instance before starting the new — so any
-        // server.json from a previous boot is stale. Reclaim it rather than
-        // refusing: across a reboot the recorded pid may have been recycled by
-        // an unrelated process, which would otherwise make the "is one already
-        // running?" check treat it as alive-but-unreachable, refuse to start,
-        // and crash-loop under KeepAlive. (Found by a real reboot test with
-        // integration data in the DB.)
-        if (process.env.EXECUTOR_SUPERVISED) {
-          yield* takeOverActiveLocalServer().pipe(Effect.ignore);
-        } else {
-          yield* assertNoOtherActiveLocalServer();
-        }
+      // A supervised daemon (launchd/systemd) is the OS-guaranteed singleton
+      // — kickstart -k kills the old instance before starting the new — so any
+      // server.json from a previous boot is stale. Reclaim it rather than
+      // refusing: across a reboot the recorded pid may have been recycled by
+      // an unrelated process, which would otherwise make the "is one already
+      // running?" check treat it as alive-but-unreachable, refuse to start,
+      // and crash-loop under KeepAlive. (Found by a real reboot test with
+      // integration data in the DB.)
+      if (process.env.EXECUTOR_SUPERVISED) {
+        yield* takeOverActiveLocalServer().pipe(Effect.ignore);
+      } else {
+        yield* assertNoOtherActiveLocalServer();
+      }
 
-        const existing = yield* readDaemonPointer({ hostname: daemonHost, scopeId });
+      const existing = yield* readDaemonPointer({ hostname: daemonHost, scopeId });
 
-        if (existing) {
-          const existingUrl = daemonBaseUrl(existing.hostname, existing.port);
-          if (isPidAlive(existing.pid) && (yield* isServerReachable(existingUrl))) {
-            if (process.env.EXECUTOR_SUPERVISED) {
-              yield* terminatePid(existing.pid).pipe(Effect.ignore);
-              const stopped = yield* waitForUnreachable({
-                check: isServerReachable(existingUrl),
-                timeoutMs: DAEMON_STOP_TIMEOUT_MS,
-                intervalMs: DAEMON_BOOT_POLL_MS,
-              });
-              if (!stopped) {
-                return yield* Effect.fail(
-                  new Error(
-                    [
-                      `The existing daemon for scope ${scopeId} at ${existingUrl} (pid ${existing.pid}) did not stop within ${DAEMON_STOP_TIMEOUT_MS / 1000}s.`,
-                      "Stop it manually and re-run.",
-                    ].join("\n"),
-                  ),
-                );
-              }
-            } else {
+      if (existing) {
+        const existingUrl = daemonBaseUrl(existing.hostname, existing.port);
+        if (isPidAlive(existing.pid) && (yield* isServerReachable(existingUrl))) {
+          if (process.env.EXECUTOR_SUPERVISED) {
+            yield* terminatePid(existing.pid).pipe(Effect.ignore);
+            const stopped = yield* waitForUnreachable({
+              check: isServerReachable(existingUrl),
+              timeoutMs: DAEMON_STOP_TIMEOUT_MS,
+              intervalMs: DAEMON_BOOT_POLL_MS,
+            });
+            if (!stopped) {
               return yield* Effect.fail(
                 new Error(
                   [
-                    `A daemon is already running for scope ${scopeId} on ${daemonHost}.`,
-                    `Existing daemon: ${existingUrl} (pid ${existing.pid}).`,
-                    `Stop it first: ${cliPrefix} daemon stop`,
+                    `The existing daemon for scope ${scopeId} at ${existingUrl} (pid ${existing.pid}) did not stop within ${DAEMON_STOP_TIMEOUT_MS / 1000}s.`,
+                    "Stop it manually and re-run.",
                   ].join("\n"),
                 ),
               );
             }
+          } else {
+            return yield* Effect.fail(
+              new Error(
+                [
+                  `A daemon is already running for scope ${scopeId} on ${daemonHost}.`,
+                  `Existing daemon: ${existingUrl} (pid ${existing.pid}).`,
+                  `Stop it first: ${cliPrefix} daemon stop`,
+                ].join("\n"),
+              ),
+            );
           }
-          yield* cleanupPointer({ hostname: existing.hostname, scopeId, port: existing.port });
         }
-
-        server = yield* Effect.promise(() =>
-          startServer({
-            port: input.port,
-            hostname: input.hostname,
-            allowedHosts: input.allowedHosts,
-            authToken: input.authToken,
-            embeddedWebUI,
-          }),
-        );
-
-        daemonPort = server.port;
-        token = randomUUID();
-        const daemonUrl = daemonBaseUrl(daemonHost, daemonPort);
-        yield* publishLocalServerManifest({
-          kind: "cli-daemon",
-          connection: normalizeExecutorServerConnection({
-            kind: "http",
-            origin: daemonUrl,
-            displayName: "CLI daemon",
-            auth: { kind: "bearer", token: server.authToken },
-          }),
-        });
-      } finally {
-        yield* releaseLocalServerStartLock(startupLock).pipe(Effect.ignore);
+        yield* cleanupPointer({ hostname: existing.hostname, scopeId, port: existing.port });
       }
 
-      if (!server || daemonPort === null || token === null) {
-        return yield* Effect.fail(new Error("Failed to start local Executor daemon."));
+      const startResult = yield* startServerOrAttachOwnedDataDir({
+        port: input.port,
+        hostname: input.hostname,
+        allowedHosts: input.allowedHosts,
+        authToken: input.authToken,
+        embeddedWebUI,
+      });
+      if (startResult.kind === "attached") {
+        if (shouldEmitDesktopSidecarSentinels()) {
+          console.log(DESKTOP_SIDECAR_ATTACHED_SENTINEL);
+        }
+        console.log(`Daemon already running at ${startResult.manifest.connection.origin}.`);
+        return;
       }
+      const server = startResult.server;
+      const daemonPort = server.port;
+      const token = randomUUID();
+      const daemonUrl = daemonBaseUrl(daemonHost, daemonPort);
+      yield* publishLocalServerManifest({
+        kind: "cli-daemon",
+        connection: normalizeExecutorServerConnection({
+          kind: "http",
+          origin: daemonUrl,
+          displayName: "CLI daemon",
+          auth: { kind: "bearer", token: server.authToken },
+        }),
+      });
 
       try {
         yield* writeDaemonRecord({
@@ -1128,6 +1304,9 @@ const runDaemonSession = (input: {
           token,
         });
 
+        if (shouldEmitDesktopSidecarSentinels()) {
+          console.log(`${DESKTOP_SIDECAR_READY_SENTINEL}:${daemonPort}`);
+        }
         console.log(`Daemon ready on http://${daemonHost}:${daemonPort}`);
 
         yield* waitForShutdownSignal();
@@ -1182,107 +1361,189 @@ const runBackgroundDaemonStart = (input: {
   }).pipe(Effect.mapError(toError));
 
 // ---------------------------------------------------------------------------
-// Stdio MCP session
+// Stdio MCP session: a pure stdio <-> HTTP bridge to the owning local daemon.
 // ---------------------------------------------------------------------------
 
-const withStdoutReroutedToStderr = async <A>(body: () => Promise<A>): Promise<A> => {
-  const originalWrite = process.stdout.write;
-  const originalLog = console.log;
-  const originalInfo = console.info;
-  const originalDebug = console.debug;
-  const stderrWrite = process.stderr.write.bind(process.stderr);
+const mcpUrlForActiveLocalServer = (input: {
+  readonly connection: ExecutorServerConnection;
+  readonly elicitationMode: "browser" | "model";
+  readonly artifacts: boolean;
+  readonly searchTools: boolean;
+  readonly toolMode: "codemode" | "passthrough";
+}): URL => {
+  const url = new URL("/mcp", input.connection.origin);
+  if (input.elicitationMode === "browser") {
+    url.searchParams.set("elicitation_mode", "browser");
+  }
+  // Artifacts are on by default; only the opt-out is spelled out, so the
+  // default endpoint stays clean.
+  if (!input.artifacts) {
+    url.searchParams.set("artifacts", "false");
+  }
+  // Per-integration search tools are off by default; only the opt-in is
+  // spelled out.
+  if (input.searchTools) {
+    url.searchParams.set("search_tools", "true");
+  }
+  // Passthrough is the non-default surface; only it is spelled out.
+  if (input.toolMode === "passthrough") {
+    url.searchParams.set("mode", "passthrough");
+  }
+  return url;
+};
 
-  process.stdout.write = ((...args: Parameters<typeof process.stdout.write>) =>
-    stderrWrite(...args)) as typeof process.stdout.write;
-  console.log = console.error.bind(console);
-  console.info = console.error.bind(console);
-  console.debug = console.error.bind(console);
+/**
+ * Bridge a stdio MCP client to a local server's HTTP `/mcp` endpoint. `executor
+ * mcp` owns NO database: it forwards JSON-RPC between the client's stdin/stdout
+ * and the daemon over Streamable HTTP. That keeps any number of MCP clients (plus
+ * the web UI and the desktop app) attached to the single owning daemon at once,
+ * and means a transient MCP client exiting never takes the server down. Resolves
+ * when stdin closes or the daemon connection drops; close is best-effort.
+ */
+const runMcpHttpBridge = async (input: {
+  readonly manifest: ExecutorLocalServerManifest;
+  readonly elicitationMode: "browser" | "model";
+  readonly artifacts: boolean;
+  readonly searchTools: boolean;
+  readonly toolMode: "codemode" | "passthrough";
+}): Promise<void> => {
+  const stdio = new StdioServerTransport();
+  const authorization = getExecutorServerAuthorizationHeader(input.manifest.connection);
+  const http = new StreamableHTTPClientTransport(
+    mcpUrlForActiveLocalServer({
+      connection: input.manifest.connection,
+      elicitationMode: input.elicitationMode,
+      artifacts: input.artifacts,
+      searchTools: input.searchTools,
+      toolMode: input.toolMode,
+    }),
+    authorization ? { requestInit: { headers: { Authorization: authorization } } } : undefined,
+  );
+
+  let finished = false;
+  let closing = false;
+  let closePromise: Promise<void> | null = null;
+  let resolveExit: () => void = () => {};
+  const waitForExit = new Promise<void>((resolve) => {
+    resolveExit = resolve;
+  });
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    process.stdin.off("end", shutdown);
+    process.stdin.off("close", shutdown);
+    resolveExit();
+  };
+
+  const closeBoth = (): Promise<void> => {
+    if (!closePromise) {
+      closing = true;
+      closePromise = Promise.allSettled([stdio.close(), http.close()]).then(() => undefined);
+    }
+    return closePromise;
+  };
+
+  function shutdown() {
+    finish();
+    void closeBoth();
+  }
+
+  const isAbortDuringClose = (error: Error): boolean =>
+    error.name === "AbortError" || error.message.toLowerCase().includes("aborted");
+
+  const reportError = (context: string, cause: unknown) => {
+    const error = toError(cause);
+    if (closing && isAbortDuringClose(error)) return;
+    console.error(`Executor MCP bridge ${context}: ${error.message}`);
+  };
+
+  const forwardMessage =
+    (send: (message: JSONRPCMessage) => Promise<void>, context: string) =>
+    (message: JSONRPCMessage) => {
+      void send(message).then(undefined, (cause: unknown) => {
+        reportError(context, cause);
+        shutdown();
+      });
+    };
+
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
+
+  stdio.onclose = shutdown;
+  http.onclose = shutdown;
+  stdio.onerror = (error) => reportError("stdio transport error", error);
+  http.onerror = (error) => reportError("daemon transport error", error);
+  stdio.onmessage = forwardMessage((message) => http.send(message), "failed to send to daemon");
+  http.onmessage = forwardMessage((message) => stdio.send(message), "failed to send to stdio");
 
   try {
-    return await body();
+    await http.start();
+    await stdio.start();
+    await waitForExit;
   } finally {
-    process.stdout.write = originalWrite;
-    console.log = originalLog;
-    console.info = originalInfo;
-    console.debug = originalDebug;
+    finish();
+    await closeBoth();
   }
 };
 
-const runStdioMcpSession = (input: { readonly elicitationMode: "browser" | "model" }) =>
+const runStdioMcpSession = (input: {
+  readonly elicitationMode: "browser" | "model";
+  readonly artifacts: boolean;
+  readonly searchTools: boolean;
+  readonly toolMode: "codemode" | "passthrough";
+}) =>
   Effect.gen(function* () {
-    const startupLock = yield* acquireLocalServerStartLock();
-    let web: Awaited<
-      ReturnType<
-        typeof withStdoutReroutedToStderr<{
-          readonly executor: Awaited<ReturnType<typeof getExecutor>>;
-          readonly server: Awaited<ReturnType<typeof startServer>>;
-          readonly baseUrl: string;
-          readonly restoreWebBaseUrl: () => void;
-        }>
-      >
-    > | null = null;
-
-    try {
-      yield* assertNoOtherActiveLocalServer();
-      web = yield* Effect.promise(() =>
-        withStdoutReroutedToStderr(async () => {
-          const host = "127.0.0.1";
-          const port = await Effect.runPromise(
-            chooseDaemonPort({ preferredPort: DEFAULT_PORT, hostname: host }),
-          );
-          const baseUrl = `http://localhost:${port}`;
-          const restoreWebBaseUrl = installDefaultExecutorWebBaseUrl(baseUrl);
-
-          try {
-            const executor = await getExecutor();
-            const server = await startServer({
-              port,
-              hostname: host,
-              embeddedWebUI,
-            });
-            const serverBaseUrl = `http://localhost:${server.port}`;
-            return { executor, server, baseUrl: serverBaseUrl, restoreWebBaseUrl };
-          } catch (cause) {
-            restoreWebBaseUrl();
-            throw cause;
-          }
-        }),
-      );
-      yield* publishLocalServerManifest({
-        kind: "foreground",
-        connection: normalizeExecutorServerConnection({
-          kind: "http",
-          origin: web.baseUrl,
-          displayName: "CLI MCP",
-          auth: { kind: "bearer", token: web.server.authToken },
-        }),
-      });
-    } finally {
-      yield* releaseLocalServerStartLock(startupLock).pipe(Effect.ignore);
-    }
-
-    if (!web) return yield* Effect.fail(new Error("Failed to start local Executor MCP server."));
-
-    try {
+    // `executor mcp` never owns the local database. If a local server is already
+    // running, bridge this stdio client to it; otherwise ensure a durable
+    // background daemon is up and bridge to that. ensureDaemon is the race-safe
+    // election: concurrent cold starts elect one owner and the losers wait for
+    // its manifest (waitForDaemonStartupTarget) rather than failing. Bridging
+    // means many MCP clients, the web UI, and the desktop app share one owner,
+    // and that owner's lifetime is never tied to a transient MCP client.
+    const active = yield* readActiveLocalServerManifest();
+    if (active) {
       yield* Effect.promise(() =>
-        runMcpStdioServer({
-          executor: web.executor,
-          codeExecutor: makeQuickJsExecutor(),
-          elicitationMode:
-            input.elicitationMode === "browser"
-              ? {
-                  mode: "browser" as const,
-                  approvalUrl: (executionId) =>
-                    `${web.baseUrl}/resume/${encodeURIComponent(executionId)}`,
-                }
-              : { mode: input.elicitationMode },
+        runMcpHttpBridge({
+          manifest: active,
+          elicitationMode: input.elicitationMode,
+          artifacts: input.artifacts,
+          searchTools: input.searchTools,
+          toolMode: input.toolMode,
         }),
       );
-    } finally {
-      web.restoreWebBaseUrl();
-      yield* Effect.promise(() => web.server.stop());
-      yield* removeLocalServerManifestIfOwnedBy({ pid: process.pid }).pipe(Effect.ignore);
+      return;
     }
+
+    // No reachable owner yet: ensure one. If we lose the election (another
+    // process became owner first), ensureDaemon may fail, but the winner's
+    // manifest is then reachable, so re-read it and bridge to that instead.
+    const elected = yield* ensureDaemon(DEFAULT_BASE_URL).pipe(
+      Effect.flatMap(() => readActiveLocalServerManifest()),
+      Effect.catch((error) =>
+        readActiveLocalServerManifest().pipe(
+          Effect.flatMap((manifest) => (manifest ? Effect.succeed(manifest) : Effect.fail(error))),
+        ),
+      ),
+    );
+    if (!elected) {
+      return yield* Effect.fail(
+        new Error("The local Executor daemon started but did not advertise a reachable manifest."),
+      );
+    }
+    yield* Effect.promise(() =>
+      runMcpHttpBridge({
+        manifest: elected,
+        elicitationMode: input.elicitationMode,
+        artifacts: input.artifacts,
+        searchTools: input.searchTools,
+        toolMode: input.toolMode,
+      }),
+    );
   });
 
 const scope = Options.string("scope").pipe(
@@ -1329,14 +1590,45 @@ const parseOptionalJsonObject = (
         Effect.mapError((error) => new Error(`Invalid --content JSON: ${error.message}`)),
       );
 
-const formatUnknownMessage = (cause: unknown): string => {
-  if (cause instanceof Error) return cause.message;
-  if (typeof cause === "string") return cause;
-  if (typeof cause === "object" && cause !== null && "message" in cause) {
-    const message = cause.message;
-    if (typeof message === "string") return message;
+const ownMessage = (value: unknown): string => {
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "object" && value !== null && "message" in value) {
+    const message = (value as { message: unknown }).message;
+    if (typeof message === "string") return message.trim();
   }
-  return String(cause);
+  return "";
+};
+
+/**
+ * Render an unknown failure by walking its `cause` chain. Wrapper errors
+ * (tagged errors carrying only `{ cause }`) have an empty own message; without
+ * descending, a boot failure like a data-migration error printed as literally
+ * "Unknown error" (issue #1403). Nested messages that merely repeat their
+ * parent are dropped.
+ */
+const formatUnknownMessage = (cause: unknown): string => {
+  const messages: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = cause;
+  while (current !== null && current !== undefined && !seen.has(current)) {
+    seen.add(current);
+    const message = ownMessage(current);
+    if (message.length > 0 && !messages.some((existing) => existing.includes(message))) {
+      messages.push(message);
+    }
+    current =
+      typeof current === "object" && "cause" in current
+        ? (current as { cause: unknown }).cause
+        : undefined;
+  }
+  if (messages.length === 0) {
+    return typeof cause === "string"
+      ? cause
+      : cause instanceof Error
+        ? cause.message
+        : String(cause);
+  }
+  return messages.join("\ncaused by: ");
 };
 
 const readCliLogLevel = (argv: ReadonlyArray<string>): string | undefined => {
@@ -1627,11 +1919,9 @@ const runCallHelp = (
   Effect.gen(function* () {
     if (args.scopeDir) process.env.EXECUTOR_SCOPE_DIR = resolve(args.scopeDir);
 
-    const connection = yield* resolveExecutorServerConnection({
-      baseUrl: args.baseUrl,
-      serverName: args.serverName,
-    });
-    const client = yield* makeApiClient(connection);
+    const target: ServerTarget = { baseUrl: args.baseUrl, serverName: args.serverName };
+    const connection = yield* resolveExecutorServerConnection(target);
+    const client = yield* makeApiClient(connection, target);
     const tools = yield* client.tools.list({ query: {} });
     const toolPaths = tools.map((tool) => tool.address);
 
@@ -1935,7 +2225,7 @@ const resumeCommand = Command.make(
 
       const contentObj = yield* parseOptionalJsonObject(Option.getOrUndefined(content));
 
-      const client = yield* makeApiClient(connection);
+      const client = yield* makeApiClient(connection, target);
       const result = yield* client.executions.resume({
         params: { executionId },
         payload: { action, content: contentObj },
@@ -2000,8 +2290,8 @@ const toolsSearchCommand = Command.make(
     }),
 ).pipe(Command.withDescription("Search tools by natural-language query"));
 
-const toolsSourcesCommand = Command.make(
-  "sources",
+const toolsIntegrationsCommand = Command.make(
+  "integrations",
   {
     query: Options.string("query").pipe(Options.optional),
     limit: Options.integer("limit").pipe(Options.withDefault(50)),
@@ -2013,7 +2303,7 @@ const toolsSourcesCommand = Command.make(
     Effect.gen(function* () {
       applyScope(scope);
       const target = serverTargetFromOptions({ baseUrl, server });
-      const code = buildListSourcesCode({
+      const code = buildListIntegrationsCode({
         query: Option.getOrUndefined(query),
         limit,
       });
@@ -2025,7 +2315,7 @@ const toolsSourcesCommand = Command.make(
         outcome: result.outcome,
       });
     }),
-).pipe(Command.withDescription("List configured sources and tool counts"));
+).pipe(Command.withDescription("List configured integrations and tool counts"));
 
 const toolsDescribeCommand = Command.make(
   "describe",
@@ -2050,21 +2340,55 @@ const toolsDescribeCommand = Command.make(
 ).pipe(Command.withDescription("Describe a tool's TypeScript and JSON schema"));
 
 const toolsCommand = Command.make("tools").pipe(
-  Command.withSubcommands([toolsSearchCommand, toolsSourcesCommand, toolsDescribeCommand] as const),
-  Command.withDescription("Discover available tools and sources"),
+  Command.withSubcommands([
+    toolsSearchCommand,
+    toolsIntegrationsCommand,
+    toolsDescribeCommand,
+  ] as const),
+  Command.withDescription("Discover available tools and integrations"),
 );
+
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+const parseHeaderEnvOption = (
+  headerEnv: Option.Option<Record<string, string>>,
+): ExecutorServerHeaders | undefined => {
+  const values = Option.getOrUndefined(headerEnv);
+  if (!values) return undefined;
+  const headers: Record<string, { readonly kind: "env"; readonly name: string }> = {};
+  for (const [rawHeaderName, rawEnvName] of Object.entries(values)) {
+    const headerName = rawHeaderName.trim();
+    const envName = rawEnvName.trim();
+    if (!HEADER_NAME_PATTERN.test(headerName)) {
+      throw new Error(
+        `Invalid --header-env header name "${rawHeaderName}". Use an HTTP header token like CF-Access-Client-Id.`,
+      );
+    }
+    if (!ENV_NAME_PATTERN.test(envName)) {
+      throw new Error(
+        `Invalid --header-env env name "${rawEnvName}". Use an environment variable name like EXECUTOR_CF_ACCESS_CLIENT_ID.`,
+      );
+    }
+    headers[headerName] = { kind: "env", name: envName };
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+};
 
 const profileConnectionInput = (input: {
   readonly origin: string;
   readonly displayName: Option.Option<string>;
   readonly kind: Option.Option<"http" | "desktop-sidecar">;
+  readonly headerEnv: Option.Option<Record<string, string>>;
 }): ExecutorServerConnectionInput => {
   const selectedKind = Option.getOrUndefined(input.kind);
   const displayName = Option.getOrUndefined(input.displayName);
+  const headers = parseHeaderEnvOption(input.headerEnv);
   return {
     kind: selectedKind ?? "http",
     origin: input.origin,
     ...(displayName ? { displayName } : {}),
+    ...(headers ? { headers } : {}),
   };
 };
 
@@ -2084,13 +2408,16 @@ const printServerProfiles = () =>
       origin: profile.connection.origin,
       displayName: profile.connection.displayName,
       auth: profile.connection.auth ? "stored-auth" : "env-auth",
+      headers: profile.connection.headers
+        ? `${Object.keys(profile.connection.headers).length} header-env`
+        : "no-headers",
     }));
     const nameWidth = rows.reduce((max, row) => Math.max(max, row.name.length), 4);
     const kindWidth = rows.reduce((max, row) => Math.max(max, row.kind.length), 4);
 
     for (const row of rows) {
       console.log(
-        `${row.marker} ${row.name.padEnd(nameWidth)}  ${row.kind.padEnd(kindWidth)}  ${row.origin}  ${row.displayName}  ${row.auth}`,
+        `${row.marker} ${row.name.padEnd(nameWidth)}  ${row.kind.padEnd(kindWidth)}  ${row.origin}  ${row.displayName}  ${row.auth}  ${row.headers}`,
       );
     }
   });
@@ -2108,17 +2435,23 @@ const serverAddCommand = Command.make(
       Options.optional,
       Options.withDescription("Server kind. Defaults to http."),
     ),
+    headerEnv: Options.keyValuePair("header-env").pipe(
+      Options.optional,
+      Options.withDescription(
+        "HTTP header mapping header-name=ENV_VAR. Repeat for Cloudflare Access service tokens.",
+      ),
+    ),
     makeDefault: Options.boolean("default").pipe(
       Options.withDefault(false),
       Options.withDescription("Make this profile the default server."),
     ),
   },
-  ({ name, origin, displayName, kind, makeDefault }) =>
+  ({ name, origin, displayName, kind, headerEnv, makeDefault }) =>
     Effect.gen(function* () {
       const profileName = validateCliServerConnectionProfileName(name);
       const store = yield* upsertCliServerConnectionProfile({
         name: profileName,
-        connection: profileConnectionInput({ origin, displayName, kind }),
+        connection: profileConnectionInput({ origin, displayName, kind, headerEnv }),
         makeDefault,
       });
       const profile = findCliServerConnectionProfile(store, profileName);
@@ -2255,9 +2588,13 @@ const chooseLoginProfileName = (
   }
 };
 
+/** Where `executor login` lands with no flags and no stored profiles. */
+const DEFAULT_LOGIN_ORIGIN = "https://executor.sh";
+
 // Resolve which server a login/logout targets: an existing profile (--server
-// or the default) or a bare origin (--base-url). The profile name is decided
-// later, from the authenticated account.
+// or the default), a bare origin (--base-url), or hosted Executor when
+// nothing is configured yet. The profile name is decided later, from the
+// authenticated account.
 const resolveLoginOrigin = (input: {
   readonly baseUrl: Option.Option<string>;
   readonly server: Option.Option<string>;
@@ -2285,11 +2622,7 @@ const resolveLoginOrigin = (input: {
     const store = yield* readCliServerConnectionStore();
     const profile = defaultCliServerConnectionProfile(store);
     if (profile) return { origin: profile.connection.origin, profile };
-    return yield* Effect.fail(
-      new Error(
-        "No server to log in to. Pass --base-url <https://your-host> or --server <profile>.",
-      ),
-    );
+    return { origin: DEFAULT_LOGIN_ORIGIN, profile: null };
   });
 
 const loginNameOption = Options.string("name").pipe(
@@ -2314,12 +2647,21 @@ const loginCommand = Command.make(
     Effect.gen(function* () {
       const target = yield* resolveLoginOrigin({ baseUrl, server });
       const explicitName = Option.getOrUndefined(name);
+      // The target may have been picked implicitly (default profile, or the
+      // hosted fallback): say where the login is going before the device flow.
+      console.log(`Signing in to ${target.origin}`);
+      const targetProfile = target.profile;
+      const headers = targetProfile
+        ? yield* resolveExecutorServerConfiguredHeaders(targetProfile.connection, process.env).pipe(
+            Effect.mapError(toError),
+          )
+        : {};
       const discovery = yield* Effect.tryPromise({
-        try: () => discoverCliLogin(target.origin),
+        try: () => discoverCliLogin(target.origin, { headers }),
         catch: toError,
       });
       const grant = yield* Effect.tryPromise({
-        try: () => requestDeviceCode(discovery),
+        try: () => requestDeviceCode(discovery, { serverOrigin: target.origin, headers }),
         catch: toError,
       });
       const verifyUrl = grant.verificationUriComplete ?? grant.verificationUri;
@@ -2330,7 +2672,7 @@ const loginCommand = Command.make(
       if (!noBrowser) openBrowser(verifyUrl);
       console.log("Waiting for you to approve in the browser...");
       const tokens = yield* Effect.tryPromise({
-        try: () => pollForDeviceTokens(discovery, grant),
+        try: () => pollForDeviceTokens(discovery, grant, { serverOrigin: target.origin, headers }),
         catch: toError,
       });
 
@@ -2355,6 +2697,9 @@ const loginCommand = Command.make(
           kind: "http",
           origin: target.origin,
           ...(email ? { displayName: email } : {}),
+          ...(target.profile?.connection.headers
+            ? { headers: target.profile.connection.headers }
+            : {}),
           auth: {
             kind: "oauth",
             accessToken: tokens.accessToken,
@@ -2368,12 +2713,24 @@ const loginCommand = Command.make(
       });
 
       console.log("");
-      console.log(`Logged in to ${target.origin} (profile "${profileName}", now the default).`);
+      // Profile bookkeeping stays backstage unless the user works with named
+      // profiles (--name, or a store that already has several).
+      const mentionProfile =
+        explicitName !== undefined || (yield* readCliServerConnectionStore()).profiles.length > 1;
+      console.log(
+        mentionProfile
+          ? `Logged in to ${target.origin} (profile "${profileName}", now the default).`
+          : `Logged in to ${target.origin}.`,
+      );
       if (email) console.log(`Account: ${email}`);
       if (org) console.log(`Organization: ${org}`);
       else if (sub) console.log(`User: ${sub}`);
     }),
-).pipe(Command.withDescription("Sign in to a hosted Executor server in the browser (device flow)"));
+).pipe(
+  Command.withDescription(
+    "Sign in to a hosted Executor server in the browser (device flow). Defaults to https://executor.sh.",
+  ),
+);
 
 const logoutCommand = Command.make(
   "logout",
@@ -2389,8 +2746,14 @@ const logoutCommand = Command.make(
         console.log(`No stored login for ${target.origin}.`);
         return;
       }
+      // Profile bookkeeping stays backstage unless the user addressed one.
+      const mentionProfile = Option.isSome(server) || store.profiles.length > 1;
       if (!profile.connection.auth) {
-        console.log(`Profile "${profile.name}" has no stored credentials.`);
+        console.log(
+          mentionProfile
+            ? `Profile "${profile.name}" has no stored credentials.`
+            : `Not signed in to ${target.origin}.`,
+        );
         return;
       }
       yield* upsertCliServerConnectionProfile({
@@ -2399,11 +2762,14 @@ const logoutCommand = Command.make(
           kind: profile.connection.kind,
           origin: profile.connection.origin,
           displayName: profile.connection.displayName,
+          ...(profile.connection.headers ? { headers: profile.connection.headers } : {}),
         },
         makeDefault: store.defaultProfile === profile.name,
       });
       console.log(
-        `Logged out of ${profile.connection.origin} (cleared credentials for "${profile.name}").`,
+        mentionProfile
+          ? `Logged out of ${profile.connection.origin} (cleared credentials for "${profile.name}").`
+          : `Logged out of ${profile.connection.origin}.`,
       );
     }),
 ).pipe(Command.withDescription("Clear stored credentials for a server profile"));
@@ -2485,6 +2851,19 @@ const webCommand = Command.make(
   ({ foreground, port, scope, hostname, allowedHost, authToken }) =>
     Effect.gen(function* () {
       if (!foreground) {
+        // `--scope` can ONLY be honored by a foreground server we boot here.
+        // Without `--foreground` we just open whatever background service is
+        // already running, which uses the scope IT was started with — so a
+        // `--scope` here would be silently ignored and the user could land on a
+        // different workspace ("where did my config go?"). Say so loudly and
+        // point at the flag that actually applies it.
+        if (Option.isSome(scope)) {
+          console.warn(
+            `Ignoring --scope ${scope.value}: it only applies with --foreground. ` +
+              `The running web app uses the scope it was started with. ` +
+              `Run \`executor web --foreground --scope ${scope.value}\` to serve that workspace.`,
+          );
+        }
         yield* openRunningLocalWebApp();
         return;
       }
@@ -2644,11 +3023,44 @@ const mcpCommand = Command.make(
           "Choose the stdio approval flow: browser approval or a CLI resume tool exposed to the model.",
         ),
       ),
+    noArtifacts: Options.boolean("no-artifacts")
+      .pipe(Options.withDefault(false))
+      .pipe(
+        Options.withDescription(
+          "Withhold the artifact surface from this connection: the artifact tools, the app shell resource, and the artifact skills. Served by default.",
+        ),
+      ),
+    searchTools: Options.boolean("search-tools")
+      .pipe(Options.withDefault(false))
+      .pipe(
+        Options.withDescription(
+          "Serve one search_<integration> tool per connected integration. Off by default; each routes through the same flow as tools.search inside execute.",
+        ),
+      ),
+    toolMode: Options.choice("mode", ["codemode", "passthrough"] as const)
+      .pipe(Options.withDefault("codemode"))
+      .pipe(
+        Options.withDescription(
+          "codemode (default) serves the execute tool; passthrough serves search and invoke, with input schemas in search results and client approval for invoke.",
+        ),
+      ),
   },
-  ({ scope, elicitationMode }) =>
+  ({ scope, elicitationMode, noArtifacts, searchTools, toolMode }) =>
     Effect.gen(function* () {
       applyScope(scope);
-      yield* runStdioMcpSession({ elicitationMode });
+      if (toolMode === "passthrough" && searchTools) {
+        return yield* Effect.fail(
+          new Error(
+            "--search-tools is a codemode option; passthrough already provides search. Drop --search-tools or --mode passthrough.",
+          ),
+        );
+      }
+      yield* runStdioMcpSession({
+        elicitationMode,
+        artifacts: !noArtifacts,
+        searchTools,
+        toolMode,
+      });
     }),
 ).pipe(Command.withDescription("Start an MCP server over stdio"));
 
@@ -2736,6 +3148,16 @@ const servicePortOption = () =>
     .pipe(Options.withDefault(DEFAULT_SERVICE_PORT))
     .pipe(Options.withDescription("Port the supervised daemon binds (loopback only)."));
 
+const serviceBootOption = () =>
+  Options.boolean("boot")
+    .pipe(Options.withDefault(false))
+    .pipe(
+      Options.withDescription(
+        "Windows only: start the daemon at boot before any login (needs an Administrator shell). " +
+          "Default installs a per-user login task that needs no elevation.",
+      ),
+    );
+
 const serviceManagerName = (platform: ReturnType<typeof getServiceBackend>["platform"]): string => {
   switch (platform) {
     case "darwin":
@@ -2749,7 +3171,7 @@ const serviceManagerName = (platform: ReturnType<typeof getServiceBackend>["plat
   }
 };
 
-const installService = (port: number, commandName: string) =>
+const installService = (port: number, commandName: string, boot = false) =>
   Effect.gen(function* () {
     const command = `${cliPrefix} ${commandName}`;
     if (isDevMode) {
@@ -2764,9 +3186,24 @@ const installService = (port: number, commandName: string) =>
     }
 
     const backend = getServiceBackend();
+
+    // `--boot` only means something on Windows (a boot/S4U Scheduled Task). The
+    // launchd/systemd backends silently ignore the descriptor field, so warn
+    // rather than let a macOS/Linux caller believe it took effect.
+    if (boot && backend.platform !== "win32") {
+      console.warn(
+        `Note: --boot is a Windows-only option and has no effect on ${process.platform}; installing the standard login-based service.`,
+      );
+    }
+
     if (!backend.automated) {
       // Unsupported platforms surface their manual steps via the install error.
-      yield* backend.install({ executablePath: process.execPath, port, version: CLI_VERSION });
+      yield* backend.install({
+        executablePath: process.execPath,
+        port,
+        version: CLI_VERSION,
+        boot,
+      });
       return;
     }
 
@@ -2823,7 +3260,7 @@ const installService = (port: number, commandName: string) =>
     // The unit carries no secret: the supervised daemon mints/loads its bearer
     // from auth.json (under EXECUTOR_DATA_DIR) on first boot, and clients read
     // the same file — so reachability is the credential-free /api/health probe.
-    yield* backend.install({ executablePath: process.execPath, port, version: CLI_VERSION });
+    yield* backend.install({ executablePath: process.execPath, port, version: CLI_VERSION, boot });
 
     console.log(`Waiting for Executor to publish its service manifest at ${origin}...`);
     const reachable = yield* waitForReachable({
@@ -2846,7 +3283,11 @@ const installService = (port: number, commandName: string) =>
     }
 
     console.log(`Executor is now running as a background service at ${origin}.`);
-    console.log("It keeps serving after you quit the app and restarts on login.");
+    console.log(
+      boot && backend.platform === "win32"
+        ? "It keeps serving after you quit the app and starts at boot, before login."
+        : "It keeps serving after you quit the app and restarts on login.",
+    );
     console.log(`Open it in your browser, already signed in, with:  ${cliPrefix} web`);
   });
 
@@ -2854,8 +3295,9 @@ const serviceInstallCommand = Command.make(
   "install",
   {
     port: servicePortOption(),
+    boot: serviceBootOption(),
   },
-  ({ port }) => installService(port, "service install"),
+  ({ port, boot }) => installService(port, "service install", boot),
 ).pipe(
   Command.withDescription("Install and start Executor as an OS-supervised background service"),
 );
@@ -2938,8 +3380,9 @@ const installCommand = Command.make(
   "install",
   {
     port: servicePortOption(),
+    boot: serviceBootOption(),
   },
-  ({ port }) => installService(port, "install"),
+  ({ port, boot }) => installService(port, "install", boot),
 ).pipe(
   Command.withDescription("Install and start Executor as an OS-supervised background service"),
 );
@@ -2955,16 +3398,7 @@ const installCommand = Command.make(
  */
 const openInBrowser = (url: string): Effect.Effect<void> =>
   Effect.sync(() => {
-    const [cmd, args]: readonly [string, ReadonlyArray<string>] =
-      process.platform === "darwin"
-        ? ["open", [url]]
-        : process.platform === "win32"
-          ? ["cmd", ["/c", "start", "", url]]
-          : ["xdg-open", [url]];
-    // best-effort: ignore failures (e.g. no opener on headless Linux). The URL
-    // was printed above for manual open; execFile's callback absorbs the error,
-    // so there's no unhandled 'error' event to crash the CLI.
-    execFile(cmd, [...args], () => {});
+    openBrowser(url);
   });
 
 const printNoRunningLocalWebApp = (): void => {
@@ -3007,6 +3441,17 @@ const openCommand = Command.make("open", {}, () => openRunningLocalWebApp()).pip
   Command.withDescription("Open the running Executor web app in your browser, already signed in"),
 );
 
+/**
+ * `executor docs` — open the documentation in the browser. The URL is printed
+ * first so it stays usable on headless machines where no opener is available.
+ */
+const docsCommand = Command.make("docs", {}, () =>
+  Effect.gen(function* () {
+    console.log(`Opening ${DOCS_URL}`);
+    yield* openInBrowser(DOCS_URL);
+  }),
+).pipe(Command.withDescription("Open the Executor documentation in your browser"));
+
 const root = Command.make("executor").pipe(
   Command.withSubcommands([
     callCommand,
@@ -3023,6 +3468,7 @@ const root = Command.make("executor").pipe(
     serviceCommand,
     mcpCommand,
     openCommand,
+    docsCommand,
   ] as const),
   Command.withDescription("Executor local CLI"),
 );
@@ -3066,7 +3512,12 @@ const program = (
       } else {
         console.error(renderCliError(cause));
       }
-      process.exitCode = 1;
+      // Exit hard, not via exitCode: this handler converts the failure into a
+      // success, so runMain's teardown never force-exits, and background fibers
+      // (the integrations-refresh fork) keep the event loop alive. A daemon
+      // that failed boot then lingers with its port unbound, and the desktop
+      // waits on the ready sentinel forever (issue #1403).
+      process.exit(1);
     }),
   ),
 );

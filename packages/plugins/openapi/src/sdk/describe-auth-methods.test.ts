@@ -13,8 +13,8 @@ import { type Authentication } from "./types";
 // `describeOpenApiAuthMethods` projects the stored `authenticationTemplate[]`
 // into the catalog's plugin-agnostic `AuthMethodDescriptor[]` (server-side
 // mirror of the client's `authMethodsFromConfig`). OpenAPI also renders its own
-// accounts slot, so this is consistency work; a malformed/empty config yields
-// `[]` with no regression.
+// accounts slot, so this is consistency work; an empty valid config describes
+// genuine no-auth while malformed/foreign config still yields `[]`.
 // ---------------------------------------------------------------------------
 
 const recordWith = (templates: readonly Authentication[]): IntegrationRecord => ({
@@ -60,7 +60,9 @@ describe("describeOpenApiAuthMethods", () => {
           kind: "oauth2",
           authorizationUrl: "https://auth.example/authorize",
           tokenUrl: "https://auth.example/token",
+          resource: "https://api.example",
           scopes: ["read", "write"],
+          supportsClientIdMetadataDocument: true,
         },
       ]),
     );
@@ -74,14 +76,40 @@ describe("describeOpenApiAuthMethods", () => {
         oauth: {
           authorizationUrl: "https://auth.example/authorize",
           tokenUrl: "https://auth.example/token",
+          resource: "https://api.example",
           scopes: ["read", "write"],
+          supportsClientIdMetadataDocument: true,
         },
       },
     ]);
   });
 
-  it("returns [] when no auth template is declared and for a foreign config", () => {
-    expect(describeOpenApiAuthMethods(recordWith([]))).toEqual([]);
+  it("prefers a stored oauth label over the generic OAuth2 fallback", () => {
+    const methods = describeOpenApiAuthMethods(
+      recordWith([
+        {
+          slug: AuthTemplateSlug.make("azureAdDelegated"),
+          kind: "oauth2",
+          label: "OAuth2 (user)",
+          authorizationUrl: "https://auth.example/authorize",
+          tokenUrl: "https://auth.example/token",
+          scopes: ["read"],
+        },
+      ]),
+    );
+
+    expect(methods.map((method) => method.label)).toEqual(["OAuth2 (user)"]);
+  });
+
+  it("projects no auth when no template is declared and returns [] for a foreign config", () => {
+    expect(describeOpenApiAuthMethods(recordWith([]))).toEqual([
+      {
+        id: "none",
+        label: "No authentication",
+        kind: "none",
+        template: "none",
+      },
+    ]);
     expect(
       describeOpenApiAuthMethods({
         slug: IntegrationSlug.make("x"),
@@ -91,7 +119,7 @@ describe("describeOpenApiAuthMethods", () => {
         canRemove: true,
         canRefresh: true,
         authMethods: [],
-        config: { not: "openapi" } as IntegrationConfig,
+        config: null,
       }),
     ).toEqual([]);
   });
@@ -102,20 +130,20 @@ describe("describeOpenApiAuthMethods", () => {
         ...recordWith([]),
         config: {
           spec: "{}",
-          sourceUrl: "https://api.example.com/openapi.json",
+          specUrl: "https://api.example.com/openapi.json",
           baseUrl: "https://api.example.com",
         } as IntegrationConfig,
       }),
     ).toEqual({ url: "https://api.example.com" });
   });
 
-  it("falls back to sourceUrl for display metadata", () => {
+  it("falls back to specUrl for display metadata", () => {
     expect(
       describeOpenApiIntegrationDisplay({
         ...recordWith([]),
         config: {
           spec: "{}",
-          sourceUrl: "https://api.example.com/openapi.json",
+          specUrl: "https://api.example.com/openapi.json",
         } as IntegrationConfig,
       }),
     ).toEqual({ url: "https://api.example.com/openapi.json" });

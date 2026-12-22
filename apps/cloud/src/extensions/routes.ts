@@ -9,6 +9,8 @@
 //   - Swagger UI + the OpenAPI JSON for the full cloud spec.
 //   - the Autumn billing proxy (`/api/billing/*`) — billing-as-extension (the
 //     `extensions.routes` SEAM, but served under `/api` like everything else).
+//   - the WorkOS webhook (`/api/webhooks/workos`) — signature-verified poke of
+//     the membership-mirror reconciler.
 //   - the global request-failure logging middleware.
 //
 // They all serve UNDER the `/api` prefix (the same namespace the protected +
@@ -19,22 +21,30 @@
 // so the postgres.js socket lives in the request fiber's scope).
 // ---------------------------------------------------------------------------
 
+import { env, waitUntil } from "cloudflare:workers";
 import { Effect, Layer } from "effect";
 import { HttpRouter, HttpServerResponse } from "effect/unstable/http";
 import { HttpApiBuilder } from "effect/unstable/httpapi";
 import { HttpApiSwagger, OpenApi } from "effect/unstable/httpapi";
 
-import { requestScopedMiddleware } from "@executor-js/api/server";
+import { AccountApi, AdminUsersApi } from "@executor-js/api";
+import { requestScopedMiddleware, type MemberDirectory } from "@executor-js/api/server";
 
 import { UserStoreService } from "../auth/context";
+import { WorkOsMirror } from "../auth/workos-mirror";
 import {
   CloudAuthPublicHandlers,
   CloudSessionAuthHandlers,
   NonProtectedApi,
 } from "../auth/handlers";
 import { CloudAuthApi, CloudAuthPublicApi } from "../auth/api";
-import { OrgAuthLive, SessionAuthLive } from "../auth/middleware-live";
+import { AdminMfaRoutes } from "../auth/admin-mfa-routes";
+import { SessionAuthLive } from "../auth/middleware-live";
+import { runWorkOsEventsSync } from "../auth/workos-events-runner";
+import { makeWorkOsWebhookRoute } from "../auth/workos-webhook";
+import { makeCloudAdminUsersRoutes } from "../admin/admin-users-api";
 import { OrgApi, OrgHttpApi } from "../org/api";
+import { orgAuthMiddleware } from "../org/auth-middleware";
 import { OrgHandlers } from "../org/handlers";
 import { AutumnService } from "../extensions/billing/service";
 import { DbService } from "../db/db";
@@ -54,6 +64,8 @@ const apiPrefixedRouter = Layer.effect(HttpRouter.HttpRouter)(
 const CloudOpenApi = ProtectedCloudApi.add(CloudAuthPublicApi)
   .add(CloudAuthApi)
   .add(OrgApi)
+  .add(AccountApi)
+  .add(AdminUsersApi)
   .prefix("/api");
 
 const spec = OpenApi.fromApi(CloudOpenApi);
@@ -62,12 +74,13 @@ const spec = OpenApi.fromApi(CloudOpenApi);
  * Build cloud's app-only extension routes. `rsLive` is the per-request DB layer
  * the session handlers read; passed in so tests can swap a counting fake.
  *
- * `AutumnService.Default` is provided to the session + org groups because the
- * `createOrganization` free-limit gate and the domain-verification-link gate
- * read it — the few app-only billing touchpoints. It is NOT on the neutral boot
- * core.
+ * `AutumnService.Default` is provided to the session + org groups because org
+ * deletion's customer cancel and the domain-verification-link gate read it —
+ * the few app-only billing touchpoints. It is NOT on the neutral boot core.
  */
-export const makeCloudExtensionRoutes = (rsLive: Layer.Layer<DbService | UserStoreService>) => {
+export const makeCloudExtensionRoutes = (
+  rsLive: Layer.Layer<DbService | UserStoreService | WorkOsMirror | MemberDirectory>,
+) => {
   // Session routes (login / callback / me / switch-org / …). Handlers yield
   // `UserStoreService` directly; the per-request DB combine keeps the postgres
   // socket request-scoped.
@@ -79,11 +92,13 @@ export const makeCloudExtensionRoutes = (rsLive: Layer.Layer<DbService | UserSto
     Layer.provide(apiPrefixedRouter),
   );
 
-  // Cloud-only WorkOS domain-verification routes; `OrgAuth` enforces an
-  // authenticated org session. No per-request DB scoping needed.
+  // Cloud-only WorkOS domain-verification routes; the auth middleware resolves
+  // the URL org selector header before falling back to the session org, so slug
+  // lookup needs the same request-scoped UserStoreService as other org-scoped
+  // APIs.
   const OrgRoutes = HttpApiBuilder.layer(OrgHttpApi).pipe(
     Layer.provide(OrgHandlers),
-    Layer.provideMerge(OrgAuthLive),
+    Layer.provide(orgAuthMiddleware(rsLive)),
     Layer.provideMerge(AutumnService.Default),
     Layer.provide(apiPrefixedRouter),
   );
@@ -97,5 +112,32 @@ export const makeCloudExtensionRoutes = (rsLive: Layer.Layer<DbService | UserSto
 
   const BillingRoutes = AutumnRoutesLive.pipe(Layer.provide(requestScopedMiddleware(rsLive).layer));
 
-  return [SessionRoutes, OrgRoutes, DocsRoutes, BillingRoutes, ApiErrorLoggingLive] as const;
+  // The tenant-wide admin plane (`/api/admin/users*`). Mounted as an extension
+  // rather than on the protected API because the protected plane's middleware
+  // binds a product-view executor to one acting member — this one authorizes an
+  // org key (or an admin session) and builds a subject-less platform view.
+  const AdminUsersRoutes = makeCloudAdminUsersRoutes(rsLive, {
+    router: apiPrefixedRouter,
+  });
+
+  // The WorkOS webhook needs no per-request DB layer: it verifies the
+  // signature with the boot `WorkOSClient` and detaches a reconciler pass
+  // that builds its own fresh services (the route's request scope is gone by
+  // the time the pass runs). `waitUntil` binds to the in-flight invocation.
+  const WebhookRoutes = makeWorkOsWebhookRoute({
+    secret: env.WORKOS_WEBHOOK_SECRET,
+    detach: waitUntil,
+    sync: runWorkOsEventsSync,
+  });
+
+  return [
+    AdminMfaRoutes.pipe(Layer.provide(requestScopedMiddleware(rsLive).layer)),
+    SessionRoutes,
+    OrgRoutes,
+    AdminUsersRoutes,
+    DocsRoutes,
+    BillingRoutes,
+    WebhookRoutes,
+    ApiErrorLoggingLive,
+  ] as const;
 };

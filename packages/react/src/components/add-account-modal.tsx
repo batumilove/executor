@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useAtomRefresh, useAtomSet, useAtomValue } from "@effect/atom-react";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
 import {
   ConnectionName,
@@ -8,7 +10,13 @@ import {
   OAuthClientSlug,
   ProviderItemId,
   ProviderKey,
+  identityPathTier,
+  rankResponseSample,
+  type HealthCheckCandidate,
+  type HealthCheckResult,
+  type HealthCheckSpec,
   type OAuthClientSummary,
+  type OAuthProbeResult,
   type Owner,
 } from "@executor-js/sdk/shared";
 import type { IntegrationAccountHandoff } from "@executor-js/sdk/client";
@@ -16,52 +24,83 @@ import { toast } from "sonner";
 
 import {
   addConnectionOptimistic,
+  checkConnectionHealth,
   connectionsAllAtom,
+  createOAuthClientOptimistic,
+  integrationAtom,
+  integrationHealthCheckAtom,
+  integrationHealthCheckCandidatesAtom,
   oauthClientsOptimisticAtom,
   probeOAuth,
   providerItemsAtom,
   providersAtom,
   registerDynamicOAuthClient,
   removeOAuthClientOptimistic,
+  setIntegrationHealthCheck,
   startOAuth,
+  updateConnection,
+  validateConnection,
 } from "../api/atoms";
-import { connectionWriteKeys, oauthClientWriteKeys } from "../api/reactivity-keys";
+import {
+  connectionCheckKeys,
+  connectionWriteKeys,
+  healthCheckWriteKeys,
+  oauthClientWriteKeys,
+} from "../api/reactivity-keys";
+import { HEALTH_INDICATOR_COLOR, HEALTH_STATUS_LABEL } from "../lib/health-display";
+import { FreeformCombobox, type FreeformComboboxOption } from "./combobox";
 import { messageFromExit } from "../api/error-reporting";
 import { trackEvent } from "../api/analytics";
 import { useOrganizationId } from "../api/organization-context";
+import { useCanCreateWorkspaceConnections } from "../multiplayer/use-admin-nav";
 import { ownerLabel, ownerLabelForHost, useOwnerDisplay } from "../api/owner-display";
 import {
   ConnectionOwnerDropdown,
-  connectionOwnerOptionsForHost,
+  connectionOwnerOptionsForAccess,
   defaultConnectionOwnerForHost,
   normalizeConnectionOwner,
   resolveOAuthConnectionOwnerForHost,
   type ConnectionOwnerOption,
 } from "../plugins/connection-owner";
-import { oauthCallbackUrl, useOAuthPopupFlow } from "../plugins/oauth-sign-in";
+import {
+  oauthCallbackUrl,
+  oauthClientIdMetadataDocumentUrl,
+  useOAuthPopupFlow,
+  type OAuthCompletionPayload,
+  type OAuthPopupReservation,
+} from "../plugins/oauth-sign-in";
 import {
   clientDisplayName,
   clientHost,
+  optimisticDcrClientSlug,
+  selectClientsForEndpoints,
+  selectDcrClientsForIntegration,
   uniqueClientSlug,
   useOAuthClientsForIntegration,
   type OAuthClientOption,
 } from "../plugins/use-effective-oauth-client";
 import { cn } from "../lib/utils";
 import { buildUsageMap, connectionsUsingClient } from "../lib/oauth-client-usage";
-import { OAuthClientForm, type OAuthClientFormPrefill } from "./oauth-client-form";
+import {
+  OAuthClientForm,
+  registrationScopes,
+  type OAuthClientFormPrefill,
+} from "./oauth-client-form";
 import { RemoveOAuthAppDialog } from "./remove-oauth-app-dialog";
 import { AddCustomMethodForm, type CreateCustomMethod } from "./add-custom-method-modal";
+import { CredentialGuidancePanel } from "./credential-guidance";
 import { PlacementLine, type AuthMethod } from "../lib/auth-placements";
 import { connectionIdentifier } from "../lib/connection-name";
 import { Badge } from "./badge";
 import { Button } from "./button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./collapsible";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "./dropdown-menu";
-import { PlusIcon, XIcon } from "lucide-react";
+import { ChevronDown, EyeIcon, EyeOffIcon, PlusIcon, XIcon } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -73,7 +112,14 @@ import {
 import { Input } from "./input";
 import { Label } from "./label";
 import { RadioGroup, RadioGroupItem } from "./radio-group";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./select";
+import {
+  Combobox,
+  ComboboxContent,
+  ComboboxEmpty,
+  ComboboxInput,
+  ComboboxItem,
+  ComboboxList,
+} from "./combobox";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./tabs";
 
 // ---------------------------------------------------------------------------
@@ -144,76 +190,235 @@ function isOnePasswordRegistered(
   });
 }
 
+/** Constant-label reveal control (aria-pressed carries the state, per the
+ *  screen-reader guidance against relabeling toggles). Masked keys make typos
+ *  invisible; every credential field pairs with one of these. */
+function RevealKeyButton(props: { readonly revealed: boolean; readonly onToggle: () => void }) {
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon-sm"
+      aria-label="Show key"
+      aria-pressed={props.revealed}
+      className="shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground"
+      onClick={props.onToggle}
+    >
+      {props.revealed ? <EyeOffIcon /> : <EyeIcon />}
+    </Button>
+  );
+}
+
 function PasteCredentialInputs(props: {
   readonly inputs: readonly CredentialInput[];
   readonly singleInput: boolean;
+  /** Force the per-input label even for a single input (env vars name their
+   *  field rather than relying on a generic "value / token" placeholder). */
+  readonly showLabels?: boolean;
+  /** Single-input only: the placement's lead + prefix (e.g. "Authorization:
+   *  Bearer "), rendered as a non-editable affix INSIDE the field so the input
+   *  reads as the header value being built. Replaces the separate preview line. */
+  readonly affix?: string | null;
   readonly values: Readonly<Record<string, string>>;
   readonly onChange: (values: Record<string, string>) => void;
 }) {
+  // One reveal state for the whole group: a user checking their paste wants
+  // to see all of it, not toggle per field.
+  const [revealed, setRevealed] = useState(false);
+  const inputType = revealed ? "text" : "password";
+  if (!props.singleInput) {
+    return (
+      <div className="grid gap-3 sm:grid-cols-2">
+        {props.inputs.map((input) => (
+          <div key={input.variable} className="min-w-0 space-y-1.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Label
+                htmlFor={`credential-input-${input.variable}`}
+                className="min-w-0 truncate font-mono text-xs font-medium text-muted-foreground"
+              >
+                {input.label}
+              </Label>
+            </div>
+            <div className="flex items-center gap-1">
+              <Input
+                id={`credential-input-${input.variable}`}
+                type={inputType}
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
+                value={props.values[input.variable] ?? ""}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  props.onChange({
+                    ...props.values,
+                    [input.variable]: e.target.value,
+                  })
+                }
+                className="h-9 font-mono text-sm"
+                data-ph-block
+              />
+              <RevealKeyButton revealed={revealed} onToggle={() => setRevealed((v) => !v)} />
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  // Past the multi-input grid above, singleInput is always true, so labelled
+  // reduces to showLabels: env vars opt in to naming their single field.
+  const labelled = props.showLabels ?? false;
   return (
     <div className="space-y-2">
       {props.inputs.map((input) => (
         <div key={input.variable} className="space-y-1">
-          {!props.singleInput && (
-            <Label className="text-xs text-muted-foreground">{input.label}</Label>
+          {labelled && (
+            <Label className="font-mono text-xs text-muted-foreground">{input.label}</Label>
           )}
-          <Input
-            type="password"
-            autoComplete="new-password"
-            placeholder={props.singleInput ? "paste the value / token" : `paste ${input.label}`}
-            value={props.values[input.variable] ?? ""}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-              props.onChange({
-                ...props.values,
-                [input.variable]: e.target.value,
-              })
-            }
-            className="font-mono"
-            data-ph-block
-          />
+          {props.affix ? (
+            // Merged field: the placement's lead + prefix is a FIXED addon (its
+            // own muted segment, divider, non-selectable), and the user types
+            // only the token after it — the field reads as the header value being
+            // built. Only the border reacts to focus (no full-field glow). The
+            // autoComplete/ignore attrs stop the browser and password managers
+            // from offering to GENERATE a password here; the app's own 1Password
+            // picker covers filling an existing secret.
+            <div className="flex h-9 w-full min-w-0 items-stretch overflow-hidden rounded-md border border-input bg-transparent font-mono text-sm shadow-xs transition-colors focus-within:border-ring dark:bg-input/30">
+              {/* min-w-0 + inner ellipsis: a method saved with a very long
+                  prefix must truncate inside the field, not stretch it. */}
+              <span className="flex min-w-0 max-w-[60%] select-none items-center border-r border-input bg-muted/40 px-3 text-muted-foreground/70">
+                <span className="overflow-hidden text-ellipsis whitespace-pre">{props.affix}</span>
+              </span>
+              {/* oxlint-disable-next-line react/forbid-elements */}
+              <input
+                type={inputType}
+                autoComplete="off"
+                // The key is the modal's real first input: the display name is
+                // derived from it, so this is where typing starts.
+                // oxlint-disable-next-line jsx_a11y/no-autofocus -- deliberate: the credential drives everything else in the form
+                autoFocus
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
+                // No visible label or placeholder here (the affix carries the
+                // instruction visually), so the accessible name comes from
+                // aria-label instead, matching the multi-input grid's Label
+                // text one-for-one.
+                aria-label={input.label}
+                value={props.values[input.variable] ?? ""}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  props.onChange({ ...props.values, [input.variable]: e.target.value })
+                }
+                className="min-w-0 flex-1 bg-transparent px-3 outline-none"
+                data-ph-block
+              />
+              <RevealKeyButton revealed={revealed} onToggle={() => setRevealed((v) => !v)} />
+            </div>
+          ) : (
+            <div className="flex items-center gap-1">
+              <Input
+                type={inputType}
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
+                data-bwignore
+                data-form-type="other"
+                // The Label above (when labelled) has no htmlFor, so it isn't
+                // programmatically associated with this input; aria-label is
+                // the only accessible name in either case.
+                aria-label={input.label}
+                value={props.values[input.variable] ?? ""}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  props.onChange({
+                    ...props.values,
+                    [input.variable]: e.target.value,
+                  })
+                }
+                className="font-mono"
+                data-ph-block
+              />
+              <RevealKeyButton revealed={revealed} onToggle={() => setRevealed((v) => !v)} />
+            </div>
+          )}
         </div>
       ))}
     </div>
   );
 }
 
+type OnePasswordItem = {
+  readonly id: ProviderItemId;
+  readonly name: string;
+  readonly group?: string;
+};
+
 function OnePasswordItemSelect(props: {
   readonly value: string;
   readonly onChange: (value: string) => void;
 }) {
-  const itemsResult = useAtomValue(providerItemsAtom(ONEPASSWORD_PROVIDER));
+  const itemsAtom = providerItemsAtom(ONEPASSWORD_PROVIDER);
+  const itemsResult = useAtomValue(itemsAtom);
+  const refreshItems = useAtomRefresh(itemsAtom);
+
+  // Stale-while-revalidate: with a retained value the list renders instantly
+  // and one background refresh per mount picks up vault changes (refreshing
+  // keeps the previous value, so nothing flashes). A cold mount is already
+  // fetching — refreshing it would only restart the request. The ref carries
+  // the latest cached-ness into the effect without re-running it.
+  const isCachedRef = useRef(false);
+  isCachedRef.current = AsyncResult.isSuccess(itemsResult);
+  useEffect(() => {
+    if (isCachedRef.current) refreshItems();
+  }, [refreshItems]);
   const state = AsyncResult.matchWithError(
-    itemsResult as AsyncResult.AsyncResult<
-      readonly { readonly id: ProviderItemId; readonly name: string }[],
-      Error
-    >,
+    itemsResult as AsyncResult.AsyncResult<readonly OnePasswordItem[], Error>,
     {
       onInitial: () => ({
-        items: [] as readonly {
-          readonly id: ProviderItemId;
-          readonly name: string;
-        }[],
+        items: [] as readonly OnePasswordItem[],
         loading: true,
         error: null as string | null,
       }),
       onError: () => ({
-        items: [] as readonly {
-          readonly id: ProviderItemId;
-          readonly name: string;
-        }[],
+        items: [] as readonly OnePasswordItem[],
         loading: false,
         error: "Failed to load 1Password items",
       }),
       onDefect: () => ({
-        items: [] as readonly {
-          readonly id: ProviderItemId;
-          readonly name: string;
-        }[],
+        items: [] as readonly OnePasswordItem[],
         loading: false,
         error: "Failed to load 1Password items",
       }),
       onSuccess: ({ value }) => ({ items: value, loading: false, error: null }),
     },
+  );
+
+  const stateItems = state.items;
+  const sorted = useMemo(
+    () =>
+      [...stateItems].sort(
+        (a, b) => a.name.localeCompare(b.name) || (a.group ?? "").localeCompare(b.group ?? ""),
+      ),
+    [stateItems],
+  );
+  const byId = useMemo(() => {
+    const map = new Map<string, OnePasswordItem>();
+    for (const item of sorted) map.set(String(item.id), item);
+    return map;
+  }, [sorted]);
+  const ids = useMemo(() => sorted.map((item) => String(item.id)), [sorted]);
+
+  const filter = useCallback(
+    (id: string, query: string) => {
+      const needle = query.trim().toLowerCase();
+      if (needle === "") return true;
+      const item = byId.get(id);
+      return [item?.name ?? "", item?.group ?? ""].some((part) =>
+        part.toLowerCase().includes(needle),
+      );
+    },
+    [byId],
   );
 
   if (state.loading) {
@@ -228,18 +433,36 @@ function OnePasswordItemSelect(props: {
 
   return (
     <div className="space-y-1" data-ph-block>
-      <Select value={props.value} onValueChange={props.onChange}>
-        <SelectTrigger>
-          <SelectValue placeholder="Select secret" />
-        </SelectTrigger>
-        <SelectContent>
-          {state.items.map((item) => (
-            <SelectItem key={String(item.id)} value={String(item.id)}>
-              {item.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <Combobox
+        items={ids}
+        value={props.value.length > 0 ? props.value : null}
+        filter={filter}
+        limit={100}
+        itemToStringLabel={(id: string) => byId.get(id)?.name ?? id}
+        onValueChange={(id) => {
+          if (id !== null) props.onChange(id);
+        }}
+      >
+        <ComboboxInput placeholder="Search 1Password items…" className="w-full" />
+        <ComboboxContent>
+          <ComboboxEmpty>No items match.</ComboboxEmpty>
+          <ComboboxList>
+            {(id: string) => {
+              const item = byId.get(id);
+              return (
+                <ComboboxItem key={id} value={id}>
+                  <span className="min-w-0 flex-1 truncate">{item?.name ?? id}</span>
+                  {item?.group && (
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      {item.group}
+                    </span>
+                  )}
+                </ComboboxItem>
+              );
+            }}
+          </ComboboxList>
+        </ComboboxContent>
+      </Combobox>
     </div>
   );
 }
@@ -247,6 +470,15 @@ function OnePasswordItemSelect(props: {
 function CredentialValueFields(props: {
   readonly inputs: readonly CredentialInput[];
   readonly singleInput: boolean;
+  readonly showLabels?: boolean;
+  /** Single-input only: placement lead + prefix to merge into the field. */
+  readonly affix?: string | null;
+  /** Allow an external provider (1Password) origin. Off for env methods: the
+   *  wire's external `from` is keyed under the canonical `token` variable, but
+   *  an env credential must be keyed under its env var name, so a 1Password
+   *  origin would persist the secret under the wrong key and the subprocess
+   *  would launch without it. Paste stays correctly keyed per variable. */
+  readonly allowExternalProvider?: boolean;
   readonly values: Readonly<Record<string, string>>;
   readonly onValuesChange: (values: Record<string, string>) => void;
   readonly origin: CredentialOrigin;
@@ -255,7 +487,10 @@ function CredentialValueFields(props: {
   readonly onOnePasswordItemIdChange: (value: string) => void;
 }) {
   const providers = useAtomValue(providersAtom);
-  const onePasswordAvailable = props.singleInput && isOnePasswordRegistered(providers);
+  const onePasswordAvailable =
+    props.singleInput &&
+    (props.allowExternalProvider ?? true) &&
+    isOnePasswordRegistered(providers);
 
   return (
     <div className="space-y-3">
@@ -291,6 +526,8 @@ function CredentialValueFields(props: {
         <PasteCredentialInputs
           inputs={props.inputs}
           singleInput={props.singleInput}
+          showLabels={props.showLabels}
+          affix={props.affix}
           values={props.values}
           onChange={props.onValuesChange}
         />
@@ -375,9 +612,46 @@ export const connectionLabelForHost = (
   organizationId: string | null,
 ): string => label.trim() || `${ownerLabelForHost(owner, organizationId)} ${integrationName}`;
 
+/** The create endpoint rejected the name as taken (409). Like
+ *  `isIntegrationAlreadyExistsExit`: the error's `message` is a getter derived
+ *  from its fields, so it doesn't survive the wire — match the tag and rebuild
+ *  the message client-side. */
+export const isConnectionAlreadyExistsExit = (exit: Exit.Exit<unknown, unknown>): boolean =>
+  Option.match(Exit.findErrorOption(exit), {
+    onNone: () => false,
+    onSome: Predicate.isTagged("ConnectionAlreadyExistsError"),
+  });
+
+export const connectionExistsMessage = (label: string): string =>
+  `A connection named "${label}" already exists. Pick a different name, or remove the existing connection first.`;
+
 /** The default owner a new connection is saved under when the user makes no
  *  explicit choice. Personal: a connection is most often a personal credential. */
 export const DEFAULT_CONNECTION_OWNER: Owner = "user";
+
+/** Prefer OAuth only when its picker has a matching, usable client. Otherwise
+ *  prefer a credential method; OAuth-only integrations still expose setup. */
+export const preferredMethodId = (
+  methods: readonly AuthMethod[],
+  clients: readonly OAuthClientOption[],
+  integration: IntegrationSlug,
+): string =>
+  (
+    methods.find(
+      (method) =>
+        method.kind === "oauth" &&
+        selectClientsForEndpoints(clients, {
+          integration,
+          tokenUrl: method.oauth?.tokenUrl,
+          authorizationUrl: method.oauth?.authorizationUrl,
+          scopes: method.oauth?.scopes,
+          discoversScopes: hasDcr(method),
+          requireEndpointMatch: true,
+        }).matched.length > 0,
+    ) ??
+    methods.find((method) => method.kind !== "oauth") ??
+    methods[0]
+  )?.id ?? "";
 
 const authMethodKey = (method: AuthMethod): string =>
   method.source === "custom" ? `custom:${String(method.template)}` : `declared:${method.id}`;
@@ -403,13 +677,174 @@ export const connectionNameFrom = (
 ): ConnectionName =>
   connectionIdentifier(connectionLabelForHost(label, owner, integrationName, organizationId));
 
+/** Uniquify a derived callable name against the owner's existing connections
+ *  for the integration: a fresh OAuth connect mints a NEW connection, and two
+ *  untyped connects both derive `personalGmail`; without a suffix the second
+ *  silently replaces the first account's token and label. */
+export const uniqueConnectionName = (
+  base: ConnectionName,
+  takenNames: ReadonlySet<string>,
+): ConnectionName => {
+  if (!takenNames.has(String(base))) return base;
+  let suffix = 2;
+  while (takenNames.has(`${String(base)}${suffix}`)) suffix++;
+  return ConnectionName.make(`${String(base)}${suffix}`);
+};
+
+/** The `oauth.start` identity label: only a label the user actually typed.
+ *  An untyped connect sends none, so the server may fill the label from the
+ *  provider's OIDC claims (the account email) instead of a generic
+ *  "Personal Gmail" that would also clobber a curated label on reconnect. */
+export const typedIdentityLabel = (label: string): string | undefined => {
+  const trimmed = label.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+};
+
+export const oauthIdentityLabelFromHealth = (input: {
+  readonly result: HealthCheckResult;
+  readonly typedLabel: string;
+  readonly storedIdentityLabel?: string | null;
+}): string | null => {
+  const identity = input.result.identity?.trim();
+  if (input.result.status !== "healthy" || !identity) return null;
+  if (input.typedLabel.trim().length > 0) return null;
+  // Fill only an unset label: an untyped connect stores none unless the grant
+  // carried OIDC claims, and anything already stored (typed, curated, or
+  // claims-derived) wins over a probed identity.
+  return (input.storedIdentityLabel ?? "").trim().length === 0 ? identity : null;
+};
+
 // ---------------------------------------------------------------------------
-// Transparent DCR (RFC 7591) connect orchestration.
+// Transparent CIMD connect orchestration.
 //
-// For DCR-capable methods (MCP OAuth) the user clicks one "Connect" button and
-// we do everything: probe the integration's discovery URL → register a client
-// against the advertised registration endpoint → start
-// the OAuth flow with the minted client. No app picker, no pasted client id.
+// Client ID Metadata Document support is not Dynamic Client Registration:
+// there is no POST to a registration endpoint and no provider-side app to pick.
+// The OAuth client identity is this host's public metadata-document URL, stored
+// locally as a public PKCE client (`clientSecret: ""`) so the existing
+// `oauth.start` flow can run unchanged.
+// ---------------------------------------------------------------------------
+
+type CimdExistingClient = Pick<
+  OAuthClientSummary,
+  "owner" | "slug" | "grant" | "authorizationUrl" | "tokenUrl" | "resource" | "clientId"
+>;
+
+type CimdCreateClientArgs = {
+  readonly owner: Owner;
+  readonly slug: OAuthClientSlug;
+  readonly authorizationUrl: string;
+  readonly tokenUrl: string;
+  readonly resource?: string | null;
+  readonly grant: "authorization_code";
+  readonly clientId: string;
+  readonly clientSecret: "";
+};
+
+type RunCimdConnectDeps = {
+  readonly createClient: (args: CimdCreateClientArgs) => Promise<OAuthClientSlug | null>;
+  readonly start: (args: CimdStartArgs) => void;
+  /** Claim the sign-in window before any await. See `useOAuthPopupFlow.reserve`. */
+  readonly reserve: () => OAuthPopupReservation;
+  /** Close a claimed window this flow turned out not to need. */
+  readonly release: () => void;
+};
+
+type CimdStartArgs = {
+  readonly client: OAuthClientSlug;
+  readonly owner: Owner;
+  readonly reservation: OAuthPopupReservation;
+};
+
+type RunCimdConnectInput = {
+  readonly owner: Owner;
+  readonly integrationName: string;
+  readonly authorizationUrl: string;
+  readonly tokenUrl: string;
+  readonly resource?: string | null;
+  readonly clientIdMetadataDocumentUrl: string;
+  readonly existingClients: readonly CimdExistingClient[];
+};
+
+type CimdOutcome =
+  | { readonly kind: "started"; readonly client: OAuthClientSlug; readonly reused: boolean }
+  | { readonly kind: "popup-blocked" }
+  | { readonly kind: "failed"; readonly reason: "missing-endpoints" | "create-failed" };
+
+type ResolveCimdClientDeps = Pick<RunCimdConnectDeps, "createClient">;
+type ResolveCimdClientInput = RunCimdConnectInput;
+type ResolveCimdClientOutcome =
+  | { readonly kind: "ready"; readonly client: OAuthClientSlug; readonly reused: boolean }
+  | { readonly kind: "failed"; readonly reason: "missing-endpoints" | "create-failed" };
+
+async function resolveCimdClient(
+  deps: ResolveCimdClientDeps,
+  input: ResolveCimdClientInput,
+): Promise<ResolveCimdClientOutcome> {
+  if (input.authorizationUrl.trim().length === 0 || input.tokenUrl.trim().length === 0) {
+    return { kind: "failed", reason: "missing-endpoints" };
+  }
+
+  const resource = input.resource ?? null;
+  const existing = input.existingClients.find(
+    (client) =>
+      client.owner === input.owner &&
+      client.grant === "authorization_code" &&
+      client.authorizationUrl === input.authorizationUrl &&
+      client.tokenUrl === input.tokenUrl &&
+      (client.resource ?? null) === resource &&
+      client.clientId === input.clientIdMetadataDocumentUrl,
+  );
+
+  if (existing) return { kind: "ready", client: existing.slug, reused: true };
+
+  const slug = uniqueClientSlug(
+    `${input.integrationName} CIMD`,
+    input.existingClients.map((client) => String(client.slug)),
+  );
+  const created = await deps.createClient({
+    owner: input.owner,
+    slug,
+    authorizationUrl: input.authorizationUrl,
+    tokenUrl: input.tokenUrl,
+    resource,
+    grant: "authorization_code",
+    clientId: input.clientIdMetadataDocumentUrl,
+    clientSecret: "",
+  });
+  if (created === null) return { kind: "failed", reason: "create-failed" };
+  return { kind: "ready", client: created, reused: false };
+}
+
+export async function runCimdConnect(
+  deps: RunCimdConnectDeps,
+  input: RunCimdConnectInput,
+): Promise<CimdOutcome> {
+  if (input.authorizationUrl.trim().length === 0 || input.tokenUrl.trim().length === 0) {
+    return { kind: "failed", reason: "missing-endpoints" };
+  }
+
+  // Claim the window while the click still counts. Minting the client is a
+  // round trip, and the browser stops honouring `window.open` once the
+  // activation from the click expires.
+  const reservation = deps.reserve();
+  if (reservation.kind === "blocked") return { kind: "popup-blocked" };
+
+  const resolved = await resolveCimdClient(deps, input);
+  if (resolved.kind === "failed") {
+    deps.release();
+    return resolved;
+  }
+  deps.start({ client: resolved.client, owner: input.owner, reservation });
+  return { kind: "started", client: resolved.client, reused: resolved.reused };
+}
+
+// ---------------------------------------------------------------------------
+// Automatic discovered OAuth connect orchestration.
+//
+// MCP OAuth is discovered at connect time. Prefer Client ID Metadata Documents
+// when the authorization server advertises them; otherwise use Dynamic Client
+// Registration when available. Both paths keep the popup reserved by the
+// original click and avoid a provider-specific app picker.
 //
 // This is extracted as a pure-ish orchestrator (injected `probe`/`register`/
 // `start`) so the SEQUENCE is unit-testable without React/atoms. The caller
@@ -417,19 +852,10 @@ export const connectionNameFrom = (
 // popup-start atoms.
 // ---------------------------------------------------------------------------
 
-/** Discovery result from the probe step (subset of the `probeOAuth` response). */
-type DcrProbeResult = {
-  readonly authorizationUrl: string;
-  readonly tokenUrl: string;
-  readonly resource?: string | null;
-  readonly scopesSupported?: readonly string[];
-  readonly registrationEndpoint?: string | null;
-  readonly tokenEndpointAuthMethodsSupported?: readonly string[];
-};
-
 type DcrRegisterArgs = {
   readonly owner: Owner;
   readonly slug: OAuthClientSlug;
+  readonly issuer?: string | null;
   readonly registrationEndpoint: string;
   readonly authorizationUrl: string;
   readonly tokenUrl: string;
@@ -444,83 +870,260 @@ type DcrRegisterArgs = {
 type DcrStartArgs = {
   readonly client: OAuthClientSlug;
   readonly owner: Owner;
+  readonly reservation: OAuthPopupReservation;
 };
 
-/** Outcome of the DCR orchestration. `"started"` means the OAuth flow handed
- *  off (the popup/inline start ran); `"fallback"` means we could not auto-set-up
- *  (probe failed, or no registration endpoint) and the caller should fall back
- *  to the bring-your-own-app picker. */
-type DcrOutcome =
-  | { readonly kind: "started" }
+/** Outcome of automatic discovered OAuth orchestration. `"started"` means the OAuth flow handed
+ *  off (the popup/inline start ran); `"popup-blocked"` means the browser refused
+ *  the sign-in window, which no app picker can fix, so the caller reports it
+ *  rather than falling back; `"fallback"` means we could not auto-set-up (a
+ *  failed probe, no registration endpoint, or a failed registration) and the
+ *  caller should fall back to the bring-your-own-app picker. A failed probe
+ *  carries no probe result; the other two reasons always carry the probe that
+ *  seeds the picker. */
+type AutomaticOAuthOutcome =
+  | { readonly kind: "started"; readonly flow: "cimd" | "dcr" }
+  | { readonly kind: "popup-blocked" }
+  /** The owning surface went away mid-flight (`isActive` turned false): the
+   *  sequence stopped before its next side effect and released the window.
+   *  Nothing to report — the modal that would show it is gone. */
+  | { readonly kind: "aborted" }
+  | { readonly kind: "fallback"; readonly reason: "probe-failed" }
   | {
       readonly kind: "fallback";
-      readonly reason: "probe-failed" | "no-registration-endpoint";
+      readonly reason:
+        | "no-registration-endpoint"
+        | "client-metadata-failed"
+        | "registration-failed";
+      readonly probe: OAuthProbeResult;
+      /** A specific, user-facing reason to surface instead of the generic
+       *  "register an app" copy (e.g. a server that rejects the DCR redirect
+       *  URI). Absent when the fallback carries no actionable detail. */
+      readonly message?: string;
     };
 
-type RunDcrConnectDeps = {
+type RunAutomaticOAuthConnectDeps = {
   /** Probe the discovery URL → resolved endpoints + (maybe) a registration
    *  endpoint. Resolves to null when the probe fails. */
-  readonly probe: (url: string) => Promise<DcrProbeResult | null>;
-  /** Register a DCR client → the minted client slug, or null on failure. */
-  readonly register: (args: DcrRegisterArgs) => Promise<OAuthClientSlug | null>;
+  readonly probe: (url: string) => Promise<OAuthProbeResult | null>;
+  /** Create or reuse the local public client used by a CIMD flow. */
+  readonly createCimdClient: ResolveCimdClientDeps["createClient"];
+  /** Register a DCR client → the minted client slug, `{ error }` with a
+   *  user-facing message when the server rejects registration, or null on an
+   *  unexplained failure. */
+  readonly register: (
+    args: DcrRegisterArgs,
+  ) => Promise<OAuthClientSlug | { readonly error: string } | null>;
   /** Start the OAuth flow with the minted client (popup / inline). */
   readonly start: (args: DcrStartArgs) => void;
+  /** Claim the sign-in window before any await. See `useOAuthPopupFlow.reserve`. */
+  readonly reserve: () => OAuthPopupReservation;
+  /** Close a claimed window this flow turned out not to need. */
+  readonly release: () => void;
+  /** Whether the surface that started this connect still exists. Checked
+   *  after every awaited round trip: closing the modal mid-flight must not
+   *  register a client or launch the popup afterwards. */
+  readonly isActive: () => boolean;
 };
 
-type RunDcrConnectInput = {
+type RunAutomaticOAuthConnectInput = {
   readonly discoveryUrl: string;
+  /** The integration's genuine protected-resource URL (the MCP discovery URL),
+   *  used as the RFC 8707 resource indicator when the server's PRM names no
+   *  `resource`. Distinct from `discoveryUrl`, which falls back to the token
+   *  endpoint for probing: the token endpoint is NOT a resource identifier, so
+   *  it must never become the indicator. Undefined for integrations with no
+   *  discovery URL (non-MCP DCR), collapsing the resource to null as before. */
+  readonly resourceFallback?: string;
   readonly owner: Owner;
-  readonly integrationName: string;
-  /** The owner's existing client slugs, so the minted slug stays unique. */
-  readonly existingSlugs: readonly string[];
   /** Scopes declared by the integration's method (override the probed ones). */
   readonly declaredScopes?: readonly string[];
   /** Browser-facing callback URL registered with DCR when available. */
   readonly redirectUri?: string;
   /** Integration that requested this DCR client. */
   readonly integration: IntegrationSlug;
+  /** Executor's public client metadata document and the local clients it may
+   *  reuse when the probe advertises CIMD. */
+  readonly cimd: Pick<
+    RunCimdConnectInput,
+    "integrationName" | "clientIdMetadataDocumentUrl" | "existingClients"
+  >;
+  /** A reconnect carries the STORED client's RFC 8707 resource — including an
+   *  EXPLICIT null for a client registered WITHOUT a resource indicator
+   *  (#1822: some servers reject any `resource` parameter). The flow
+   *  RECONCILES it with the probe: an explicit null always wins (the
+   *  deliberate absence is preserved), a probed resource beats a stored one
+   *  (the server migrated), and the stored one stands when the probe
+   *  advertises none. Undefined (a fresh connect, or the stored row is gone)
+   *  keeps the probed behavior. */
+  readonly storedResource?: string | null;
 };
 
-/**
- * Run the transparent DCR connect sequence: probe → register → start.
- *
- * - Probe failure → `{ kind: "fallback", reason: "probe-failed" }` (caller shows BYO).
- * - No registration endpoint → `{ kind: "fallback", reason: "no-registration-endpoint" }`.
- * - Register failure → throws via the injected `register` rejecting; the caller
- *   treats a thrown/rejected register as fallback (kept out of the happy path).
- * - Success → registers, calls `start`, returns `{ kind: "started" }`.
- */
-export async function runDcrConnect(
-  deps: RunDcrConnectDeps,
-  input: RunDcrConnectInput,
-): Promise<DcrOutcome> {
-  const probe = await deps.probe(input.discoveryUrl);
-  if (probe === null) return { kind: "fallback", reason: "probe-failed" };
-  const registrationEndpoint = probe.registrationEndpoint;
-  if (!registrationEndpoint) return { kind: "fallback", reason: "no-registration-endpoint" };
+/** RFC 7591 `client_name` sent for every dynamic registration. Deliberately
+ *  the bare product name, never "Executor for <integration>": some servers
+ *  (e.g. Mercury) vet the name and reject any value containing their own
+ *  brand with `invalid_client_metadata`, killing the automatic connect. The
+ *  name is cosmetic (it only labels the provider's consent screen and app
+ *  list, where the provider is already evident), so the suffix bought
+ *  nothing worth that failure class. */
+const DCR_CLIENT_NAME = "Executor";
 
-  const slug = uniqueClientSlug(input.integrationName, input.existingSlugs);
-  const scopes =
-    input.declaredScopes && input.declaredScopes.length > 0
-      ? input.declaredScopes
-      : (probe.scopesSupported ?? []);
+/**
+ * Run automatic discovered OAuth: reserve → probe → CIMD or DCR → start.
+ *
+ * - Popup refused → `{ kind: "popup-blocked" }` before any network call.
+ * - Probe failure → `{ kind: "fallback", reason: "probe-failed" }` (caller shows BYO).
+ * - CIMD advertised → create/reuse the public metadata client, then start.
+ * - Otherwise no DCR endpoint → `{ kind: "fallback", reason: "no-registration-endpoint", probe }`.
+ * - Register rejected with a message → `{ kind: "fallback", reason: "registration-failed", probe, message }`
+ *   so the caller can show why (e.g. a redirect-URI rejection) over the generic copy.
+ * - Register failed without detail (null) → `{ kind: "fallback", reason: "registration-failed", probe }`.
+ * - Surface gone after any await (`isActive` false) → `{ kind: "aborted" }`,
+ *   window released, popup never launched. Checked BEFORE inspecting that
+ *   await's result, so aborted wins even when the round trip failed — a
+ *   failure outcome would have the caller write fallback state for a modal
+ *   that no longer exists.
+ * - Success → calls `start` and reports which automatic flow was used.
+ */
+export async function runAutomaticOAuthConnect(
+  deps: RunAutomaticOAuthConnectDeps,
+  input: RunAutomaticOAuthConnectInput,
+): Promise<AutomaticOAuthOutcome> {
+  // Claim the sign-in window FIRST, on the click that got us here. Probe and
+  // register are two network round trips; the browser's user activation expires
+  // well before they finish, so a window opened after them is refused and the
+  // connect dies with nothing on screen.
+  const reservation = deps.reserve();
+  if (reservation.kind === "blocked") return { kind: "popup-blocked" };
+
+  const probe = await deps.probe(input.discoveryUrl);
+  // The modal may have closed while the probe was in flight. Stop BEFORE the
+  // next side effect (registration persists a client; start launches the
+  // popup) and give the claimed window back.
+  if (!deps.isActive()) {
+    deps.release();
+    return { kind: "aborted" };
+  }
+  if (probe === null) {
+    deps.release();
+    return { kind: "fallback", reason: "probe-failed" };
+  }
+  // The flow's RFC 8707 resource indicator. A reconnect RECONCILES the stored
+  // value with the probe rather than pinning it: a stored EXPLICIT null always
+  // wins (#1822 — the deliberate absence some servers require), a probed
+  // resource beats a stored one (the server migrated its protected resource,
+  // and the probe is the fresh truth), and a stored resource stands when the
+  // probe advertises none — including over the discovery-URL fallback, which
+  // is our own guess. A fresh connect keeps the probed value with the
+  // discovery-URL fallback.
+  const resource =
+    input.storedResource !== undefined
+      ? input.storedResource === null
+        ? null
+        : (probe.resource ?? input.storedResource)
+      : (probe.resource ?? input.resourceFallback ?? null);
+  if (probe.clientIdMetadataDocumentSupported === true) {
+    const resolved = await resolveCimdClient(
+      { createClient: deps.createCimdClient },
+      {
+        owner: input.owner,
+        integrationName: input.cimd.integrationName,
+        authorizationUrl: probe.authorizationUrl,
+        tokenUrl: probe.tokenUrl,
+        resource,
+        clientIdMetadataDocumentUrl: input.cimd.clientIdMetadataDocumentUrl,
+        existingClients: input.cimd.existingClients,
+      },
+    );
+    // Aborted wins over failure: a "fallback" outcome makes the caller write
+    // recovery state, and the modal that would render it is gone.
+    if (!deps.isActive()) {
+      deps.release();
+      return { kind: "aborted" };
+    }
+    if (resolved.kind === "failed") {
+      deps.release();
+      return { kind: "fallback", reason: "client-metadata-failed", probe };
+    }
+    deps.start({ client: resolved.client, owner: input.owner, reservation });
+    return { kind: "started", flow: "cimd" };
+  }
+  const registrationEndpoint = probe.registrationEndpoint;
+  if (!registrationEndpoint) {
+    deps.release();
+    return { kind: "fallback", reason: "no-registration-endpoint", probe };
+  }
+
+  const slug = optimisticDcrClientSlug(probe.issuer ?? registrationEndpoint);
+  const scopes = registrationScopes(input.declaredScopes ?? [], probe.scopesSupported ?? []);
   const minted = await deps.register({
     owner: input.owner,
     slug,
+    issuer: probe.issuer ?? null,
     registrationEndpoint,
     authorizationUrl: probe.authorizationUrl,
     tokenUrl: probe.tokenUrl,
-    resource: probe.resource ?? null,
+    resource,
     scopes,
     tokenEndpointAuthMethodsSupported: probe.tokenEndpointAuthMethodsSupported,
-    clientName: input.integrationName,
+    clientName: DCR_CLIENT_NAME,
     redirectUri: input.redirectUri,
     originIntegration: input.integration,
   });
-  if (minted === null) return { kind: "fallback", reason: "probe-failed" };
-  deps.start({ client: minted, owner: input.owner });
-  return { kind: "started" };
+  // A close that raced the registration itself cannot unmint the client (there
+  // is no server-side cancel) — the row is inert, reusable DCR plumbing — but
+  // nothing may land on the closed surface afterwards: not the sign-in popup,
+  // and not a failure fallback either, so aborted wins over the mint result.
+  if (!deps.isActive()) {
+    deps.release();
+    return { kind: "aborted" };
+  }
+  if (minted === null) {
+    deps.release();
+    return { kind: "fallback", reason: "registration-failed", probe };
+  }
+  // OAuthClientSlug is a branded string; an object return carries the failure
+  // message (e.g. the server rejected the redirect URI) for the BYO fallback.
+  if (typeof minted === "object") {
+    deps.release();
+    return { kind: "fallback", reason: "registration-failed", probe, message: minted.error };
+  }
+  deps.start({ client: minted, owner: input.owner, reservation });
+  return { kind: "started", flow: "dcr" };
 }
+
+/**
+ * Can this method go through {@link runAutomaticOAuthConnect} at all?
+ *
+ * True when the integration advertises dynamic registration (MCP oauth2) OR
+ * carries a discovery URL we can probe at connect time — the probe decides
+ * between CIMD and DCR from there. This is a METHOD capability only: a
+ * reconnect routes by the STORED client binding instead (`reconnectRoute`),
+ * so a static/BYO or first-party binding is never silently rebound, and an
+ * auto-minted DCR binding re-registers even when the method declares no
+ * capability (the probe falls back to the token URL).
+ */
+export const hasDcr = (method: AuthMethod | undefined | null): boolean =>
+  method?.kind === "oauth" &&
+  (method.oauth?.supportsDynamicRegistration === true || method.oauth?.discoveryUrl != null);
+
+/** What a caller of the modal's `startAutomaticOAuthConnect` decides for itself. */
+type AutomaticOAuthConnectRequest = {
+  readonly method: AuthMethod;
+  readonly owner: Owner;
+  readonly connectionName: ConnectionName;
+  /** Stored on the connection; undefined leaves it untouched. */
+  readonly identityLabel: string | undefined;
+  /** What the user typed, used to auto-name a NEW connection after connect. */
+  readonly typedLabel: string;
+  /** A reconnect re-authorizes a connection that already exists; a connect
+   *  creates one. The only behavioral difference between the two paths. */
+  readonly mode: "connect" | "reconnect";
+  /** Reconnect only: the stored client's RFC 8707 resource, an EXPLICIT null
+   *  when it was registered WITHOUT one. See
+   *  `RunAutomaticOAuthConnectInput.storedResource`. */
+  readonly storedResource?: string | null;
+};
 
 // ---------------------------------------------------------------------------
 // One row in the OAuth app picker: a radio-select Label plus an actions menu
@@ -550,11 +1153,18 @@ function OAuthAppRadioRow(props: {
         <span className="min-w-0 flex-1">
           <span className="block text-sm font-medium">{clientDisplayName(String(app.slug))}</span>
           <span className="block truncate text-xs text-muted-foreground">
-            {clientHost(app.tokenUrl)} ·{" "}
-            {app.grant === "client_credentials" ? "app-to-app" : "you'll sign in"}
+            {app.origin.kind === "first_party"
+              ? "No setup needed · you'll sign in"
+              : `${clientHost(app.tokenUrl)} · ${
+                  app.grant === "client_credentials" ? "app-to-app" : "you'll sign in"
+                }`}
           </span>
         </span>
-        {showOwnerLabel ? <Badge variant="outline">{ownerLabel(app.owner)}</Badge> : null}
+        {app.origin.kind === "first_party" ? (
+          <Badge variant="outline">Built-in</Badge>
+        ) : showOwnerLabel ? (
+          <Badge variant="outline">{ownerLabel(app.owner)}</Badge>
+        ) : null}
       </Label>
       {onManage ? (
         <DropdownMenu>
@@ -588,7 +1198,7 @@ function OAuthAppRadioRow(props: {
   );
 }
 
-export function AddAccountModal(props: {
+interface AddAccountModalProps {
   readonly integration: IntegrationSlug;
   readonly integrationName: string;
   readonly methods: readonly AuthMethod[];
@@ -601,7 +1211,212 @@ export function AddAccountModal(props: {
    *  plugin whose auth is fixed (MCP) omits this, hiding the row. */
   readonly createCustomMethod?: CreateCustomMethod;
   readonly removeCustomMethod?: (method: AuthMethod) => Promise<boolean>;
+}
+
+/** The add-connection modal is self-contained: every transient bit of state
+ *  (form fields, the in-flight OAuth popup flow) lives in `AddAccountModalView`,
+ *  so closing the modal genuinely unmounts that view and React destroys all of
+ *  it, never hand-reset. Unmounting also runs `useOAuthPopupFlow`'s cleanup,
+ *  which cancels a dangling server OAuth session. That is why abandoning an
+ *  OAuth popup can't wedge a later open: the stuck flow died with its instance.
+ *  The parent owns only open/route intent (deep links, the reconnect handoff). */
+export function AddAccountModal(props: AddAccountModalProps) {
+  return props.open ? <AddAccountModalView {...props} /> : null;
+}
+
+// ---------------------------------------------------------------------------
+// Key-check verdict: ONE line beside the Validate button carrying everything
+// (status dot, label, auto-picked identity, and the "change" escape hatch). It
+// shares the button's row (no reserved block, no reveal shift), and the
+// in-flight state lives only on the button's spinner.
+// ---------------------------------------------------------------------------
+/** One verdict line: status dot, label, `· identity` when healthy, `: detail`
+ *  when not. Shared by the step-2 recap and the request panel's response
+ *  status so the verdict reads identically everywhere. */
+function HealthStatusLine(props: {
+  readonly result: HealthCheckResult;
+  /** Mono + http status for the request panel; sans for the recap line. */
+  readonly variant?: "line" | "response";
 }) {
+  const { status, identity, detail, httpStatus } = props.result;
+  const healthy = status === "healthy";
+  // Misconfigured is amber everywhere (see health-display.ts): the credential
+  // being validated is fine, so the verdict must not read as a key failure.
+  const tone = healthy
+    ? "text-muted-foreground"
+    : status === "misconfigured"
+      ? "text-amber-600 dark:text-amber-500"
+      : "text-destructive";
+  const font = props.variant === "response" ? "font-mono" : "";
+  return (
+    <div className={`flex min-w-0 items-center gap-2 text-xs ${tone} ${font}`}>
+      <span
+        aria-hidden
+        className={`size-2 shrink-0 rounded-full ${HEALTH_INDICATOR_COLOR[status].dot}`}
+      />
+      {props.variant === "response" && httpStatus !== undefined ? (
+        <span className="shrink-0">{httpStatus}</span>
+      ) : null}
+      <span className="min-w-0 truncate">
+        <span className="font-medium">{HEALTH_STATUS_LABEL[status]}</span>
+        {healthy && identity ? (
+          <>
+            {" · "}
+            <span className="text-foreground">{identity}</span>
+          </>
+        ) : null}
+        {!healthy && detail ? <span className="opacity-80">: {detail}</span> : null}
+      </span>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The key check as a request/response panel: the system's code-window
+// pattern, because that is literally what this is: one hairline-framed panel
+// whose titlebar is the request line (method chip + operation + Check) and
+// whose body is the response the key actually got. The operation arrives
+// pre-seeded with the best read-only candidate and is editable in place, so
+// the user always SEES what will run without filling in a form. The response
+// renders read-only, identity fields first; the identity pick happens on
+// step 2 as the display name.
+// ---------------------------------------------------------------------------
+function RequestCheckPanel(props: {
+  readonly candidates: readonly HealthCheckCandidate[];
+  readonly selected: HealthCheckCandidate | null;
+  /** The operation in the request line (pre-seeded or user-picked). */
+  readonly operation: string;
+  readonly onOperationChange: (operation: string) => void;
+  /** Static request line for an already-configured check (no combobox). */
+  readonly configuredOperation: string | null;
+  readonly args: Record<string, string>;
+  readonly onArgChange: (name: string, value: string) => void;
+  readonly ready: boolean;
+  readonly validating: boolean;
+  readonly result: HealthCheckResult | null;
+  readonly onCheck: () => void;
+}) {
+  const { candidates, selected, operation, configuredOperation, result } = props;
+  const operationOptions = useMemo<FreeformComboboxOption[]>(
+    () =>
+      candidates
+        .filter((c) => !c.destructive)
+        .map((c) => ({
+          value: c.operation,
+          label: c.operation,
+          description: c.summary,
+        })),
+    [candidates],
+  );
+  const requiredParams = (selected?.parameters ?? []).filter((p) => p.required);
+  const healthy = result?.status === "healthy";
+  // Identity-looking fields first, then response order; capped so a chatty
+  // response can't blow the modal up (the hidden tail adds nothing, since the
+  // interesting fields rank first).
+  const { sample, hiddenCount } = useMemo(() => {
+    const full = result?.status === "healthy" ? (result.responseSample ?? []) : [];
+    const capped = rankResponseSample(full).slice(0, 8);
+    return { sample: capped, hiddenCount: full.length - capped.length };
+  }, [result]);
+  const method = configuredOperation ? "GET" : (selected?.method ?? "get").toUpperCase();
+
+  return (
+    <div className="min-w-0 overflow-hidden rounded-lg border border-border">
+      {/* Request line: METHOD operation … Check. The operation is a frameless
+      combobox so the whole line reads as one request, not a form row. */}
+      <div className="flex h-10 min-w-0 items-center bg-muted/40 pr-1.5">
+        <span className="shrink-0 select-none pl-3 pr-2.5 font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+          {method}
+        </span>
+        {configuredOperation ? (
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">
+            {configuredOperation}
+          </span>
+        ) : (
+          <FreeformCombobox
+            id="hc-pick-operation"
+            value={operation}
+            onValueChange={props.onOperationChange}
+            options={operationOptions}
+            placeholder="pick a call"
+            emptyLabel="No matching operations"
+            disabled={props.validating}
+            className="h-10 min-w-0 flex-1 rounded-none border-0 bg-transparent shadow-none focus-within:border-0 has-[[data-slot=input-group-control]:focus-visible]:ring-0 dark:bg-transparent"
+            inputClassName="h-10 px-0 font-mono text-xs"
+          />
+        )}
+        <Button
+          type="button"
+          variant="secondary"
+          size="xs"
+          loading={props.validating}
+          disabled={!props.ready}
+          onClick={props.onCheck}
+          className="ml-2 shrink-0"
+        >
+          Check
+        </Button>
+      </div>
+
+      {/* Required args, only when the chosen call needs them. */}
+      {!configuredOperation && requiredParams.length > 0 ? (
+        <div className="space-y-2 border-t border-border px-3 py-2.5">
+          {requiredParams.map((param) => (
+            <div key={param.name} className="flex min-w-0 items-center gap-2.5">
+              <Label
+                htmlFor={`hc-pick-arg-${param.name}`}
+                className="w-32 shrink-0 truncate font-mono text-xs font-normal text-muted-foreground"
+              >
+                {param.name}
+              </Label>
+              <Input
+                id={`hc-pick-arg-${param.name}`}
+                value={props.args[param.name] ?? ""}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                  props.onArgChange(param.name, e.target.value)
+                }
+                placeholder={param.description ?? "required"}
+                disabled={props.validating}
+                className="h-7 font-mono text-xs"
+              />
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {/* Response: status line, then a read-only view of what came back. The
+      identity pick happens on step 2 (the display name), not here. */}
+      {result && !props.validating ? (
+        <div className="border-t border-border">
+          <div className="px-3 py-2">
+            <HealthStatusLine result={result} variant="response" />
+          </div>
+          {healthy && sample.length > 0 ? (
+            // No inner scroller: nested scroll areas trap the wheel mid-modal.
+            // The modal is the one scroll context; the row cap bounds height.
+            <div className="border-t border-border px-3 py-1.5">
+              {sample.map((field) => (
+                <div
+                  key={field.path}
+                  className="flex min-w-0 items-baseline gap-2.5 py-0.5 font-mono text-xs"
+                >
+                  <span className="w-40 shrink-0 truncate text-muted-foreground">{field.path}</span>
+                  <span className="min-w-0 flex-1 truncate text-foreground">{field.value}</span>
+                </div>
+              ))}
+              {hiddenCount > 0 ? (
+                <div className="py-0.5 font-mono text-[11px] text-muted-foreground">
+                  +{hiddenCount} more
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+function AddAccountModalView(props: AddAccountModalProps) {
   const {
     integration,
     integrationName,
@@ -609,16 +1424,25 @@ export function AddAccountModal(props: {
     open,
     onOpenChange,
     initialState,
-    createCustomMethod,
-    removeCustomMethod,
+    createCustomMethod: requestedCreateCustomMethod,
+    removeCustomMethod: requestedRemoveCustomMethod,
   } = props;
   const organizationId = useOrganizationId();
   const ownerDisplay = useOwnerDisplay();
-  const ownerOptions = useMemo(
-    () => connectionOwnerOptionsForHost(organizationId),
-    [organizationId],
-  );
+  const canCreateWorkspaceConnections = useCanCreateWorkspaceConnections();
+  const ownerOptions = useMemo(() => {
+    return connectionOwnerOptionsForAccess(organizationId, canCreateWorkspaceConnections);
+  }, [canCreateWorkspaceConnections, organizationId]);
   const defaultOwner = defaultConnectionOwnerForHost(organizationId);
+  // Custom methods mutate the workspace-wide integration catalog, so they stay
+  // admin-only even though members can add Personal connections using methods
+  // that an admin has already configured.
+  const createCustomMethod = canCreateWorkspaceConnections
+    ? requestedCreateCustomMethod
+    : undefined;
+  const removeCustomMethod = canCreateWorkspaceConnections
+    ? requestedRemoveCustomMethod
+    : undefined;
 
   // The selectable methods: the declared ones plus any custom method created in
   // this session (so a just-created method shows + can be selected before the
@@ -636,7 +1460,9 @@ export function AddAccountModal(props: {
   );
   const [addingMethod, setAddingMethod] = useState(false);
 
-  const [methodId, setMethodId] = useState<string>(methods[0]?.id ?? "");
+  // An untouched form follows client availability. User interaction or a
+  // handoff pins a method so a late clients response cannot replace their form.
+  const [selectedMethodId, setMethodId] = useState<string | null>(null);
   // One value per distinct credential input (`variable → pasted value`). A
   // single-secret method has just `{ token }`; a method with two distinct inputs
   // (e.g. Datadog's two keys) collects one value per variable.
@@ -644,6 +1470,27 @@ export function AddAccountModal(props: {
   const [credentialOrigin, setCredentialOrigin] = useState<CredentialOrigin>("paste");
   const [onePasswordItemId, setOnePasswordItemId] = useState("");
   const [label, setLabel] = useState("");
+  // Key check, probe-first: we auto-pick the top-ranked read-only zero-arg
+  // operation and the user just clicks "Check the key works": no form to fill
+  // before anything has been seen. The probe's REAL response then doubles as
+  // the identity picker (click the field that names the account), so identity
+  // is chosen from data, never guessed from a schema. `hcOperation`/`hcArgs`
+  // only carry a manual override ("change" escape hatch). All of this lives in
+  // the view, so closing the modal unmounts and resets it.
+  const [validating, setValidating] = useState(false);
+  const [validationResult, setValidationResult] = useState<HealthCheckResult | null>(null);
+  const [hcOperation, setHcOperation] = useState("");
+  const [hcArgs, setHcArgs] = useState<Record<string, string>>({});
+  // Credential methods run as a TWO-STEP wizard in the same modal: step 1 is
+  // the key + proving it works (the request/response panel sits right below
+  // the key, which stays visible and editable the whole time); step 2 is
+  // naming the connection and picking where it lives. No submodal.
+  const [wizardStep, setWizardStep] = useState<"validate" | "place">("validate");
+  // The spec a healthy candidate probe saved (the step-2 name pick upgrades it).
+  const [savedInlineSpec, setSavedInlineSpec] = useState<HealthCheckSpec | null>(null);
+  // Whether the display name was auto-filled from a probed identity (so a later
+  // probe may overwrite it, but a hand-typed name is never clobbered).
+  const nameAutofilled = useRef(false);
   // Explicit create-time choice (no ambient owner). Cloud defaults to Personal;
   // local/desktop hide the picker and save to the one local workspace.
   const [owner, setOwner] = useState<Owner>(defaultOwner);
@@ -651,13 +1498,23 @@ export function AddAccountModal(props: {
   const [pickedApp, setPickedApp] = useState<string | null>(null);
   const [registeringOAuthClient, setRegisteringOAuthClient] = useState(false);
   const [ccBusy, setCcBusy] = useState(false);
-  // Transparent DCR: busy while probing/registering/starting; `dcrFailed` flips
-  // the modal to the bring-your-own-app picker if auto setup is unavailable.
+  const [cimdBusy, setCimdBusy] = useState(false);
+  // Automatic discovery: busy while probing/setting up/starting; `dcrFailed`
+  // retains its historical name and flips to the bring-your-own-app recovery.
   const [dcrBusy, setDcrBusy] = useState(false);
   const [dcrFailed, setDcrFailed] = useState(false);
+  const [oauthFallbackProbe, setOAuthFallbackProbe] = useState<OAuthProbeResult | null>(null);
+  // When transparent DCR is rejected with an actionable reason (e.g. the server
+  // refuses our redirect URI), surface it as an inline error card on the
+  // bring-your-own-app recovery view instead of a transient toast.
+  const [dcrFallbackMessage, setDcrFallbackMessage] = useState<string | null>(null);
   // FIX 3 escape hatch: when no registered app matched the integration's
   // endpoints, the unmatched apps are collapsed behind an opt-in expander.
   const [showOtherApps, setShowOtherApps] = useState(false);
+  // Auto-registered (DCR) clients are plumbing, not pickable apps: they live in a
+  // collapsed management section at the bottom of the OAuth tab, revealed on
+  // demand so they can be inspected and deleted without cluttering the picker.
+  const [showAutoRegistered, setShowAutoRegistered] = useState(false);
   // Inline OAuth app management — edit re-opens the registration form for an
   // existing app (upsert by owner+slug); remove confirms before deleting. Both
   // hold the FULL app summary (with endpoints + resource) so the edit prefill
@@ -669,11 +1526,36 @@ export function AddAccountModal(props: {
     mode: "promiseExit",
   });
   const doStartOAuth = useAtomSet(startOAuth, { mode: "promiseExit" });
+  const doCreateOAuthClient = useAtomSet(createOAuthClientOptimistic, { mode: "promiseExit" });
   const doProbe = useAtomSet(probeOAuth, { mode: "promiseExit" });
   const doRegisterDynamic = useAtomSet(registerDynamicOAuthClient, {
     mode: "promiseExit",
   });
-  const doRemoveOAuthClient = useAtomSet(removeOAuthClientOptimistic, { mode: "promise" });
+  const doRemoveOAuthClient = useAtomSet(removeOAuthClientOptimistic, { mode: "promiseExit" });
+  const doValidate = useAtomSet(validateConnection, { mode: "promiseExit" });
+  const doCheckConnectionHealth = useAtomSet(checkConnectionHealth, { mode: "promiseExit" });
+  const doUpdateConnection = useAtomSet(updateConnection, { mode: "promiseExit" });
+  const doSetHealthCheck = useAtomSet(setIntegrationHealthCheck, { mode: "promiseExit" });
+
+  // The integration's declared health check + its candidate operations. When a
+  // check is configured we probe against it; when not, the user picks one of the
+  // candidates inline to test the key (and we save it).
+  // The integration's display URL is how the registry's credential guidance is
+  // located — it names the provider this key belongs to.
+  const integrationRecord = useAtomValue(integrationAtom(integration));
+  const integrationDisplayUrl = AsyncResult.isSuccess(integrationRecord)
+    ? integrationRecord.value?.displayUrl
+    : undefined;
+  const healthCheckResult = useAtomValue(integrationHealthCheckAtom(integration));
+  const configuredHealthCheck = AsyncResult.isSuccess(healthCheckResult)
+    ? healthCheckResult.value
+    : null;
+  const hasHealthCheck = configuredHealthCheck !== null;
+  const candidatesResult = useAtomValue(integrationHealthCheckCandidatesAtom(integration));
+  const healthCheckCandidates = useMemo(
+    () => (AsyncResult.isSuccess(candidatesResult) ? candidatesResult.value : []),
+    [candidatesResult],
+  );
 
   // Full registered-app summaries (carry endpoints + resource the picker's
   // lightweight options omit) and the connection→app usage map that powers the
@@ -685,9 +1567,50 @@ export function AddAccountModal(props: {
     () => (AsyncResult.isSuccess(allClientsResult) ? allClientsResult.value : []),
     [allClientsResult],
   );
+  const defaultMethodId = useMemo(
+    () =>
+      preferredMethodId(
+        allMethods,
+        clientSummaries.flatMap((client) =>
+          client.grant === "authorization_code" || client.grant === "client_credentials"
+            ? [{ ...client, grant: client.grant }]
+            : [],
+        ),
+        integration,
+      ),
+    [allMethods, clientSummaries, integration],
+  );
+  const methodId =
+    selectedMethodId !== null && allMethods.some((method) => method.id === selectedMethodId)
+      ? selectedMethodId
+      : defaultMethodId;
   const usage = useMemo(
     () => buildUsageMap(AsyncResult.isSuccess(connectionsResult) ? connectionsResult.value : []),
     [connectionsResult],
+  );
+  // PREVIEW-ONLY uniquify against the loaded connections list: the callable
+  // name shown before an OAuth connect anticipates the server's suffixing
+  // (`personalGmail2`). The AUTHORITATIVE resolution happens in `oauth.start`
+  // against stored rows (`newConnection: true`); this view may be stale or
+  // policy-filtered and must never be the thing preventing an overwrite.
+  const takenConnectionNames = useMemo<ReadonlyMap<Owner, ReadonlySet<string>>>(() => {
+    const map = new Map<Owner, Set<string>>();
+    if (!AsyncResult.isSuccess(connectionsResult)) return map;
+    for (const connection of connectionsResult.value) {
+      if (String(connection.integration) !== String(integration)) continue;
+      const names = map.get(connection.owner) ?? new Set<string>();
+      names.add(String(connection.name));
+      map.set(connection.owner, names);
+    }
+    return map;
+  }, [connectionsResult, integration]);
+  const previewConnectionName = useCallback(
+    (typed: string, connectionOwner: Owner): ConnectionName =>
+      uniqueConnectionName(
+        connectionNameFrom(typed, connectionOwner, integrationName, organizationId),
+        takenConnectionNames.get(connectionOwner) ?? new Set<string>(),
+      ),
+    [takenConnectionNames, integrationName, organizationId],
   );
 
   const method = useMemo(
@@ -695,17 +1618,19 @@ export function AddAccountModal(props: {
     [allMethods, methodId],
   );
 
-  useEffect(() => {
-    if (allMethods.length === 0) {
-      if (methodId !== "") setMethodId("");
-      return;
-    }
-    if (allMethods.some((m: AuthMethod) => m.id === methodId)) return;
-    setMethodId(allMethods[0]!.id);
-  }, [allMethods, methodId]);
-
+  // Apply the handoff prefill ONCE per handoff key (tracked by ref). The
+  // effect's deps include `allMethods`, which gets a new identity whenever the
+  // integration refetches — and the wizard itself triggers a refetch mid-flow
+  // (Continue probes the key and saves the health check). Re-running the reset
+  // then would wipe the credential the user just pasted.
+  const handoffAppliedKey = useRef<string | null>(null);
   useEffect(() => {
     if (!initialState) return;
+    // Methods load in a second fetch after the modal opens; when the handoff
+    // preselects one, retry until they land so the match has something to hit.
+    if (initialState.template != null && allMethods.length === 0) return;
+    if (handoffAppliedKey.current === initialState.key) return;
+    handoffAppliedKey.current = initialState.key;
     const initialMethod = initialState.template
       ? allMethods.find(
           (m: AuthMethod) =>
@@ -719,20 +1644,10 @@ export function AddAccountModal(props: {
     setCredentialOrigin("paste");
     setOnePasswordItemId("");
     setPickedApp(null);
+    setOAuthFallbackProbe(null);
     setDcrFailed(false);
+    setDcrFallbackMessage(null);
   }, [initialState, allMethods, defaultOwner, ownerOptions]);
-
-  useEffect(() => {
-    if (allMethods.length === 0) return;
-    if (allMethods.some((m: AuthMethod) => m.id === methodId)) return;
-    const initialMethod = initialState?.template
-      ? allMethods.find(
-          (m: AuthMethod) =>
-            m.id === initialState.template || String(m.template) === initialState.template,
-        )
-      : undefined;
-    setMethodId(initialMethod?.id ?? allMethods[0]!.id);
-  }, [allMethods, initialState?.template, methodId]);
 
   // Non-secret prefill carried by an `oauth.clients.createHandoff` deep link.
   // The agent fills in the endpoints/grant/client id it discovered; the client
@@ -761,8 +1676,10 @@ export function AddAccountModal(props: {
   // user can cancel back out without it springing open again; retries on later
   // renders only while the methods list is still empty.
   const oauthHandoffOpenedKey = useRef<string | null>(null);
+  const oauthReconnectOpenedKey = useRef<string | null>(null);
   useEffect(() => {
     if (!initialState?.oauthClient) return;
+    if (initialState.oauthClient.action === "reconnect") return;
     if (oauthHandoffOpenedKey.current === initialState.key) return;
     const oauthMethod = allMethods.find((m: AuthMethod) => m.kind === "oauth");
     if (!oauthMethod) return;
@@ -773,6 +1690,55 @@ export function AddAccountModal(props: {
 
   const isOAuth = method?.kind === "oauth";
   const isNoAuth = method?.kind === "none";
+
+  // Key check (pasteable credentials only): offer it whenever the integration
+  // either has a configured check OR exposes candidate operations to test
+  // against. The request line arrives pre-seeded with the best read-only
+  // zero-argument candidate so the user SEES what will run and edits in place.
+  // Candidates arrive pre-sorted best-first (identity-aware, server-side);
+  // the seed is simply the best one that can run without arguments, falling
+  // back to the best non-destructive one.
+  const hcBestCandidate = useMemo(
+    () =>
+      healthCheckCandidates.find(
+        (candidate) => !candidate.destructive && candidate.requiredArgCount === 0,
+      ) ??
+      healthCheckCandidates.find((candidate) => !candidate.destructive) ??
+      null,
+    [healthCheckCandidates],
+  );
+  useEffect(() => {
+    if (hcBestCandidate && hcOperation.length === 0) {
+      setHcOperation(hcBestCandidate.operation);
+    }
+    // Seed once per candidate load; a user clearing the field mid-session is
+    // re-seeded only when candidates change, which is the useful behavior.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hcBestCandidate]);
+  const hcSelected = healthCheckCandidates.find((c) => c.operation === hcOperation) ?? null;
+  // Step 2's display name offers the response's identity-looking fields as
+  // options (email > login > name > id); picking one also stores it as the
+  // check's identityField so future probes label the connection live.
+  const nameOptions = useMemo<FreeformComboboxOption[]>(() => {
+    const sample =
+      validationResult?.status === "healthy" ? (validationResult.responseSample ?? []) : [];
+    return rankResponseSample(sample)
+      .filter((field) => identityPathTier(field.path) !== -1)
+      .map((field) => ({
+        value: field.value,
+        label: field.value,
+        description: field.path,
+      }));
+  }, [validationResult]);
+  const hcRequiredParams = (hcSelected?.parameters ?? []).filter((p) => p.required);
+  const hcMissingRequired = hcRequiredParams.some(
+    (p) => (hcArgs[p.name] ?? "").trim().length === 0,
+  );
+  const canCheckKey = !isOAuth && !isNoAuth && (hasHealthCheck || healthCheckCandidates.length > 0);
+  // Pick mode's probe is runnable once an operation is chosen and its required
+  // args are filled.
+  const hcCandidateReady = hcOperation.length > 0 && !hcMissingRequired;
+
   // The distinct credential inputs the selected method needs — one per variable
   // across its placements. A single-input method yields one field (`token`); a
   // multi-input method (e.g. Datadog) yields one per key. Two placements sharing
@@ -793,26 +1759,82 @@ export function AddAccountModal(props: {
     }));
   }, [method]);
   const singleInput = credentialInputs.length <= 1;
-  // DCR-capable: the integration advertises dynamic registration (MCP oauth2),
-  // OR carries a discovery URL we can probe at connect time. When DCR-capable
-  // and not yet fallen back, we skip the app picker entirely (Option A).
-  const isDcr =
-    isOAuth &&
-    (method?.oauth?.supportsDynamicRegistration === true || method?.oauth?.discoveryUrl != null);
+  // A stdio env method: every credential is injected as an environment variable
+  // (carrier "env"). These read as named secrets, not an HTTP placement, so we
+  // skip the `KEY=••••••` placement preview and label each field by its var.
+  const isEnvMethod =
+    method != null &&
+    method.placements.length > 0 &&
+    method.placements.every((p) => p.carrier === "env");
+  // CIMD-capable: the provider accepts a client_id that is a metadata-document
+  // URL, so we can create a public local client and skip provider app
+  // registration entirely.
+  const isCimd = isOAuth && method?.oauth?.supportsClientIdMetadataDocument === true;
+  const cimdActive = isCimd;
+  // Single-input header/query methods: the placement's lead + prefix (e.g.
+  // "Authorization: Bearer ") merges INTO the credential field as a non-editable
+  // affix, so the input reads as the header value being built and the separate
+  // preview line is dropped. Env and multi-input methods keep the plain field.
+  const singleCredentialAffix = useMemo<string | null>(() => {
+    if (!method || !singleInput || isEnvMethod) return null;
+    const placement = method.placements.find((p) => p.carrier !== "env");
+    if (!placement) return null;
+    const lead =
+      placement.carrier === "header"
+        ? `${placement.name || "Authorization"}: `
+        : `?${placement.name || "api_key"}=`;
+    return `${lead}${placement.prefix ?? ""}`;
+  }, [method, singleInput, isEnvMethod]);
+  // DCR-capable (see `hasDcr`). When DCR-capable and not yet fallen back, we
+  // skip the app picker entirely (Option A).
+  const isDcr = !cimdActive && hasDcr(method);
   const dcrActive = isDcr && !dcrFailed;
+  const automaticOAuthActive = cimdActive || dcrActive;
 
   // OAuth apps usable for this integration (user-owned first). Hooks run
   // unconditionally; in DCR mode the result is ignored until/unless we fall back.
   const {
     clients: oauthApps,
+    nearMatches: oauthNearApps,
     otherClients: oauthOtherApps,
     loading: oauthLoading,
     endpointMatched: oauthEndpointMatched,
     displayRegisterCTA: oauthDisplayRegisterCTA,
   } = useOAuthClientsForIntegration({
-    tokenUrl: method?.oauth?.tokenUrl,
-    authorizationUrl: method?.oauth?.authorizationUrl,
+    // MCP integrations declare no endpoints up front; once DCR has probed the
+    // server we match registered apps against the DISCOVERED endpoints. With no
+    // endpoints to match (a server-targeting MCP integration), require an
+    // explicit match so we surface the register CTA instead of auto-selecting an
+    // unrelated provider's app.
+    tokenUrl: method?.oauth?.tokenUrl ?? oauthFallbackProbe?.tokenUrl,
+    authorizationUrl: method?.oauth?.authorizationUrl ?? oauthFallbackProbe?.authorizationUrl,
+    scopes: method?.oauth?.scopes,
+    // MCP OAuth scopes are discovered by the server at connect time, where a
+    // first-party app's configured allow-list caps the provider's catalog.
+    discoversScopes: isDcr,
+    // Recorded intent: a manual app registered from THIS integration's dialog is
+    // a tier-1 match regardless of host.
+    integration,
+    requireEndpointMatch: isDcr,
   });
+  // Auto-registered (DCR) clients for THIS integration. Excluded from the picker
+  // above, but surfaced in a collapsed management section so they stay
+  // deletable. Reads the same optimistic list the picker does.
+  const dcrClients = useMemo(
+    () =>
+      selectDcrClientsForIntegration(clientSummaries as readonly OAuthClientOption[], {
+        integration,
+        tokenUrl: method?.oauth?.tokenUrl ?? oauthFallbackProbe?.tokenUrl,
+        authorizationUrl: method?.oauth?.authorizationUrl ?? oauthFallbackProbe?.authorizationUrl,
+      }),
+    [
+      clientSummaries,
+      integration,
+      method?.oauth?.tokenUrl,
+      method?.oauth?.authorizationUrl,
+      oauthFallbackProbe,
+    ],
+  );
   const oauthPopup = useOAuthPopupFlow({
     popupName: "add-account-oauth",
     detectPopupClosed: false,
@@ -829,10 +1851,22 @@ export function AddAccountModal(props: {
   // Editing reuses the registration form (createClient upserts by owner+slug),
   // so it occupies the same full-bleed sub-view as registering.
   const oauthEditing = isOAuth && editingClient !== null;
+  // Resolve the picked slug across every PICKABLE tier: exact matches, the
+  // subdued near-match tier, and the unrelated escape-hatch apps. All three are
+  // selectable (only the default auto-selection is restricted to tier 1), so the
+  // connect button must resolve a client from any of them. DCR clients are not
+  // in these lists, so they can never be chosen as the connect app.
   const chosenClient: OAuthClientOption | null =
-    oauthApps.find((c: OAuthClientOption) => String(c.slug) === selectedApp) ?? null;
+    [...oauthApps, ...oauthNearApps, ...oauthOtherApps].find(
+      (c: OAuthClientOption) => String(c.slug) === selectedApp,
+    ) ?? null;
+  const isBuiltInGoogleClient =
+    chosenClient?.origin.kind === "first_party" &&
+    String(chosenClient.slug) === "first-party:google";
   const oauthBusy = ccBusy || oauthPopup.busy;
+  const cimdConnecting = cimdBusy || oauthPopup.busy;
   const dcrConnecting = dcrBusy || oauthPopup.busy;
+  const automaticOAuthConnecting = cimdConnecting || dcrConnecting;
 
   // "Connection saved to" for a PICKED BYO OAuth app. Cloud: a Workspace (`org`)
   // app can mint Personal or Workspace connections; a Personal (`user`) app can
@@ -850,31 +1884,17 @@ export function AddAccountModal(props: {
     requestedOwner: owner,
     clientOwner: chosenClient?.owner ?? "user",
   });
-  const savedToOptions = isOAuth && !dcrActive ? oauthConnectionOptions : ownerOptions;
-  const savedToOwner = isOAuth && !dcrActive ? oauthConnectionOwner : owner;
+  const savedToOptions = isOAuth && !automaticOAuthActive ? oauthConnectionOptions : ownerOptions;
+  const savedToOwner = isOAuth && !automaticOAuthActive ? oauthConnectionOwner : owner;
   const showSavedToPicker = !oauthRegistering && savedToOptions.length > 1;
-  const callableName = connectionNameFrom(label, savedToOwner, integrationName, organizationId);
-
-  const reset = () => {
-    setMethodId(methods[0]?.id ?? "");
-    setValues({});
-    setCredentialOrigin("paste");
-    setOnePasswordItemId("");
-    setLabel("");
-    setOwner(defaultOwner);
-    setSubmitting(false);
-    setPickedApp(null);
-    setRegisteringOAuthClient(false);
-    setCcBusy(false);
-    setDcrBusy(false);
-    setDcrFailed(false);
-    setShowOtherApps(false);
-    setEditingClient(null);
-    setRemovingClient(null);
-    setCreatedMethods([]);
-    setRemovedMethodIds(new Set());
-    setAddingMethod(false);
-  };
+  // OAuth mints a NEW connection per connect, so its preview shows the
+  // uniquified name (`personalGmail2`); credential saves keep the plain
+  // derivation, because a save under a taken name is a conflict the server
+  // rejects rather than something the client silently renames around.
+  const callableName = isOAuth
+    ? previewConnectionName(label, savedToOwner)
+    : connectionNameFrom(label, savedToOwner, integrationName, organizationId);
+  const authStepLabel = isOAuth ? (cimdActive ? "OAuth setup" : "OAuth app") : "Credential";
 
   // Build the picker row's Edit/Remove menu for an app, but only once its full
   // summary has loaded (the picker option lacks endpoints/resource). Until then
@@ -882,6 +1902,11 @@ export function AddAccountModal(props: {
   const manageHandlersFor = (
     appOption: OAuthClientOption,
   ): { readonly onEdit: () => void; readonly onRemove: () => void } | undefined => {
+    // First-party apps are host config, not rows: nothing to edit or remove.
+    if (appOption.origin.kind === "first_party") return undefined;
+    // Members may use a shared app to mint their own Personal connection, but
+    // only admins may edit or remove that Workspace-owned app.
+    if (appOption.owner === "org" && !canCreateWorkspaceConnections) return undefined;
     const summary = clientSummaries.find(
       (c: OAuthClientSummary) =>
         c.owner === appOption.owner && String(c.slug) === String(appOption.slug),
@@ -897,12 +1922,16 @@ export function AddAccountModal(props: {
   // reconnect at their next refresh); clear the picked app if it was the one
   // removed so the connect button doesn't point at a gone slug.
   const handleRemoveApp = async (client: OAuthClientSummary): Promise<void> => {
-    setRemovingClient(null);
-    await doRemoveOAuthClient({
+    const exit = await doRemoveOAuthClient({
       params: { slug: client.slug },
       payload: { owner: client.owner },
       reactivityKeys: oauthClientWriteKeys,
     });
+    if (Exit.isFailure(exit)) {
+      toast.error(messageFromExit(exit, `Failed to remove ${String(client.slug)}`));
+      return;
+    }
+    setRemovingClient(null);
     trackEvent("oauth_client_removed", { owner: client.owner });
     toast.success(`Removed ${String(client.slug)}`);
     if (pickedApp === String(client.slug)) setPickedApp(null);
@@ -913,6 +1942,10 @@ export function AddAccountModal(props: {
     setValues({});
     setCredentialOrigin("paste");
     setOnePasswordItemId("");
+    setDcrFailed(false);
+    setOAuthFallbackProbe(null);
+    setDcrFallbackMessage(null);
+    setWizardStep("validate");
   };
 
   // A just-created custom method joins the in-session list and is auto-selected
@@ -953,10 +1986,47 @@ export function AddAccountModal(props: {
     }
   };
 
-  const close = () => {
-    onOpenChange(false);
-    reset();
-  };
+  // Just ask the parent to close. Reopening remounts this whole component (see
+  // AddAccountModal), so there is nothing to hand-reset: the form fields and the
+  // OAuth popup flow's busy state die with this instance.
+  const close = useCallback(() => onOpenChange(false), [onOpenChange]);
+
+  // Stable identity: the reconnect effect below reaches this through
+  // `startAutomaticOAuthConnect`, so an identity that changed every render
+  // would re-run that effect on every keystroke.
+  const probeAndAutoNameOAuthConnection = useCallback(
+    async (connection: OAuthCompletionPayload, typedLabel: string): Promise<void> => {
+      const check = await doCheckConnectionHealth({
+        params: {
+          owner: connection.owner,
+          integration: connection.integration,
+          name: connection.name,
+        },
+        query: {},
+        reactivityKeys: connectionCheckKeys,
+      });
+      if (Exit.isFailure(check)) return;
+      const nextIdentityLabel = oauthIdentityLabelFromHealth({
+        result: check.value,
+        typedLabel,
+        storedIdentityLabel: connection.identityLabel,
+      });
+      if (nextIdentityLabel === null) return;
+      const updated = await doUpdateConnection({
+        params: {
+          owner: connection.owner,
+          integration: connection.integration,
+          name: connection.name,
+        },
+        payload: { identityLabel: nextIdentityLabel },
+        reactivityKeys: connectionWriteKeys,
+      });
+      if (Exit.isFailure(updated)) {
+        toast.error(messageFromExit(updated, "Couldn't update connection name"));
+      }
+    },
+    [doCheckConnectionHealth, doUpdateConnection],
+  );
 
   const credentialPayloadOrigin = createCredentialPayloadOrigin({
     origin: credentialOrigin,
@@ -967,6 +2037,16 @@ export function AddAccountModal(props: {
   });
 
   const canSubmit = method != null && !submitting && credentialPayloadOrigin !== null;
+  // The two-step wizard applies to credential methods only (OAuth connects in
+  // one act; its flow is unchanged).
+  const wizardActive = !isOAuth && !isNoAuth;
+  // Continue is NEVER disabled (a disabled button hides the reason and drops
+  // out of tab order). Clicking it with no key says exactly what's missing.
+  const [continueError, setContinueError] = useState<string | null>(null);
+  // Which wizard sections show. OAuth/no-auth methods aren't a wizard, so
+  // they show everything at once.
+  const showValidateStep = !wizardActive || wizardStep === "validate";
+  const showPlaceStep = !wizardActive || wizardStep === "place";
 
   const handleSubmit = async () => {
     const payloadOrigin = createCredentialPayloadOrigin({
@@ -1000,11 +2080,169 @@ export function AddAccountModal(props: {
     });
     if (Exit.isFailure(exit)) {
       setSubmitting(false);
-      toast.error(messageFromExit(exit, "Failed to add connection"));
+      // The conflict error's message is a getter derived from its fields, so
+      // it doesn't survive the wire — rebuild it from the tag (the same
+      // pattern as isIntegrationAlreadyExistsExit).
+      toast.error(
+        isConnectionAlreadyExistsExit(exit)
+          ? connectionExistsMessage(
+              connectionLabelForHost(label, owner, integrationName, organizationId),
+            )
+          : messageFromExit(exit, "Failed to add connection"),
+      );
       return;
     }
     toast.success("Connection added");
     close();
+  };
+
+  // A pasted credential (or the picked operation) changed; the prior verdict is
+  // stale. Clear it so the status line doesn't show a result for a key/operation
+  // that is no longer what's in the form.
+  const clearKeyCheck = (): void => {
+    if (validationResult !== null) setValidationResult(null);
+    if (savedInlineSpec !== null) setSavedInlineSpec(null);
+    if (continueError !== null) setContinueError(null);
+  };
+
+  // Probe the pasted credential without saving the connection. A configured
+  // health check runs directly; otherwise the picked candidate supplies a
+  // draft spec and becomes the integration's health check when it succeeds.
+  const handleValidate = async (draftSpec?: HealthCheckSpec) => {
+    const payloadOrigin = createCredentialPayloadOrigin({
+      origin: credentialOrigin,
+      inputs: credentialInputs,
+      values,
+      onePasswordItemId,
+      singleInput,
+    });
+    if (!method || payloadOrigin === null || validating) return null;
+    setValidating(true);
+    const exit = await doValidate({
+      payload: {
+        owner,
+        integration,
+        template: method.template,
+        ...(draftSpec ? { spec: draftSpec } : {}),
+        ...("from" in payloadOrigin
+          ? { from: payloadOrigin.from }
+          : { values: payloadOrigin.values }),
+      },
+    });
+    setValidating(false);
+    if (Exit.isFailure(exit)) {
+      setValidationResult(null);
+      toast.error(messageFromExit(exit, "Couldn't check the key"));
+      return null;
+    }
+    const result = exit.value;
+    setValidationResult(result);
+    // A drafted candidate spec that probes healthy becomes the integration's
+    // health check, so the editor + status surfaces pick it up; the step-2
+    // name pick can upgrade it with an identity field after.
+    if (draftSpec && result.status === "healthy") {
+      const saved = await doSetHealthCheck({
+        params: { slug: integration },
+        payload: { spec: draftSpec },
+        reactivityKeys: healthCheckWriteKeys,
+      });
+      if (Exit.isSuccess(saved)) {
+        setSavedInlineSpec(draftSpec);
+      } else {
+        // The key is healthy but the spec did NOT persist: say so, or the
+        // user walks away believing the check is configured.
+        toast.error(messageFromExit(saved, "The key works, but saving the health check failed"));
+      }
+    }
+    // Derive the connection name from the probed identity, unless the user
+    // hand-typed one (only fill when empty or a prior auto-fill). Read the
+    // CURRENT label via the functional updater, not the closure's snapshot:
+    // the user may have typed a name while the probe was in flight, and a
+    // hand-typed name is never clobbered.
+    const probedIdentity = result.identity?.trim();
+    if (result.status === "healthy" && probedIdentity && probedIdentity.length > 0) {
+      setLabel((current) => {
+        if (current.trim().length > 0 && !nameAutofilled.current) return current;
+        nameAutofilled.current = true;
+        return probedIdentity;
+      });
+    }
+    return result;
+  };
+
+  const candidateHealthSpec = (): HealthCheckSpec | null => {
+    if (!hcCandidateReady) return null;
+    const argEntries = Object.entries(hcArgs)
+      .map(([key, value]) => [key, value.trim()] as const)
+      .filter(([, value]) => value.length > 0);
+    return {
+      operation: hcOperation,
+      ...(argEntries.length > 0 ? { args: Object.fromEntries(argEntries) } : {}),
+    };
+  };
+
+  // No configured check: build a draft spec from the picked candidate and
+  // probe with it.
+  const handleCandidateProbe = async () => {
+    const spec = candidateHealthSpec();
+    if (spec) await handleValidate(spec);
+  };
+
+  // Continue probes the key, but only a DEFINITIVE rejection (the upstream
+  // answered 401/403 → "expired") blocks the step. An inconclusive probe —
+  // upstream unreachable, no runnable check, the probe call itself failing —
+  // advances: the pasted key may be perfectly valid, and stranding the user on
+  // an upstream outage would make the wizard depend on availability, not
+  // credential correctness.
+  const handleContinue = async () => {
+    if (credentialPayloadOrigin === null) {
+      setContinueError(singleInput ? "Enter the key first" : "Fill in every credential field");
+      return;
+    }
+
+    if (canCheckKey) {
+      const result =
+        validationResult?.status === "healthy"
+          ? validationResult
+          : hasHealthCheck
+            ? await handleValidate()
+            : await handleValidate(candidateHealthSpec() ?? undefined);
+      if (result?.status === "expired") {
+        setContinueError(
+          result.detail ?? "Check the credential and resolve the connection error to continue.",
+        );
+        return;
+      }
+    }
+
+    setContinueError(null);
+    setWizardStep("place");
+  };
+
+  // The user clicked a field in the probe's response: that field IS the
+  // identity. Upgrade the just-saved spec with it, and (unless hand-typed)
+  // adopt its value as the display name: it's the account label, live.
+  const handlePickIdentity = async (path: string, value: string) => {
+    if (savedInlineSpec) {
+      const upgraded: HealthCheckSpec = { ...savedInlineSpec, identityField: path };
+      const saved = await doSetHealthCheck({
+        params: { slug: integration },
+        payload: { spec: upgraded },
+        reactivityKeys: healthCheckWriteKeys,
+      });
+      if (Exit.isSuccess(saved)) {
+        setSavedInlineSpec(upgraded);
+      } else {
+        toast.error(messageFromExit(saved, "Couldn't save the identity field"));
+        return;
+      }
+    }
+    setValidationResult((current) => (current ? { ...current, identity: value } : current));
+    setLabel((current) => {
+      if (current.trim().length > 0 && !nameAutofilled.current) return current;
+      nameAutofilled.current = true;
+      return value;
+    });
   };
 
   const handleOAuthConnect = async () => {
@@ -1014,19 +2252,21 @@ export function AddAccountModal(props: {
     // backend resolves the app own→shared from the slug, so the payload carries
     // only the host-resolved connection owner.
     const connectionOwner = oauthConnectionOwner;
+    // Untyped connects carry NO identity label: the server fills it from the
+    // provider's OIDC claims (the account email), and the fallback probe below
+    // covers providers without an id_token. Sending the "<owner> <integration>"
+    // default here would both bury the real account identity and clobber a
+    // curated label on a same-name reconnect.
+    const identityLabel = typedIdentityLabel(label);
     const payload = {
       client: chosenClient.slug,
       clientOwner: chosenClient.owner,
       owner: connectionOwner,
-      name: connectionNameFrom(label, connectionOwner, integrationName, organizationId),
+      name: previewConnectionName(label, connectionOwner),
+      newConnection: true,
       integration,
       template: method.template,
-      identityLabel: connectionLabelForHost(
-        label,
-        connectionOwner,
-        integrationName,
-        organizationId,
-      ),
+      ...(identityLabel !== undefined ? { identityLabel } : {}),
     };
     // client_credentials mints inline (no redirect); authorization_code runs the popup.
     if (chosenClient.grant === "client_credentials") {
@@ -1035,7 +2275,6 @@ export function AddAccountModal(props: {
         payload,
         reactivityKeys: connectionWriteKeys,
       });
-      setCcBusy(false);
       trackEvent("connection_oauth_started", {
         integration_slug: String(integration),
         owner: connectionOwner,
@@ -1043,9 +2282,14 @@ export function AddAccountModal(props: {
         success: Exit.isSuccess(exit),
       });
       if (Exit.isFailure(exit)) {
+        setCcBusy(false);
         toast.error(messageFromExit(exit, "Failed to connect"));
         return;
       }
+      if (exit.value.status === "connected") {
+        await probeAndAutoNameOAuthConnection(exit.value.connection, label);
+      }
+      setCcBusy(false);
       toast.success("Connection added");
       close();
       return;
@@ -1075,67 +2319,69 @@ export function AddAccountModal(props: {
           success: false,
         });
       },
-      onSuccess: () => {
+      onSuccess: async (connection: OAuthCompletionPayload) => {
+        await probeAndAutoNameOAuthConnection(connection, label);
         toast.success("Connection added");
         close();
       },
     });
   };
 
-  // Transparent DCR connect: probe → register → start, no app picker. On any
-  // failure (probe error or no registration endpoint) we flip `dcrFailed` so the
-  // bring-your-own-app picker renders as the recovery path with name/owner kept.
-  const handleDcrConnect = async () => {
-    const discoveryUrl = method?.oauth?.discoveryUrl ?? method?.oauth?.tokenUrl;
-    if (!method || !discoveryUrl) {
-      setDcrFailed(true);
+  // Stable identity for the same reason as probeAndAutoNameOAuthConnection.
+  const createCimdClient = useCallback(
+    async (args: CimdCreateClientArgs): Promise<OAuthClientSlug | null> => {
+      const exit = await doCreateOAuthClient({
+        payload: {
+          owner: args.owner,
+          slug: args.slug,
+          authorizationUrl: args.authorizationUrl,
+          tokenUrl: args.tokenUrl,
+          resource: args.resource ?? null,
+          grant: args.grant,
+          clientId: args.clientId,
+          clientSecret: args.clientSecret,
+        },
+        reactivityKeys: oauthClientWriteKeys,
+      });
+      if (Exit.isFailure(exit)) return null;
+      return exit.value.client;
+    },
+    [doCreateOAuthClient],
+  );
+
+  const handleCimdConnect = async () => {
+    const authorizationUrl = method?.oauth?.authorizationUrl;
+    const tokenUrl = method?.oauth?.tokenUrl;
+    if (!method || !authorizationUrl || !tokenUrl) {
+      toast.error("OAuth metadata is missing endpoints");
       return;
     }
-    const dcrOwner = owner;
-    const connectionName = connectionNameFrom(label, dcrOwner, integrationName, organizationId);
-    const identityLabel = connectionLabelForHost(label, dcrOwner, integrationName, organizationId);
-    setDcrBusy(true);
-    const outcome = await runDcrConnect(
+    const cimdOwner = owner;
+    const connectionName = previewConnectionName(label, cimdOwner);
+    const identityLabel = typedIdentityLabel(label);
+    setCimdBusy(true);
+    const outcome = await runCimdConnect(
       {
-        probe: async (url: string): Promise<DcrProbeResult | null> => {
-          const exit = await doProbe({ payload: { url }, reactivityKeys: [] });
-          if (Exit.isFailure(exit)) return null;
-          return exit.value;
-        },
-        register: async (args: DcrRegisterArgs): Promise<OAuthClientSlug | null> => {
-          const exit = await doRegisterDynamic({
-            payload: {
-              owner: args.owner,
-              slug: args.slug,
-              registrationEndpoint: args.registrationEndpoint,
-              authorizationUrl: args.authorizationUrl,
-              tokenUrl: args.tokenUrl,
-              resource: args.resource ?? null,
-              scopes: args.scopes,
-              tokenEndpointAuthMethodsSupported: args.tokenEndpointAuthMethodsSupported,
-              clientName: args.clientName,
-              redirectUri: args.redirectUri,
-              originIntegration: args.originIntegration,
-            },
-            reactivityKeys: oauthClientWriteKeys,
-          });
-          if (Exit.isFailure(exit)) return null;
-          return exit.value.client;
-        },
-        start: (args: DcrStartArgs): void => {
+        reserve: oauthPopup.reserve,
+        release: oauthPopup.releaseReservation,
+        createClient: createCimdClient,
+        start: (args: CimdStartArgs): void => {
           void oauthPopup.start({
+            reservation: args.reservation,
             payload: {
               client: args.client,
-              // DCR registers the client under the connection owner, so the app
-              // and connection share one owner.
+              // CIMD creates the public client under the connection owner, so
+              // the app and connection share one owner.
               clientOwner: args.owner,
               owner: args.owner,
               name: connectionName,
               integration,
               template: method.template,
-              identityLabel,
+              newConnection: true,
+              ...(identityLabel !== undefined ? { identityLabel } : {}),
             },
-            onSuccess: () => {
+            onSuccess: async (connection: OAuthCompletionPayload) => {
+              await probeAndAutoNameOAuthConnection(connection, label);
               toast.success("Connection added");
               close();
             },
@@ -1143,40 +2389,330 @@ export function AddAccountModal(props: {
         },
       },
       {
-        discoveryUrl,
-        owner: dcrOwner,
+        owner: cimdOwner,
         integrationName,
-        existingSlugs: [...oauthApps, ...oauthOtherApps].map((app: OAuthClientOption) =>
-          String(app.slug),
-        ),
-        declaredScopes: method.oauth?.scopes,
-        redirectUri: oauthCallbackUrl(),
-        integration,
+        authorizationUrl,
+        tokenUrl,
+        resource: method.oauth?.resource ?? null,
+        clientIdMetadataDocumentUrl: oauthClientIdMetadataDocumentUrl(),
+        existingClients: clientSummaries,
       },
     );
-    setDcrBusy(false);
+    setCimdBusy(false);
     trackEvent("connection_oauth_started", {
       integration_slug: String(integration),
-      owner: dcrOwner,
-      flow: "dcr",
+      owner: cimdOwner,
+      flow: "cimd",
       success: outcome.kind === "started",
-      ...(outcome.kind === "fallback" ? { dcr_fallback: true } : {}),
     });
-    if (outcome.kind === "fallback") {
-      setDcrFailed(true);
-      toast.error("Automatic setup unavailable — register an app");
+    if (outcome.kind === "failed") {
+      toast.error("Client metadata setup failed");
     }
   };
 
+  // Whether this view is still mounted. Closing the modal unmounts it (see
+  // `AddAccountModal`), and the automatic connect sequence below polls this
+  // between its awaited round trips so a close mid-flight aborts instead of
+  // registering a client / launching the popup into a dead surface. The ref is
+  // re-armed in the effect body so a StrictMode remount stays active.
+  const viewMountedRef = useRef(true);
+  useEffect(() => {
+    viewMountedRef.current = true;
+    return () => {
+      viewMountedRef.current = false;
+    };
+  }, []);
+
+  // Automatic discovered OAuth: probe once, then prefer CIMD or use DCR
+  // according to the authorization server's advertised metadata. On failure we
+  // flip `dcrFailed` so the bring-your-own-app picker remains the recovery path.
+  //
+  // Reconnect runs through here too, and must (issue #1542): a DCR client is
+  // bound to the redirect URI it registered with, so once the app's callback
+  // origin moves (127.0.0.1 -> localhost) re-authorizing against the STORED
+  // client fails at the authorization server. Re-probing and re-registering is
+  // what replaces that stranded client, and it is exactly what the connect path
+  // already does — so both take one route rather than two that drift.
+  const startAutomaticOAuthConnect = useCallback(
+    async (request: AutomaticOAuthConnectRequest): Promise<void> => {
+      const { method: requestMethod, owner: dcrOwner, mode } = request;
+      const reconnect = mode === "reconnect";
+      const discoveryUrl = requestMethod.oauth?.discoveryUrl ?? requestMethod.oauth?.tokenUrl;
+      if (!discoveryUrl) {
+        setDcrFailed(true);
+        return;
+      }
+      setDcrBusy(true);
+      const outcome = await runAutomaticOAuthConnect(
+        {
+          reserve: oauthPopup.reserve,
+          release: oauthPopup.releaseReservation,
+          // Closing the modal genuinely unmounts this view (see
+          // `AddAccountModal`), so "still mounted" is exactly "still open".
+          // The sequence checks it between round trips: a close mid-flight
+          // must not register a client or launch the popup afterwards.
+          isActive: () => viewMountedRef.current,
+          probe: async (url: string): Promise<OAuthProbeResult | null> => {
+            const exit = await doProbe({ payload: { url }, reactivityKeys: [] });
+            if (Exit.isFailure(exit)) return null;
+            return exit.value;
+          },
+          createCimdClient,
+          register: async (
+            args: DcrRegisterArgs,
+          ): Promise<OAuthClientSlug | { readonly error: string } | null> => {
+            const exit = await doRegisterDynamic({
+              payload: {
+                owner: args.owner,
+                slug: args.slug,
+                issuer: args.issuer ?? null,
+                registrationEndpoint: args.registrationEndpoint,
+                authorizationUrl: args.authorizationUrl,
+                tokenUrl: args.tokenUrl,
+                resource: args.resource ?? null,
+                scopes: args.scopes,
+                tokenEndpointAuthMethodsSupported: args.tokenEndpointAuthMethodsSupported,
+                clientName: args.clientName,
+                redirectUri: args.redirectUri,
+                originIntegration: args.originIntegration,
+              },
+              reactivityKeys: oauthClientWriteKeys,
+            });
+            if (Exit.isFailure(exit)) {
+              return {
+                error: messageFromExit(
+                  exit,
+                  "Automatic setup unavailable. Register an app instead.",
+                ),
+              };
+            }
+            return exit.value.client;
+          },
+          start: (args: DcrStartArgs): void => {
+            void oauthPopup.start({
+              reservation: args.reservation,
+              payload: {
+                client: args.client,
+                // DCR/CIMD mints the client under the connection owner, so the
+                // app and connection share one owner.
+                clientOwner: args.owner,
+                owner: dcrOwner,
+                name: request.connectionName,
+                integration,
+                template: requestMethod.template,
+                ...(reconnect ? {} : { newConnection: true }),
+                ...(request.identityLabel !== undefined
+                  ? { identityLabel: request.identityLabel }
+                  : {}),
+              },
+              ...(reconnect
+                ? {
+                    onAuthorizationStarted: () => {
+                      trackEvent("connection_reconnected", {
+                        integration_slug: String(integration),
+                        owner: dcrOwner,
+                        success: true,
+                      });
+                    },
+                    onError: () => {
+                      trackEvent("connection_reconnected", {
+                        integration_slug: String(integration),
+                        owner: dcrOwner,
+                        success: false,
+                      });
+                    },
+                  }
+                : {}),
+              onSuccess: async (connection: OAuthCompletionPayload) => {
+                // A reconnect keeps the connection's existing name; only a new
+                // connection gets auto-named from what was probed.
+                if (!reconnect) {
+                  await probeAndAutoNameOAuthConnection(connection, request.typedLabel);
+                }
+                toast.success(reconnect ? "Reconnected" : "Connection added");
+                close();
+              },
+            });
+          },
+        },
+        {
+          discoveryUrl,
+          // Only a genuine discovery URL (MCP) seeds the RFC 8707 resource
+          // indicator; the token-endpoint fallback baked into `discoveryUrl` must
+          // not, so pass the un-collapsed method value here.
+          resourceFallback: requestMethod.oauth?.discoveryUrl,
+          owner: dcrOwner,
+          // DCR slugs are server-keyed (Part A): the connect path no longer depends
+          // on the picker's app list, so it need not be threaded here.
+          declaredScopes: requestMethod.oauth?.scopes,
+          redirectUri: oauthCallbackUrl(),
+          integration,
+          cimd: {
+            integrationName,
+            clientIdMetadataDocumentUrl: oauthClientIdMetadataDocumentUrl(),
+            existingClients: clientSummaries,
+          },
+          ...(request.storedResource !== undefined
+            ? { storedResource: request.storedResource }
+            : {}),
+        },
+      );
+      // The modal closed mid-flight: this view is unmounted, so no state may
+      // be written at all — not the fallback below, and not even the busy
+      // flag, which belongs to the surface that is gone.
+      if (outcome.kind === "aborted") return;
+      setDcrBusy(false);
+      // `connection_oauth_started` measures the connect funnel; a reconnect
+      // reports through `connection_reconnected` on the popup callbacks above,
+      // so it must not also land here.
+      if (!reconnect) {
+        trackEvent("connection_oauth_started", {
+          integration_slug: String(integration),
+          owner: dcrOwner,
+          flow:
+            outcome.kind === "started"
+              ? outcome.flow
+              : "probe" in outcome && outcome.probe.clientIdMetadataDocumentSupported === true
+                ? "cimd"
+                : "dcr",
+          success: outcome.kind === "started",
+          ...(outcome.kind === "fallback" ? { dcr_fallback: true } : {}),
+        });
+      }
+      // Deliberately absent: a "popup-blocked" branch. Registering an app by hand
+      // does not make the browser open a window, so dropping to the BYO picker
+      // would send the user down a path that cannot succeed either. `reserve`
+      // already put the reason in `oauthPopup.error`, which the footer renders.
+      if (outcome.kind === "fallback") {
+        setOAuthFallbackProbe("probe" in outcome ? outcome.probe : null);
+        setDcrFailed(true);
+        // Surface the server's actionable rejection reason on the recovery view as
+        // an inline error card. Generic fallbacks (no message) fall through to the
+        // "register an app" empty state, which already guides the user.
+        setDcrFallbackMessage("message" in outcome ? (outcome.message ?? null) : null);
+      }
+    },
+    [
+      close,
+      clientSummaries,
+      createCimdClient,
+      doProbe,
+      doRegisterDynamic,
+      integration,
+      integrationName,
+      oauthPopup,
+      probeAndAutoNameOAuthConnection,
+    ],
+  );
+
+  const handleAutomaticOAuthConnect = async () => {
+    if (!method) {
+      setDcrFailed(true);
+      return;
+    }
+    await startAutomaticOAuthConnect({
+      method,
+      owner,
+      connectionName: previewConnectionName(label, owner),
+      identityLabel: typedIdentityLabel(label),
+      typedLabel: label,
+      mode: "connect",
+    });
+  };
+
+  // The reconnect handoff: a connection asked to be re-authorized, so open its
+  // OAuth flow immediately. Fires once per handoff key (tracked by ref), which
+  // is also what makes a re-render mid-flight harmless.
+  //
+  // Routing follows the STORED binding, not just the method: only a handoff
+  // whose stored client is auto-minted DCR (vetted by the accounts section,
+  // `dynamicRegistration: true`) re-runs the automatic path — see
+  // `startAutomaticOAuthConnect`. Everything else (static/BYO, first-party)
+  // has a fixed, registered app, so it starts the popup against that client
+  // directly and is never rebound to an automatic one.
+  useEffect(() => {
+    const handoff = initialState;
+    const oauthClient = handoff?.oauthClient;
+    if (!handoff || oauthClient?.action !== "reconnect") return;
+    if (oauthReconnectOpenedKey.current === handoff.key) return;
+    const client = oauthClient.slug;
+    const clientOwner = oauthClient.owner ?? handoff.owner;
+    const connectionOwner = handoff.owner;
+    const connectionName = handoff.label;
+    const oauthMethod = handoff.template
+      ? allMethods.find(
+          (m: AuthMethod) =>
+            m.kind === "oauth" &&
+            (m.id === handoff.template || String(m.template) === handoff.template),
+        )
+      : allMethods.find((m: AuthMethod) => m.kind === "oauth");
+    if (!client || !clientOwner || !connectionOwner || !connectionName || !oauthMethod) return;
+
+    oauthReconnectOpenedKey.current = handoff.key;
+    setMethodId(oauthMethod.id);
+
+    // The accounts section vetted the STORED binding as auto-minted DCR
+    // (`dynamicRegistration: true`), and that alone routes: the automatic
+    // flow probes the method's token URL even when it declares no
+    // discovery/DCR capability, whereas the direct path below would dead-end
+    // an origin-drifted DCR client (#1542).
+    if (oauthClient.dynamicRegistration === true) {
+      void startAutomaticOAuthConnect({
+        method: oauthMethod,
+        owner: connectionOwner,
+        connectionName: ConnectionName.make(connectionName),
+        identityLabel: handoff.identityLabel,
+        typedLabel: connectionName,
+        mode: "reconnect",
+        ...(oauthClient.resource !== undefined ? { storedResource: oauthClient.resource } : {}),
+      });
+      return;
+    }
+
+    void oauthPopup.start({
+      payload: {
+        client: OAuthClientSlug.make(client),
+        clientOwner,
+        owner: connectionOwner,
+        name: ConnectionName.make(connectionName),
+        integration,
+        template: oauthMethod.template,
+        ...(handoff.identityLabel !== undefined ? { identityLabel: handoff.identityLabel } : {}),
+      },
+      onAuthorizationStarted: () => {
+        trackEvent("connection_reconnected", {
+          integration_slug: String(integration),
+          owner: connectionOwner,
+          success: true,
+        });
+      },
+      onError: () => {
+        trackEvent("connection_reconnected", {
+          integration_slug: String(integration),
+          owner: connectionOwner,
+          success: false,
+        });
+      },
+      onSuccess: () => {
+        toast.success("Reconnected");
+        close();
+      },
+    });
+  }, [initialState, allMethods, integration, oauthPopup, close, startAutomaticOAuthConnect]);
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(next: boolean) => {
-        if (!next) close();
-        else onOpenChange(true);
-      }}
-    >
+    // Non-modal for the same reason as the health-check editor sheet: a modal
+    // dialog's react-remove-scroll locks the wheel to the dialog subtree, so
+    // the operation combobox's PORTALED popup (and the modal body while it is
+    // open) cannot scroll. The overlay still dims, so the dialog keeps its
+    // modal look. This form holds credentials and a half-built auth method, so
+    // it takes DialogContent's default: an outside click does not dismiss it.
+    <Dialog open={open} onOpenChange={onOpenChange} modal={false}>
       <DialogContent
+        forceOverlay
+        onPointerDownCapture={() => setMethodId(methodId)}
+        onKeyDownCapture={() => setMethodId(methodId)}
+        onInput={() => setMethodId(methodId)}
         className={cn(
           "max-h-[85vh] overflow-x-hidden overflow-y-auto",
           (addingMethod && createCustomMethod) || oauthRegistering || oauthEditing
@@ -1210,17 +2746,25 @@ export function AddAccountModal(props: {
             <div className="px-5 py-5">
               <OAuthClientForm
                 integrationName={integrationName}
-                existingSlugs={[...oauthApps, ...oauthOtherApps].map((app: OAuthClientOption) =>
-                  String(app.slug),
-                )}
+                existingSlugs={clientSummaries.map((c: OAuthClientSummary) => String(c.slug))}
                 fixedSlug={editingClient.slug}
                 fixedOwner={editingClient.owner}
+                // Preserve the app's already-recorded origin verbatim (only a
+                // "manual" origin carries a recorded integration; DCR apps
+                // aren't edited through this form). Editing must never
+                // re-derive this from the current dialog's integration.
+                intentIntegration={
+                  editingClient.origin.kind === "manual"
+                    ? (editingClient.origin.integration ?? null)
+                    : null
+                }
                 prefill={{
                   authorizationUrl: editingClient.authorizationUrl,
                   tokenUrl: editingClient.tokenUrl,
                   resource: editingClient.resource ?? null,
                   grant: editingClient.grant,
                   clientId: editingClient.clientId,
+                  tokenEndpointAuthMethod: editingClient.tokenEndpointAuthMethod,
                 }}
                 onCreated={() => setEditingClient(null)}
                 onCancel={() => setEditingClient(null)}
@@ -1239,22 +2783,41 @@ export function AddAccountModal(props: {
             <div className="px-5 py-5">
               <OAuthClientForm
                 integrationName={integrationName}
-                existingSlugs={[...oauthApps, ...oauthOtherApps].map((app: OAuthClientOption) =>
-                  String(app.slug),
-                )}
+                integrationSlug={integration}
+                existingSlugs={clientSummaries.map((c: OAuthClientSummary) => String(c.slug))}
+                autoRegisterRejectedReason={dcrFallbackMessage}
                 prefill={{
                   authorizationUrl:
-                    oauthHandoffPrefill?.authorizationUrl ?? method.oauth?.authorizationUrl,
-                  tokenUrl: oauthHandoffPrefill?.tokenUrl ?? method.oauth?.tokenUrl,
+                    oauthHandoffPrefill?.authorizationUrl ??
+                    method.oauth?.authorizationUrl ??
+                    oauthFallbackProbe?.authorizationUrl,
+                  tokenUrl:
+                    oauthHandoffPrefill?.tokenUrl ??
+                    method.oauth?.tokenUrl ??
+                    oauthFallbackProbe?.tokenUrl,
+                  resource:
+                    oauthHandoffPrefill?.resource ??
+                    oauthFallbackProbe?.resource ??
+                    method.oauth?.discoveryUrl ??
+                    null,
                   scopes: method.oauth?.scopes,
-                  registrationEndpoint: method.oauth?.registrationEndpoint,
+                  discoveredScopes: oauthFallbackProbe?.scopesSupported,
+                  issuer: oauthFallbackProbe?.issuer ?? null,
+                  registrationEndpoint:
+                    method.oauth?.registrationEndpoint ??
+                    oauthFallbackProbe?.registrationEndpoint ??
+                    undefined,
+                  tokenEndpointAuthMethodsSupported:
+                    oauthFallbackProbe?.tokenEndpointAuthMethodsSupported,
                   ...(oauthHandoffPrefill?.grant ? { grant: oauthHandoffPrefill.grant } : {}),
                   ...(oauthHandoffPrefill?.clientId
                     ? { clientId: oauthHandoffPrefill.clientId }
                     : {}),
                   ...(oauthHandoffPrefill?.resource != null
                     ? { resource: oauthHandoffPrefill.resource }
-                    : {}),
+                    : method.oauth?.resource != null
+                      ? { resource: method.oauth.resource }
+                      : {}),
                 }}
                 fixedSlug={
                   oauthClientHandoff?.slug != null && oauthClientHandoff.slug.length > 0
@@ -1273,41 +2836,31 @@ export function AddAccountModal(props: {
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>Add connection · {integrationName}</DialogTitle>
+              <DialogTitle>
+                Add connection · {integrationName}
+                {wizardActive ? (
+                  <span className="ml-2 font-mono text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+                    Step {wizardStep === "validate" ? 1 : 2} of 2
+                  </span>
+                ) : null}
+              </DialogTitle>
               <DialogDescription>
                 {ownerDisplay.showOwnerLabels
-                  ? "A connection is a saved way to use this integration, owned by you or the workspace."
+                  ? canCreateWorkspaceConnections
+                    ? "A connection is a saved way to use this integration, owned by you or the workspace."
+                    : "A connection is a saved way to use this integration, owned by you."
                   : "A connection is a saved way to use this integration."}
               </DialogDescription>
             </DialogHeader>
 
             <div className="flex w-full min-w-0 flex-col gap-5">
-              <div className="space-y-2">
-                <StepHeader
-                  index={1}
-                  label="Display name"
-                  hint="how you'll tell accounts apart"
-                  htmlFor="connection-name"
-                />
-                <Input
-                  id="connection-name"
-                  placeholder={connectionLabelForHost("", owner, integrationName, organizationId)}
-                  value={label}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setLabel(e.target.value)}
-                />
-                <p className="text-xs text-muted-foreground">
-                  This connection will be callable as{" "}
-                  <span className="font-mono text-foreground">{String(callableName)}</span>.
-                </p>
-              </div>
-
-              {(!dcrActive || createCustomMethod) && (
+              {(!dcrActive || createCustomMethod) && showValidateStep && (
                 <Tabs
                   value={methodId}
                   onValueChange={selectMethod}
-                  className="w-full min-w-0 max-w-full gap-3"
+                  className="w-full min-w-0 max-w-full gap-0"
                 >
-                  <TabsList className="flex h-10 w-fit min-w-0 max-w-full justify-start overflow-x-auto overflow-y-hidden p-1 [scrollbar-width:thin]">
+                  <TabsList className="flex h-10 w-full min-w-0 max-w-full justify-start overflow-x-auto overflow-y-hidden rounded-b-none rounded-t-md border border-b-0 border-border/60 bg-muted/30 p-1 [scrollbar-width:thin]">
                     <div className="flex w-max shrink-0 items-stretch gap-1">
                       {allMethods.map((m: AuthMethod) => (
                         <div
@@ -1363,36 +2916,73 @@ export function AddAccountModal(props: {
                   {dcrActive ? null : (
                     <TabsContent
                       value={methodId}
-                      className="mt-0 min-w-0 space-y-5 rounded-md border border-border/60 bg-muted/15 p-4"
+                      className={cn(
+                        "mt-0 min-w-0 space-y-5",
+                        // No-auth renders no fields, so skip the framed box that
+                        // would otherwise show up as an empty bordered panel.
+                        // Otherwise the panel attaches to the tab header above
+                        // (square top, rounded bottom).
+                        isNoAuth
+                          ? null
+                          : "rounded-b-md rounded-t-none border border-border/60 bg-muted/15 p-4",
+                      )}
                     >
-                      {method?.placements && method.placements.length > 0 ? (
-                        <div className="flex flex-wrap gap-x-3.5 gap-y-1">
-                          {method.placements.map((placement, i: number) => (
-                            <PlacementLine key={i} placement={placement} />
-                          ))}
-                        </div>
-                      ) : null}
+                      {method?.placements && !isEnvMethod && singleInput && !singleCredentialAffix
+                        ? (() => {
+                            const shown = method.placements.filter((p) => p.carrier !== "env");
+                            return shown.length > 0 ? (
+                              <div className="flex flex-wrap gap-x-3.5 gap-y-1">
+                                {shown.map((placement, i: number) => (
+                                  <PlacementLine key={i} placement={placement} />
+                                ))}
+                              </div>
+                            ) : null;
+                          })()
+                        : null}
 
                       {!isNoAuth && (
                         <div className="space-y-2">
-                          <StepHeader index={2} label={isOAuth ? "OAuth app" : "Credential"} />
+                          <StepHeader index={1} label={authStepLabel} />
+
+                          {/* What this key is called at the provider, the page
+                              that mints it, and their own setup steps. The
+                              question this dialog used to ask without
+                              answering. */}
+                          <CredentialGuidancePanel
+                            displayUrl={integrationDisplayUrl}
+                            methodKind={method?.kind}
+                          />
 
                           {isOAuth && method ? (
-                            dcrActive ? (
-                              // Transparent DCR: no picker. We register an app for you and run
-                              // the OAuth flow with a single Connect click.
+                            cimdActive ? (
                               <div className="space-y-2 rounded-lg border border-ring/40 bg-accent/30 px-3 py-3">
-                                <p className="text-sm font-medium">No app to choose</p>
+                                <p className="text-sm font-medium">No app registration</p>
                                 <p className="text-xs text-muted-foreground">
-                                  {dcrConnecting
+                                  {cimdConnecting
                                     ? `Connecting to ${integrationName}…`
-                                    : `${integrationName} supports automatic setup. We register an app for you and sign you in — no client ID or app to pick.`}
+                                    : `${integrationName} supports Client ID Metadata Document OAuth. We'll use this Executor host's public client metadata document and sign you in.`}
                                 </p>
                               </div>
                             ) : oauthLoading ? (
                               <p className="text-xs text-muted-foreground">Loading OAuth apps…</p>
                             ) : (
                               <div className="space-y-3">
+                                {dcrFallbackMessage ? (
+                                  <div
+                                    role="alert"
+                                    className="space-y-1 rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-3"
+                                  >
+                                    <p className="text-sm font-medium text-destructive">
+                                      Couldn&apos;t set up {integrationName} automatically
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                      {dcrFallbackMessage}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                      Register an app below to connect.
+                                    </p>
+                                  </div>
+                                ) : null}
                                 {/* No registered app matched the integration's endpoint:
                         empty state + a prominent register CTA, and an opt-in
                         collapsed "use a different registered app" escape hatch. */}
@@ -1411,7 +3001,9 @@ export function AddAccountModal(props: {
                                         size="sm"
                                         onClick={() => setRegisteringOAuthClient(true)}
                                       >
-                                        Register app
+                                        {dcrFallbackMessage
+                                          ? "Manually register an app"
+                                          : "Register app"}
                                       </Button>
                                       {oauthOtherApps.length > 0 && !showOtherApps ? (
                                         <Button
@@ -1472,31 +3064,260 @@ export function AddAccountModal(props: {
                                     </Button>
                                   </RadioGroup>
                                 )}
+
+                                {/* Tier 2 — apps that only match by root domain (a
+                        near-miss, e.g. the same provider's MCP app for a REST
+                        integration). Visually separated and subdued so they are
+                        never mistaken for the integration's own app, but still
+                        selectable as an escape hatch. Shown alongside tier 1, not
+                        mixed into it. */}
+                                {oauthNearApps.length > 0 && (
+                                  <div className="space-y-2 border-t border-border/60 pt-3">
+                                    <p className="text-xs font-medium text-muted-foreground">
+                                      Other apps on this provider
+                                    </p>
+                                    <p className="text-xs text-muted-foreground">
+                                      These share {integrationName}&apos;s domain but weren&apos;t
+                                      registered for it. Pick one only if you know it applies.
+                                    </p>
+                                    <RadioGroup
+                                      value={selectedApp}
+                                      onValueChange={setPickedApp}
+                                      className="gap-2 pt-1"
+                                    >
+                                      {oauthNearApps.map((app: OAuthClientOption) => (
+                                        <OAuthAppRadioRow
+                                          key={String(app.slug)}
+                                          app={app}
+                                          idPrefix="near-app"
+                                          variant="other"
+                                          showOwnerLabel={ownerDisplay.showOwnerLabels}
+                                          onManage={manageHandlersFor(app)}
+                                        />
+                                      ))}
+                                    </RadioGroup>
+                                  </div>
+                                )}
+
+                                {/* Auto-registered (DCR) clients: plumbing, never
+                        pickable. Kept here, collapsed, so they can be reviewed
+                        and deleted without cluttering the picker. */}
+                                {dcrClients.length > 0 && (
+                                  <div className="border-t border-border/60 pt-3">
+                                    <Collapsible
+                                      open={showAutoRegistered}
+                                      onOpenChange={setShowAutoRegistered}
+                                    >
+                                      <CollapsibleTrigger className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+                                        <span>Auto-registered clients ({dcrClients.length})</span>
+                                        <ChevronDown
+                                          className={cn(
+                                            "size-3.5 transition-transform",
+                                            showAutoRegistered && "rotate-180",
+                                          )}
+                                          aria-hidden="true"
+                                        />
+                                      </CollapsibleTrigger>
+                                      <CollapsibleContent>
+                                        <div className="space-y-2 pt-2">
+                                          <p className="text-xs text-muted-foreground">
+                                            Created automatically when connecting. Reused across
+                                            connections, not selectable as your app.
+                                          </p>
+                                          {dcrClients.map((app: OAuthClientOption) => (
+                                            <div
+                                              key={String(app.slug)}
+                                              className="flex items-center gap-3 rounded-lg border border-border/60 bg-background/40 px-3 py-2.5"
+                                            >
+                                              <span className="min-w-0 flex-1">
+                                                <span className="block text-sm font-medium">
+                                                  {clientDisplayName(String(app.slug))}
+                                                </span>
+                                                <span className="block truncate text-xs text-muted-foreground">
+                                                  {clientHost(app.tokenUrl)}
+                                                </span>
+                                              </span>
+                                              {ownerDisplay.showOwnerLabels ? (
+                                                <Badge variant="outline">
+                                                  {ownerLabel(app.owner)}
+                                                </Badge>
+                                              ) : null}
+                                              <Button
+                                                type="button"
+                                                variant="ghost"
+                                                size="sm"
+                                                className="shrink-0 text-destructive hover:text-destructive"
+                                                onClick={() => {
+                                                  const summary = clientSummaries.find(
+                                                    (c: OAuthClientSummary) =>
+                                                      c.owner === app.owner &&
+                                                      String(c.slug) === String(app.slug),
+                                                  );
+                                                  if (summary) setRemovingClient(summary);
+                                                }}
+                                              >
+                                                Remove
+                                              </Button>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      </CollapsibleContent>
+                                    </Collapsible>
+                                  </div>
+                                )}
                               </div>
                             )
                           ) : (
-                            <CredentialValueFields
-                              inputs={credentialInputs}
-                              singleInput={singleInput}
-                              values={values}
-                              onValuesChange={setValues}
-                              origin={credentialOrigin}
-                              onOriginChange={(next) => {
-                                setCredentialOrigin(next);
-                                if (next === "paste") setOnePasswordItemId("");
-                              }}
-                              onePasswordItemId={onePasswordItemId}
-                              onOnePasswordItemIdChange={setOnePasswordItemId}
-                            />
+                            <div className="space-y-2">
+                              <CredentialValueFields
+                                inputs={credentialInputs}
+                                singleInput={singleInput}
+                                showLabels={isEnvMethod}
+                                affix={singleCredentialAffix}
+                                allowExternalProvider={!isEnvMethod}
+                                values={values}
+                                onValuesChange={(next) => {
+                                  setValues(next);
+                                  clearKeyCheck();
+                                }}
+                                origin={credentialOrigin}
+                                onOriginChange={(next) => {
+                                  setCredentialOrigin(next);
+                                  if (next === "paste") setOnePasswordItemId("");
+                                  clearKeyCheck();
+                                }}
+                                onePasswordItemId={onePasswordItemId}
+                                onOnePasswordItemIdChange={(next) => {
+                                  setOnePasswordItemId(next);
+                                  clearKeyCheck();
+                                }}
+                              />
+                            </div>
                           )}
-                          {isOAuth && oauthPopup.error ? (
-                            <p className="text-xs text-destructive">{oauthPopup.error}</p>
-                          ) : null}
                         </div>
                       )}
                     </TabsContent>
                   )}
                 </Tabs>
+              )}
+
+              {/* The key check, as one request/response panel below the tabs.
+              Always visible for credential methods: the request line shows
+              exactly what will run (pre-seeded with the best identity-bearing
+              read-only call, editable in place), Check runs it, and the
+              response renders read-only (the identity pick happens on step 2
+              as the display name). */}
+              {showValidateStep && canCheckKey ? (
+                <div className="space-y-1.5">
+                  <StepHeader
+                    index={2}
+                    label="Check the key works"
+                    hint="runs one read-only call with your key, saved as this integration's health check"
+                  />
+                  <RequestCheckPanel
+                    candidates={healthCheckCandidates}
+                    selected={hcSelected}
+                    operation={hcOperation}
+                    onOperationChange={(next) => {
+                      setHcOperation(next);
+                      setHcArgs({});
+                      clearKeyCheck();
+                    }}
+                    configuredOperation={configuredHealthCheck?.operation ?? null}
+                    args={hcArgs}
+                    onArgChange={(name, value) => {
+                      setHcArgs((prev) => ({ ...prev, [name]: value }));
+                      clearKeyCheck();
+                    }}
+                    ready={
+                      credentialPayloadOrigin !== null &&
+                      !validating &&
+                      (hasHealthCheck || hcCandidateReady)
+                    }
+                    validating={validating}
+                    result={validationResult}
+                    onCheck={() => {
+                      if (hasHealthCheck) {
+                        void handleValidate();
+                      } else {
+                        void handleCandidateProbe();
+                      }
+                    }}
+                  />
+                </div>
+              ) : null}
+
+              {/* Step 2 (credential wizard): a one-line recap of what step 1
+              proved, so the key's verdict travels with the user instead of
+              disappearing behind Back. */}
+              {wizardActive && wizardStep === "place" && validationResult ? (
+                <div className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
+                  <HealthStatusLine result={validationResult} />
+                </div>
+              ) : null}
+
+              {/* Step 2 (credential wizard): name it and place it. The name is
+              DERIVED (validating filled it from the account's identity), so
+              it arrives prefilled, editable for the rare override. OAuth
+              methods aren't a wizard; they show this alongside the picker. */}
+              {showPlaceStep && (
+                <div className="space-y-2">
+                  <StepHeader
+                    index={wizardActive ? 1 : 2}
+                    label="Display name"
+                    hint={
+                      nameOptions.length > 0
+                        ? "from the account your key returned, or type your own"
+                        : isOAuth
+                          ? "detected from the account you sign in with, or type your own"
+                          : "how you'll tell accounts apart"
+                    }
+                    htmlFor="connection-name"
+                  />
+                  {nameOptions.length > 0 ? (
+                    // The response's identity fields are the options; picking
+                    // one also stores its path as the check's identityField.
+                    <FreeformCombobox
+                      id="connection-name"
+                      value={label}
+                      onValueChange={(next) => {
+                        const match = nameOptions.find((option) => option.value === next);
+                        setLabel(next);
+                        nameAutofilled.current = match !== undefined;
+                        if (match && typeof match.description === "string") {
+                          void handlePickIdentity(match.description, next);
+                        }
+                      }}
+                      options={nameOptions}
+                      placeholder={connectionLabelForHost(
+                        "",
+                        owner,
+                        integrationName,
+                        organizationId,
+                      )}
+                      emptyLabel="Type any name"
+                    />
+                  ) : (
+                    <Input
+                      id="connection-name"
+                      placeholder={
+                        isOAuth
+                          ? "you@example.com"
+                          : connectionLabelForHost("", owner, integrationName, organizationId)
+                      }
+                      value={label}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+                        setLabel(e.target.value);
+                        // A hand-typed name takes over: a later probe won't overwrite it.
+                        nameAutofilled.current = false;
+                      }}
+                    />
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    This connection will be callable as{" "}
+                    <span className="font-mono text-foreground">{String(callableName)}</span>.
+                  </p>
+                </div>
               )}
 
               {/* Connection saved-to. Hidden while registering a new OAuth app
@@ -1506,9 +3327,9 @@ export function AddAccountModal(props: {
               while a Personal app mints Personal only in cloud;
               for transparent DCR the app + connection land under the chosen
               owner; for a credential method it's the plain owner choice. */}
-              {showSavedToPicker && (
+              {showSavedToPicker && showPlaceStep && (
                 <div className="space-y-2">
-                  <StepHeader index={3} label="Connection saved to" />
+                  <StepHeader index={wizardActive ? 2 : 3} label="Connection saved to" />
                   <ConnectionOwnerDropdown
                     value={savedToOwner}
                     options={savedToOptions}
@@ -1517,27 +3338,67 @@ export function AddAccountModal(props: {
                   />
                 </div>
               )}
+
+              {isBuiltInGoogleClient && showPlaceStep ? (
+                <p className="rounded-md border border-border/60 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                  Executor uses the Google data you authorize only to perform the actions you
+                  request. Read the{` `}
+                  <a
+                    href="https://executor.sh/privacy"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-medium text-foreground underline underline-offset-2"
+                  >
+                    privacy policy
+                  </a>
+                  .
+                </p>
+              ) : null}
             </div>
 
+            {continueError ? (
+              <p role="alert" className="px-1 text-xs text-destructive">
+                {continueError}
+              </p>
+            ) : null}
+            {/* Above the footer, not inside the method tab: the automatic
+                (CIMD/DCR) flows render no tab panel at all, and putting the
+                sign-in error in there left a blocked popup with nothing on
+                screen but the button returning to "Connect". */}
+            {isOAuth && oauthPopup.error ? (
+              <p role="alert" className="px-1 text-xs text-destructive">
+                {oauthPopup.error}
+              </p>
+            ) : null}
             <DialogFooter>
               <Button
                 type="button"
                 variant="ghost"
                 onClick={close}
-                disabled={submitting || oauthBusy || dcrConnecting}
+                disabled={submitting || oauthBusy || automaticOAuthConnecting}
               >
                 {isOAuth ? "Close" : "Cancel"}
               </Button>
               {/* Footer action, in precedence order:
+              - transparent CIMD (no app registration): create/reuse a public
+                metadata-document client and start OAuth;
               - transparent DCR (no picker): a single Connect that runs
                 probe → register → start;
               - registering a BYO app: the form owns its own submit, no footer;
               - picked BYO OAuth app: Connect with OAuth / Connect (client creds);
               - credential/no-auth method: Add connection. */}
-              {dcrActive ? (
+              {cimdActive ? (
                 <Button
                   type="button"
-                  onClick={() => void handleDcrConnect()}
+                  onClick={() => void handleCimdConnect()}
+                  disabled={cimdConnecting}
+                >
+                  {cimdConnecting ? "Connecting…" : "Connect with OAuth"}
+                </Button>
+              ) : dcrActive ? (
+                <Button
+                  type="button"
+                  onClick={() => void handleAutomaticOAuthConnect()}
                   disabled={dcrConnecting}
                 >
                   {dcrConnecting ? "Connecting…" : "Connect"}
@@ -1554,10 +3415,26 @@ export function AddAccountModal(props: {
                       ? "Connect"
                       : "Connect with OAuth"}
                 </Button>
-              ) : (
-                <Button type="button" onClick={() => void handleSubmit()} disabled={!canSubmit}>
-                  {submitting ? "Adding…" : "Add connection"}
+              ) : wizardActive && wizardStep === "validate" ? (
+                <Button type="button" onClick={() => void handleContinue()} loading={validating}>
+                  Continue
                 </Button>
+              ) : (
+                <>
+                  {wizardActive ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      onClick={() => setWizardStep("validate")}
+                      disabled={submitting}
+                    >
+                      Back
+                    </Button>
+                  ) : null}
+                  <Button type="button" onClick={() => void handleSubmit()} disabled={!canSubmit}>
+                    {submitting ? "Adding…" : "Add connection"}
+                  </Button>
+                </>
               )}
             </DialogFooter>
           </>

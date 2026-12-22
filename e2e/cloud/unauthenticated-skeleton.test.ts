@@ -4,8 +4,8 @@
 // AuthGate used to SSR the AUTHENTICATED app-shell skeleton (sidebar + card
 // grid) for every visitor and only swap to a login page after a client-side
 // `/account/me` 401 — signed-out users were shown an app they'd never reach.
-// Now the SSR auth gate (apps/cloud/src/auth/ssr-gate.ts) verifies the sealed
-// session cookie in the worker and 302s signed-out document requests to
+// Now the document auth gate (apps/cloud/src/auth/doc-gate.ts) verifies the
+// sealed session cookie in the worker and 302s signed-out document requests to
 // /login (carrying ?returnTo=), so the app shell never exists for them.
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
@@ -33,7 +33,7 @@ scenario(
 
       await step("Open the cloud root while signed out → redirected to /login", async () => {
         await page.goto("/", { waitUntil: "commit" });
-        await page.getByText("Sign in to manage your tools and sources").waitFor();
+        await page.getByText("Sign in to manage your tools and integrations").waitFor();
       });
 
       // Snapshot DURING the /account/me window — where the skeleton used to be.
@@ -41,7 +41,9 @@ scenario(
         url: new URL(page.url()).pathname,
         appShellSkeletons: await page.locator('[data-slot="skeleton"]').count(),
         sidebarShown: await page.locator("aside").first().isVisible(),
-        loginShown: await page.getByText("Sign in to manage your tools and sources").isVisible(),
+        loginShown: await page
+          .getByText("Sign in to manage your tools and integrations")
+          .isVisible(),
       };
 
       expect(
@@ -134,7 +136,14 @@ scenario(
         await page.goto("/", { waitUntil: "commit" });
         await page.locator("aside").first().waitFor({ state: "visible" });
       });
-      expect(new URL(page.url()).pathname, "no login detour for a valid session").toBe("/");
+      // The contract is "no login detour": under SPA serving the shell becomes
+      // visible only after auth resolves, by which point OrgSlugGate may have
+      // already canonicalized the bare root onto the org's slug (that landing
+      // is pinned by auth-routing-flow). Either resting place is signed-in
+      // routing working; /login is the only wrong answer.
+      expect(new URL(page.url()).pathname, "no login detour for a valid session").not.toBe(
+        "/login",
+      );
     });
 
     // A signed-in visitor landing on /login is bounced back into the app.
@@ -162,15 +171,20 @@ scenario(
         await page.goto("/this-page-does-not-exist", { waitUntil: "commit" });
         await page.getByText("Page not found").waitFor();
       });
-      // The 404 renders INSIDE the real shell (nav + identity), not as a
-      // text-free full-page silhouette. Per-section skeletons in the sidebar
-      // (the integration list mid-fetch) are honest loading states and fine.
+      // An unmatched path renders the ROOT route's `notFoundComponent`
+      // (apps/cloud/src/routes/__root.tsx's `NotFoundPage`), which TanStack
+      // Router mounts standalone — outside AuthGate's Shell tree entirely, by
+      // design (see AuthGate's own `urlOrgSlug ? <NotFoundPage /> : ...`
+      // comment: "framed by nothing — the user isn't 'in' any org here"). It
+      // was never shell-framed; assert its actual bare shape instead of a
+      // "Policies" link and shell chrome that no code path has produced since
+      // NotFoundPage was introduced (#986, commit 5c21c8f9).
       expect(
-        await page.getByRole("link", { name: "Policies" }).isVisible(),
-        "the real shell frames the 404",
-      ).toBe(true);
+        await page.locator('[data-slot="skeleton"]').count(),
+        "the real 404 page, not a loading skeleton",
+      ).toBe(0);
       expect(
-        await page.getByText("Go home").isVisible(),
+        await page.getByRole("link", { name: "Go home" }).isVisible(),
         "with the 404 page's action, not a dead end",
       ).toBe(true);
     });

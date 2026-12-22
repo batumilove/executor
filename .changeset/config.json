@@ -1,6 +1,6 @@
 {
   "$schema": "https://unpkg.com/@changesets/config@3.1.3/schema.json",
-  "changelog": ["@changesets/changelog-github", { "repo": "RhysSullivan/executor" }],
+  "changelog": ["@changesets/changelog-github", { "repo": "UsefulSoftwareCo/executor" }],
   "commit": false,
   "fixed": [
     [
@@ -18,7 +18,8 @@
       "@executor-js/plugin-openapi",
       "@executor-js/plugin-example",
       "@executor-js/plugin-desktop-settings",
-      "@executor-js/desktop"
+      "@executor-js/desktop",
+      "@executor-js/local"
     ]
   ],
   "linked": [],
@@ -29,7 +30,6 @@
     "onlyUpdatePeerDependentsWhenOutOfRange": true
   },
   "ignore": [
-    "@executor-js/local",
     "@executor-js/host-mcp",
     "@executor-js/ir",
     "@executor-js/runtime-deno-subprocess",

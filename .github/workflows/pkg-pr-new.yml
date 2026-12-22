@@ -6,6 +6,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: pkg-pr-new-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+# CI is not a user — see the note in ci.yml. Applied to every workflow rather
+# than the ones that look like they run product code: the first pass guessed,
+# missed preview/deploy/pkg-pr-new, and kept leaking. These vars are inert
+# where the product is not executed, so the blanket application is the cheap
+# structural answer.
+env:
+  DO_NOT_TRACK: "1"
+  EXECUTOR_DISABLE_ANALYTICS: "1"
+  EXECUTOR_DISABLE_INTEGRATIONS_FETCH: "1"
+
 jobs:
   # Build the binaries even when preview publication is disabled.
   # The wrapper npm package is built later by the `publish` job which just
@@ -20,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-24.04
             target: executor-linux-x64
           - runner: macos-15
             target: executor-darwin-arm64
@@ -33,6 +47,22 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.11
+
+      - name: Cache Bun package cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-1.3.11-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-1.3.11-
+
+      # No prebuilt better-sqlite3 binary matches the Ubuntu 24.04 runner,
+      # so `bun install` builds it from source via node-gyp, whose undici needs
+      # Node 22.10+ (webidl.markAsUncloneable).
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
 
       - run: bun install --frozen-lockfile
 
@@ -67,7 +97,7 @@ jobs:
     name: Publish
     needs: build-preview-binary
     if: vars.EXECUTOR_PREVIEW_CDN_URL != '' && vars.EXECUTOR_PREVIEW_UPLOAD_URL != '' && vars.EXECUTOR_PREVIEW_REGION != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: write
@@ -79,6 +109,21 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.11
+
+      - name: Cache Bun package cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-1.3.11-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-1.3.11-
+
+      # No prebuilt better-sqlite3 binary matches this runner, so `bun install`
+      # builds it from source via node-gyp, whose undici needs Node 22.10+
+      # (webidl.markAsUncloneable). Pin the same runtime the CI jobs use.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - run: bun install --frozen-lockfile
 

@@ -1,17 +1,27 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import appPlugin from "@executor-js/app/vite";
+import { oauthClientIdMetadataDocumentFromRequest } from "@executor-js/api/server";
 import { loadOrMintLocalAuthToken } from "./src/auth";
 import { consumeOAuthResult } from "./src/oauth-result-store";
-import { isUnauthenticatedOAuthCallbackPath, makeIsAuthorized } from "./src/serve-shared";
+import {
+  isUnauthenticatedOAuthClientMetadataPath,
+  isUnauthenticatedOAuthPath,
+  makeIsAuthorized,
+} from "./src/serve-shared";
 
 // oxlint-disable-next-line executor/no-json-parse -- boundary: Vite config reads package metadata from package.json
 const rootPackage = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
-) as { version: string; homepage?: string; repository?: string | { url?: string } };
+) as {
+  version: string;
+  homepage?: string;
+  repository?: string | { url?: string };
+};
 
 // oxlint-disable-next-line executor/no-json-parse -- boundary: Vite config reads package metadata from package.json
 const cliPackage = JSON.parse(
@@ -25,13 +35,43 @@ const EXECUTOR_VERSION = cliPackage.version ?? rootPackage.version;
 const EXECUTOR_GITHUB_URL = (
   rootPackage.homepage ??
   repositoryUrl ??
-  "https://github.com/RhysSullivan/executor"
+  "https://github.com/UsefulSoftwareCo/executor"
 )
   .replace(/^git\+/, "")
   .replace(/\.git$/, "");
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const APP_ROOT = fileURLToPath(new URL("../../packages/app/", import.meta.url));
+
+// js-yaml reaches the browser through @executor-js/plugin-openapi's UI, so it
+// belongs in the pre-bundle below. Vite resolves `optimizeDeps.include` from
+// `root`, which here is packages/app, and bun's isolated install keeps js-yaml
+// in the openapi plugin's own node_modules — out of reach of both a plain
+// "js-yaml" specifier and the "<pkg> > <dep>" form from that directory. Point
+// the bare specifier at the package the plugin already resolves, so `root` can
+// name it. It is the same copy either way, so nothing about resolution changes.
+const JS_YAML_DIR = dirname(
+  createRequire(fileURLToPath(new URL("../../packages/plugins/openapi/", import.meta.url))).resolve(
+    "js-yaml",
+  ),
+);
+
+const oauthClientMetadataResponse = (requestUrl: string, webRequest: Request): Response =>
+  new Response(
+    JSON.stringify(
+      oauthClientIdMetadataDocumentFromRequest({
+        requestUrl,
+        webRequest,
+        mountPrefix: "/api",
+      }),
+    ),
+    {
+      headers: {
+        "content-type": "application/json",
+        "cache-control": "public, max-age=300",
+      },
+    },
+  );
 
 /**
  * Vite plugin that forwards /api and /mcp requests to the Effect handlers
@@ -72,10 +112,15 @@ function executorApiPlugin(): Plugin {
       });
       server.middlewares.use(async (req, res, next) => {
         const rawUrl = req.url ?? "/";
-        const isApi = rawUrl.startsWith("/api/") || rawUrl === "/api";
-        const isMcp = rawUrl.startsWith("/mcp");
+        const pathOnly = rawUrl.split("?")[0] ?? "/";
+        const isApi = pathOnly.startsWith("/api/") || pathOnly === "/api";
+        const isMcp = pathOnly === "/mcp" || pathOnly.startsWith("/mcp/");
+        // App-level routes the Effect app serves at root, outside the `/api`
+        // prefix (e.g. `/v1/app/npm/dist-tags`, the update-check the web shell
+        // fetches). Public, like `/api/health` below.
+        const isV1 = pathOnly === "/v1" || pathOnly.startsWith("/v1/");
 
-        if (!isApi && !isMcp) return next();
+        if (!isApi && !isMcp && !isV1) return next();
 
         // Gate parity with the production Bun shell (serve.ts): the vite server
         // is reachable by any local process, so /api and /mcp require the bearer
@@ -84,9 +129,8 @@ function executorApiPlugin(): Plugin {
         // callback. The SPA carries the token from its `?_token`/localStorage
         // bootstrap, so the UI is unaffected; external MCP clients use the
         // daemon port.
-        const pathOnly = rawUrl.split("?")[0] ?? "/";
         const authExempt =
-          pathOnly === "/api/health" || isUnauthenticatedOAuthCallbackPath(pathOnly);
+          pathOnly === "/api/health" || isV1 || isUnauthenticatedOAuthPath(pathOnly);
         if (!authExempt) {
           const presented = req.headers.authorization;
           const authValue = Array.isArray(presented) ? presented[0] : presented;
@@ -125,10 +169,17 @@ function executorApiPlugin(): Plugin {
             } as RequestInit);
 
           let response: Response;
-          if (isMcp) {
+          if (isUnauthenticatedOAuthClientMetadataPath(pathOnly) && req.method === "GET") {
+            response = oauthClientMetadataResponse(rawUrl, webRequest(rawUrl));
+          } else if (isMcp) {
             response = await handlers.mcp.handleRequest(webRequest(rawUrl));
+          } else if (isV1) {
+            // Served at root by the Effect app; forward verbatim (no /api strip).
+            response = await handlers.api.handler(webRequest(rawUrl));
           } else if (pathOnly === "/api/health" && req.method === "GET") {
-            response = new Response("ok", { headers: { "content-type": "text/plain" } });
+            response = new Response("ok", {
+              headers: { "content-type": "text/plain" },
+            });
           } else if (pathOnly.startsWith("/api/mcp-sessions/")) {
             const handler =
               req.method === "GET"
@@ -178,14 +229,40 @@ export default defineConfig({
     outDir: resolve(import.meta.dirname, "dist"),
     emptyOutDir: true,
   },
+  // Deps vite only discovers once a lazy-loaded React chunk actually renders
+  // (e.g. opening the integration Edit sheet, or the MCP/OpenAPI add-source
+  // flow). Discovering one mid-run forces a re-optimize and a full page
+  // reload, which throws away whatever the person was doing — an open sheet
+  // and its form state included. Pre-bundle them at boot so vite never
+  // discovers them mid-run. Keep in sync with apps/host-selfhost and
+  // apps/cloud.
+  optimizeDeps: {
+    include: [
+      "effect/Match",
+      "effect/Predicate",
+      "effect/Exit",
+      "effect/Option",
+      "effect/Cause",
+      "effect/Data",
+      "effect/Schema",
+      "js-yaml",
+    ],
+  },
   define: {
     "import.meta.env.VITE_APP_VERSION": JSON.stringify(EXECUTOR_VERSION),
+    // The local app IS the npm-installed CLI, so its update card shows the npm
+    // upgrade command (the desktop bridge overrides this with a native action).
+    "import.meta.env.VITE_UPGRADE_HINT": JSON.stringify("npm"),
     "import.meta.env.VITE_GITHUB_URL": JSON.stringify(EXECUTOR_GITHUB_URL),
     "import.meta.env.VITE_EXECUTOR_DEV_CLI_CWD": JSON.stringify(REPO_ROOT),
+    "import.meta.env.VITE_EXECUTOR_CIMD_CLIENT_ID_METADATA_BASE_URL": JSON.stringify(
+      process.env.EXECUTOR_CIMD_CLIENT_ID_METADATA_BASE_URL ?? "https://executor.sh",
+    ),
     "process.env.NODE_ENV": JSON.stringify(process.env.NODE_ENV ?? "development"),
   },
   resolve: {
     tsconfigPaths: true,
+    alias: { "js-yaml": JS_YAML_DIR },
   },
   server: {
     port: parseInt(process.env.PORT ?? "5173", 10),

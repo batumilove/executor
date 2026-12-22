@@ -1,14 +1,14 @@
 {
   "name": "@executor-js/sdk",
-  "version": "1.5.18",
-  "homepage": "https://github.com/RhysSullivan/executor/tree/main/packages/core/sdk",
+  "version": "1.6.11",
+  "homepage": "https://github.com/UsefulSoftwareCo/executor/tree/main/packages/core/sdk",
   "bugs": {
-    "url": "https://github.com/RhysSullivan/executor/issues"
+    "url": "https://github.com/UsefulSoftwareCo/executor/issues"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RhysSullivan/executor.git",
+    "url": "git+https://github.com/UsefulSoftwareCo/executor.git",
     "directory": "packages/core/sdk"
   },
   "files": [
@@ -25,7 +25,8 @@
     "./testing": "./src/testing.ts",
     "./migration": "./src/migration-spec.ts",
     "./http-auth": "./src/http-auth/index.ts",
-    "./public-origin": "./src/public-origin.ts"
+    "./public-origin": "./src/public-origin.ts",
+    "./sentry-grouping": "./src/sentry-grouping.ts"
   },
   "publishConfig": {
     "access": "public",
@@ -83,6 +84,12 @@
           "types": "./dist/public-origin.d.ts",
           "default": "./dist/public-origin.js"
         }
+      },
+      "./sentry-grouping": {
+        "import": {
+          "types": "./dist/sentry-grouping.d.ts",
+          "default": "./dist/sentry-grouping.js"
+        }
       }
     }
   },
@@ -96,7 +103,8 @@
     "@executor-js/fumadb": "workspace:*",
     "@standard-schema/spec": "^1.1.0",
     "fractional-indexing": "^3.2.0",
-    "oauth4webapi": "^3.8.5"
+    "oauth4webapi": "^3.8.5",
+    "tldts": "^7.0.28"
   },
   "devDependencies": {
     "@effect/atom-react": "catalog:",

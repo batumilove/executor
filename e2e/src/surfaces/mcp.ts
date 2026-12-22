@@ -98,6 +98,11 @@ export interface McpCallResult {
 export interface McpToolDef {
   readonly name: string;
   readonly description: string;
+  /** The advertised MCP annotations (`readOnlyHint`, `destructiveHint`, …),
+   *  for scenarios that assert on what a harness's native approval reads. */
+  readonly annotations?: Record<string, unknown>;
+  /** The advertised input JSON Schema, verbatim. */
+  readonly inputSchema?: unknown;
 }
 
 /** How a connection surfaces a paused (approval-gated) execution. `browser` is
@@ -160,7 +165,21 @@ export interface McpSurface {
   readonly url: string;
   readonly session: (
     identity: Identity,
-    options?: { readonly elicitationMode?: McpElicitationMode },
+    options?: {
+      readonly elicitationMode?: McpElicitationMode;
+      /** Set `false` to opt this session out of artifacts
+       *  (`?artifacts=false`). Omitted means the product default: the full
+       *  artifact surface. */
+      readonly artifacts?: boolean;
+      /** Set `true` to opt this session into the per-integration
+       *  `search_<integration>` tools (`?search_tools=true`). Omitted means
+       *  the product default: none. */
+      readonly searchTools?: boolean;
+      /** `passthrough` serves search and invoke for the visible catalog
+       *  (`?mode=passthrough`). Omitted means the product default: codemode. */
+      readonly mode?: "codemode" | "passthrough";
+      readonly url?: string;
+    },
   ) => McpSession;
   /**
    * Mint a real MCP bearer headlessly: protected-resource discovery →
@@ -188,6 +207,17 @@ interface TokenResponse {
   readonly access_token?: string;
 }
 
+const jsonFrom = async <T>(response: Response, label: string): Promise<T> => {
+  const text = await response.text();
+  if (!text) {
+    throw new Error(`${label}: empty response body (status ${response.status})`);
+  }
+  if (!response.ok) {
+    throw new Error(`${label}: request failed (status ${response.status}): ${text}`);
+  }
+  return JSON.parse(text) as T;
+};
+
 const mintBearerFlow = async (target: Target, email: string): Promise<string> => {
   const consent = target.mcpConsent?.({
     label: email,
@@ -196,21 +226,31 @@ const mintBearerFlow = async (target: Target, email: string): Promise<string> =>
   if (!consent) throw new Error(`target ${target.name} has no mcpConsent strategy`);
 
   const mcpPath = new URL(target.mcpUrl).pathname;
-  const resource = (await (
-    await fetch(new URL(`/.well-known/oauth-protected-resource${mcpPath}`, target.baseUrl))
-  ).json()) as { authorization_servers?: ReadonlyArray<string> };
+  let resourceResponse = await fetch(
+    new URL(`/.well-known/oauth-protected-resource${mcpPath}`, target.baseUrl),
+  );
+  if (resourceResponse.status === 404) {
+    resourceResponse = await fetch(
+      new URL("/.well-known/oauth-protected-resource", target.baseUrl),
+    );
+  }
+  const resource = await jsonFrom<{ authorization_servers?: ReadonlyArray<string> }>(
+    resourceResponse,
+    "mintBearer: protected-resource metadata",
+  );
   const issuer = resource.authorization_servers?.[0];
   if (!issuer) throw new Error("mintBearer: no authorization server advertised");
-  const metadata = (await (
-    await fetch(new URL("/.well-known/oauth-authorization-server", issuer))
-  ).json()) as {
+  const metadata = await jsonFrom<{
     readonly authorization_endpoint: string;
     readonly token_endpoint: string;
     readonly registration_endpoint: string;
-  };
+  }>(
+    await fetch(new URL("/.well-known/oauth-authorization-server", issuer)),
+    "mintBearer: authorization-server metadata",
+  );
 
   const redirectUri = "http://127.0.0.1:9/callback";
-  const registered = (await (
+  const registered = await jsonFrom<{ readonly client_id: string }>(
     await fetch(metadata.registration_endpoint, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -221,8 +261,9 @@ const mintBearerFlow = async (target: Target, email: string): Promise<string> =>
         response_types: ["code"],
         token_endpoint_auth_method: "none",
       }),
-    })
-  ).json()) as { readonly client_id: string };
+    }),
+    "mintBearer: dynamic client registration",
+  );
 
   const verifier = randomBytes(32).toString("base64url");
   const authorizeUrl = new URL(metadata.authorization_endpoint);
@@ -240,7 +281,7 @@ const mintBearerFlow = async (target: Target, email: string): Promise<string> =>
     redirectUrl: redirectUri,
   });
 
-  const token = (await (
+  const token = await jsonFrom<TokenResponse>(
     await fetch(metadata.token_endpoint, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -251,8 +292,9 @@ const mintBearerFlow = async (target: Target, email: string): Promise<string> =>
         client_id: registered.client_id,
         code_verifier: verifier,
       }),
-    })
-  ).json()) as TokenResponse;
+    }),
+    "mintBearer: token exchange",
+  );
   if (!token.access_token) throw new Error("mintBearer: token exchange returned no token");
   return token.access_token;
 };
@@ -261,19 +303,28 @@ export const makeMcpSurface = (target: Target, runDir?: string): McpSurface => (
   url: target.mcpUrl,
   mintBearer: (email) => Effect.promise(() => mintBearerFlow(target, email)),
   session: (identity, options) => {
-    if (runDir) installTraceparentFetch(target.mcpUrl, runDir);
+    const mcpUrl = options?.url ?? target.mcpUrl;
+    if (runDir) installTraceparentFetch(mcpUrl, runDir);
     // mcporter caches OAuth tokens (and the DCR client) per server NAME, so a
     // constant name would let a later session reuse an earlier identity's token
     // — landing in the wrong org. A unique name per session keeps each
     // identity's OAuth isolated. The traceparent ledger keys off the URL, not
     // this name, so it is unaffected.
     const serverName = `${target.name}-${randomUUID().slice(0, 8)}`;
-    // `browser` mode is selected per the ecosystem convention — an
-    // `?elicitation_mode=` query on the MCP endpoint — so a paused execution
-    // yields an approvalUrl instead of letting the model resume inline.
-    const sessionUrl = options?.elicitationMode
-      ? `${target.mcpUrl}?elicitation_mode=${options.elicitationMode}`
-      : target.mcpUrl;
+    // Per-connection settings ride the MCP endpoint query, the ecosystem
+    // convention: `elicitation_mode` so a paused execution yields an approvalUrl
+    // instead of letting the model resume inline, `artifacts=false` to opt the
+    // session out of the artifact surface, and `search_tools=true` to opt into
+    // the per-integration search tools. All are non-defaults, so a plain
+    // session's URL carries no query at all.
+    const sessionQuery = [
+      ...(options?.elicitationMode ? [`elicitation_mode=${options.elicitationMode}`] : []),
+      ...(options?.artifacts === false ? ["artifacts=false"] : []),
+      ...(options?.searchTools === true ? ["search_tools=true"] : []),
+      ...(options?.mode === "passthrough" ? ["mode=passthrough"] : []),
+    ].join("&");
+    const sessionUrl = sessionQuery ? `${mcpUrl}?${sessionQuery}` : mcpUrl;
+
     let runtimePromise: Promise<Runtime> | undefined;
     let connected = false;
 
@@ -306,14 +357,37 @@ export const makeMcpSurface = (target: Target, runDir?: string): McpSurface => (
         return defs.map((tool: { name: string }) => tool.name);
       });
 
+    // mcporter's `listTools` projects annotations away, so read the raw
+    // client it holds: the same connection (and cached OAuth), the full tool
+    // definition.
     const describeTools = () =>
       Effect.promise(async (): Promise<ReadonlyArray<McpToolDef>> => {
-        const defs = await (await runtime()).listTools(serverName, callOptions);
-        connected = true;
-        return defs.map((tool: { name: string; description?: string }) => ({
-          name: tool.name,
-          description: tool.description ?? "",
-        }));
+        const rt = await runtime();
+        if (!connected) {
+          await rt.listTools(serverName, callOptions);
+          connected = true;
+        }
+        const context = await rt.connect(serverName, {
+          allowCachedAuth: true,
+          oauthSessionOptions: callOptions.oauthSessionOptions,
+        });
+        const out: McpToolDef[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await context.client.listTools(cursor ? { cursor } : undefined);
+          for (const tool of page.tools) {
+            out.push({
+              name: tool.name,
+              description: tool.description ?? "",
+              ...(tool.annotations
+                ? { annotations: tool.annotations as Record<string, unknown> }
+                : {}),
+              inputSchema: tool.inputSchema,
+            });
+          }
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor);
+        return out;
       });
 
     const call = (name: string, args: Record<string, unknown> = {}) =>

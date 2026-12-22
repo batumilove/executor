@@ -39,9 +39,22 @@ export const withLocalServer = (
   cli: CliSurface,
   runDir: string,
   body: (server: ServerHandle) => Effect.Effect<void>,
+  options?: {
+    /** Extra env merged into the `executor web` process, e.g. to force a
+     *  published-version signal for the update check. */
+    readonly env?: Record<string, string>;
+    /** Reuse an existing data dir instead of a throwaway one (and keep it on
+     *  exit) — for durability scenarios that boot the server twice against the
+     *  same persisted state. The caller owns cleanup. */
+    readonly dataDir?: string;
+    /** Terminal cast filename (default "terminal.cast") so multi-boot
+     *  scenarios keep one recording per boot. */
+    readonly castName?: string;
+  },
 ): Effect.Effect<void> =>
   Effect.gen(function* () {
-    const dataDir = mkdtempSync(join(tmpdir(), "executor-local-e2e-"));
+    const ownsDataDir = options?.dataDir === undefined;
+    const dataDir = options?.dataDir ?? mkdtempSync(join(tmpdir(), "executor-local-e2e-"));
 
     let publishUrl!: (url: string) => void;
     const urlReady = new Promise<string>((res) => {
@@ -55,14 +68,33 @@ export const withLocalServer = (
     yield* Effect.all(
       [
         cli.session(
-          ["bun", "run", "dev:cli", "web", "--foreground", "--port", "0"],
+          ["bun", "run", "apps/cli/src/main.ts", "web", "--foreground", "--port", "0"],
           async (term) => {
             markRecordingStart(runDir, "terminal");
             markFocus(runDir, "terminal");
-            const snapshot = await term.screen.waitUntil(
-              (current) => TOKEN_URL.test(current.text),
-              { timeoutMs: 120_000 },
-            );
+            // Capture the latest rendered screen on every poll so a boot that
+            // never prints the URL is still diagnosable: `waitUntil` rejects
+            // with a tail-less "timed out" on its deadline, so without this the
+            // failure tells us nothing about how far boot actually got.
+            let lastText = "";
+            const snapshot = await term.screen
+              .waitUntil(
+                (current) => {
+                  lastText = current.text;
+                  return TOKEN_URL.test(current.text);
+                },
+                // A cold `executor web` runs vite's optimizeDeps before it prints
+                // the URL; 240s leaves headroom for isolated CI cold boots. Kept
+                // BELOW each scenario's test timeout (300s) so that on a slow or
+                // wedged boot THIS error surfaces, with the terminal tail, rather
+                // than racing vitest's generic timeout at the same deadline.
+                { timeoutMs: 240_000 },
+              )
+              .catch((cause: unknown) => {
+                throw new Error(
+                  `executor web --foreground printed no ?_token URL within 240s (${String(cause)}):\n${lastText.slice(-600)}`,
+                );
+              });
             const url = TOKEN_URL.exec(snapshot.text)?.[0];
             if (!url) {
               throw new Error(
@@ -75,11 +107,17 @@ export const withLocalServer = (
             // otherwise the orphaned child wedges the terminal teardown.
             markFocus(runDir, "terminal");
             await term.keyboard.press("Control+C");
+            await term.waitForExit({ timeoutMs: 15_000 });
           },
           {
             cwd: repoRoot,
-            env: { EXECUTOR_DATA_DIR: dataDir, EXECUTOR_SCOPE_DIR: dataDir },
-            record: join(runDir, "terminal.cast"),
+            env: {
+              EXECUTOR_DEV: "1",
+              EXECUTOR_DATA_DIR: dataDir,
+              EXECUTOR_SCOPE_DIR: dataDir,
+              ...options?.env,
+            },
+            record: join(runDir, options?.castName ?? "terminal.cast"),
             viewport: { cols: 120, rows: 40 },
           },
         ),
@@ -95,5 +133,11 @@ export const withLocalServer = (
         }),
       ],
       { concurrency: "unbounded" },
-    ).pipe(Effect.ensuring(Effect.sync(() => rmSync(dataDir, { recursive: true, force: true }))));
+    ).pipe(
+      Effect.ensuring(
+        ownsDataDir
+          ? Effect.sync(() => rmSync(dataDir, { recursive: true, force: true }))
+          : Effect.void,
+      ),
+    );
   });

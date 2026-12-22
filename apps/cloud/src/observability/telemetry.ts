@@ -45,8 +45,46 @@ import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from "@opentelemetry/semantic
 import { env } from "cloudflare:workers";
 import { Effect, Layer } from "effect";
 
+import { SpanHeaderRedactionLive } from "./header-redaction";
+import {
+  CountingSpanExporter,
+  CountingSpanProcessor,
+  OTEL_MAX_SPAN_QUEUE_SIZE,
+  recordForceFlush,
+} from "./memory-metrics";
+import { UrlRedactingSpanProcessor } from "./redact-span-urls";
+
 const SERVICE_NAME = "executor-cloud";
-const SERVICE_VERSION = "1.0.0";
+
+// `service.version` is the Cloudflare Worker version id (from the
+// `version_metadata` binding) so any span links back to the exact deploy in a
+// step-change investigation; "dev" is the documented default for hosts without
+// the binding (local dev, older test workers). `executor.commit_sha` rides
+// along when the host supplies GIT_COMMIT_SHA.
+const serviceVersion = (): string => env.CF_VERSION_METADATA?.id ?? "dev";
+
+// One id per isolate: distinguishes "many isolates each paying a cold cost"
+// from "one isolate is slow", and makes per-isolate cache behavior (JWKS,
+// module caches) measurable from Axiom. The Aug 2026 latency investigation
+// stalled for lack of exactly this attribute.
+//
+// Generated LAZILY on first use, not at module scope: workerd forbids random
+// generation (and I/O) in global scope and Cloudflare's upload validation
+// rejects the whole deploy for it (error 10021). First use is inside
+// `installTracerProvider()` / the telemetry layer build, which both run in a
+// request handler, so the id is still one-per-isolate.
+let isolateInstanceId: string | null = null;
+let isolateStartedAt: number | null = null;
+
+const resourceAttributes = (): Record<string, string | number> => {
+  isolateInstanceId ??= crypto.randomUUID();
+  isolateStartedAt ??= Date.now();
+  return {
+    "service.instance.id": isolateInstanceId,
+    "executor.isolate_started_at": new Date(isolateStartedAt).toISOString(),
+    ...(env.GIT_COMMIT_SHA === undefined ? {} : { "executor.commit_sha": env.GIT_COMMIT_SHA }),
+  };
+};
 
 // Module-scope: one provider per isolate, never shut down. The provider holds
 // the SimpleSpanProcessor + OTLP exporter, so any tracer reference captured by
@@ -58,16 +96,12 @@ const ensureGlobalTracerProvider = (): boolean => {
   provider = new WebTracerProvider({
     resource: resourceFromAttributes({
       [ATTR_SERVICE_NAME]: SERVICE_NAME,
-      [ATTR_SERVICE_VERSION]: SERVICE_VERSION,
+      [ATTR_SERVICE_VERSION]: serviceVersion(),
+      ...resourceAttributes(),
     }),
-    spanProcessors: [
-      // Batch, not Simple: SimpleSpanProcessor issues one synchronous fetch
-      // per span END — a busy MCP request emits dozens of spans, and the
-      // serialized export fetches add seconds of latency inside the request
-      // (enough to flip pause/resume timing in e2e). Batch buffers and
-      // ships on a timer; `ctx.waitUntil(flushTracerProvider())` at the end
-      // of each request still drains the buffer before the isolate exits.
-      new BatchSpanProcessor(
+    spanProcessors: (() => {
+      let countingProcessor: CountingSpanProcessor;
+      const exporter = new CountingSpanExporter(
         new OTLPTraceExporter({
           url: env.AXIOM_TRACES_URL ?? "https://api.axiom.co/v1/traces",
           headers: {
@@ -75,9 +109,29 @@ const ensureGlobalTracerProvider = (): boolean => {
             "X-Axiom-Dataset": env.AXIOM_DATASET ?? "executor-cloud",
           },
         }),
-        { scheduledDelayMillis: 1_000, maxExportBatchSize: 512 },
-      ),
-    ],
+        (spans) => countingProcessor.recordExportAttempt(spans),
+      );
+      // Batch, not Simple: SimpleSpanProcessor issues one synchronous fetch
+      // per span END — a busy MCP request emits dozens of spans, and the
+      // serialized export fetches add seconds of latency inside the request
+      // (enough to flip pause/resume timing in e2e). Batch buffers and
+      // ships on a timer; `ctx.waitUntil(flushTracerProvider())` at the end
+      // of each request still drains the buffer before the isolate exits.
+      countingProcessor = new CountingSpanProcessor(
+        new BatchSpanProcessor(exporter, {
+          scheduledDelayMillis: 1_000,
+          maxExportBatchSize: 512,
+          maxQueueSize: OTEL_MAX_SPAN_QUEUE_SIZE,
+        }),
+        OTEL_MAX_SPAN_QUEUE_SIZE,
+      );
+      // Outermost wrapper: every span the isolate produces passes through here
+      // before it is queued for export, so credential-bearing query parameters
+      // (OAuth `code`/`state` on `/api/oauth/callback`, which Effect's
+      // HttpMiddleware.tracer stamps into `url.full`/`url.query`
+      // unconditionally) are stripped no matter which route emitted the span.
+      return [new UrlRedactingSpanProcessor(countingProcessor)];
+    })(),
   });
   // Skip `provider.register()` — its StackContextManager / W3C propagator
   // setup wires the global OTel context API, but Effect's tracer goes
@@ -92,19 +146,40 @@ const ensureGlobalTracerProvider = (): boolean => {
 // `ctx.waitUntil(flushTracerProvider())` so SimpleSpanProcessor exports
 // survive request termination.
 export const installTracerProvider = (): boolean => ensureGlobalTracerProvider();
-export const flushTracerProvider = (): Promise<void> =>
-  provider ? provider.forceFlush() : Promise.resolve();
+export const flushTracerProvider = async (): Promise<void> => {
+  if (!provider) return;
+  const startedAt = Date.now();
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- observability boundary; preserve forceFlush failure behavior while counting it
+  try {
+    await provider.forceFlush();
+    recordForceFlush(Date.now() - startedAt, false);
+  } catch (error) {
+    recordForceFlush(Date.now() - startedAt, true);
+    // oxlint-disable-next-line executor/no-try-catch-or-throw -- preserve original rejection for waitUntil diagnostics
+    throw error;
+  }
+};
 
 const makeTelemetryLive = (): Layer.Layer<never> =>
-  Layer.unwrap(
-    Effect.sync(() =>
-      ensureGlobalTracerProvider()
-        ? OtelTracer.layerGlobal.pipe(
-            Layer.provide(
-              Resource.layer({ serviceName: SERVICE_NAME, serviceVersion: SERVICE_VERSION }),
-            ),
-          )
-        : Layer.empty,
+  Layer.mergeAll(
+    // Redaction applies even when the exporter is not installed: Effect still
+    // builds spans (and their header attributes) in-memory, and any future
+    // consumer of those spans must never observe an unredacted credential.
+    SpanHeaderRedactionLive,
+    Layer.unwrap(
+      Effect.sync(() =>
+        ensureGlobalTracerProvider()
+          ? OtelTracer.layerGlobal.pipe(
+              Layer.provide(
+                Resource.layer({
+                  serviceName: SERVICE_NAME,
+                  serviceVersion: serviceVersion(),
+                  attributes: resourceAttributes(),
+                }),
+              ),
+            )
+          : Layer.empty,
+      ),
     ),
   );
 

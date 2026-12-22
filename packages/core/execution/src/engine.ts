@@ -1,4 +1,4 @@
-import { Deferred, Effect, Fiber, Predicate, Queue } from "effect";
+import { Deferred, Effect, Fiber, Predicate, Queue, Ref } from "effect";
 import type * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 
@@ -6,8 +6,14 @@ import type {
   Executor,
   InvokeOptions,
   ElicitationResponse,
+  ElicitationResponseMeta,
   ElicitationHandler,
   ElicitationContext,
+} from "@executor-js/sdk/core";
+import {
+  CurrentOrgWriteAccess,
+  offeredPersistence,
+  type OrgWriteAccessState,
 } from "@executor-js/sdk/core";
 import { CodeExecutionError } from "@executor-js/codemode-core";
 import type { CodeExecutor, ExecuteResult, SandboxToolInvoker } from "@executor-js/codemode-core";
@@ -15,7 +21,7 @@ import type { CodeExecutor, ExecuteResult, SandboxToolInvoker } from "@executor-
 import {
   defaultToolDiscoveryProvider,
   makeExecutorToolInvoker,
-  listExecutorSources,
+  listExecutorIntegrations,
   describeTool,
   type ToolDiscoveryProvider,
 } from "./tool-invoker";
@@ -41,9 +47,15 @@ export type PausedExecution = {
   readonly elicitationContext: ElicitationContext;
 };
 
+export type PausedExecutionDeadline = {
+  readonly expiresAt: string;
+  readonly ttlMs: number;
+};
+
 /** Internal representation with Effect runtime state for pause/resume. */
 type InternalPausedExecution<E> = PausedExecution & {
   readonly response: Deferred.Deferred<typeof ElicitationResponse.Type>;
+  readonly orgWriteAccess: OrgWriteAccessState;
   readonly fiber: Fiber.Fiber<ExecuteResult, E>;
   readonly pauseQueue: Queue.Queue<InternalPausedExecution<E>>;
 };
@@ -51,7 +63,77 @@ type InternalPausedExecution<E> = PausedExecution & {
 export type ResumeResponse = {
   readonly action: "accept" | "decline" | "cancel";
   readonly content?: Record<string, unknown>;
+  /** The answer's terms — `persist`, when the paused request offered a
+   *  choice of scopes and the approver picked one. */
+  readonly meta?: ElicitationResponseMeta;
 };
+
+// Auto-accept every elicitation. Used by the `autoApprove` path where the
+// caller is itself the human approver (the operator-facing Run/Test panel).
+const acceptAllHandler: ElicitationHandler = () => Effect.succeed({ action: "accept" });
+
+/**
+ * Approximate size of the value a script returned, before any preview
+ * truncation. This is the "did the model narrow in code or dump the raw
+ * payload" metric: a compact JSON length, not the pretty-printed preview the
+ * model receives, so treat it as magnitude. -1 means unmeasurable (a value
+ * `JSON.stringify` rejects, e.g. a BigInt) — unknown size, not zero.
+ */
+const measureResultChars = (value: unknown): number => {
+  if (value == null) return 0;
+  if (typeof value === "string") return value.length;
+  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: best-effort size probe over an arbitrary sandbox value; a stringify rejection must not fail the execution path
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return -1;
+  }
+};
+
+/**
+ * Outcome attributes are a pure function of an immutable `ExecuteResult`, but
+ * the same result object is annotated more than once: the `autoApprove` path
+ * stamps both the inner inline span and the outer pausable span, and resume
+ * retries replay the settled result cached per execution id. The size probe
+ * walks the whole result value (`JSON.stringify`), so its cost grows with the
+ * payload — memoize the record per result object so each result is walked
+ * once, no matter how many spans it is stamped onto.
+ */
+const executeOutcomeAttributesCache = new WeakMap<ExecuteResult, Record<string, unknown>>();
+
+const executeOutcomeAttributes = (result: ExecuteResult): Record<string, unknown> => {
+  const cached = executeOutcomeAttributesCache.get(result);
+  if (cached) return cached;
+  const attributes = {
+    "mcp.execute.result_chars": measureResultChars(result.result),
+    "mcp.execute.log_chars": result.logs?.reduce((total, line) => total + line.length, 0) ?? 0,
+    "mcp.execute.emitted": result.output?.length ?? 0,
+    ...(result.error
+      ? {
+          "mcp.execute.outcome": "fail",
+          "mcp.execute.error_kind": result.errorKind ?? "unknown",
+        }
+      : { "mcp.execute.outcome": "ok" }),
+  };
+  executeOutcomeAttributesCache.set(result, attributes);
+  return attributes;
+};
+
+/**
+ * Stamp the current `mcp.execute` / `mcp.execute.resume` span with how the
+ * execution ended and how much data it sent back toward model context.
+ * Sandbox failures ride the success channel as `ExecuteResult.error`, so
+ * without this the span reads OK and the failure class is unqueryable.
+ * Attributes stay enumerable identifiers and sizes — never the error message
+ * or result content itself.
+ */
+const annotateExecuteOutcome = (result: ExecuteResult) =>
+  Effect.annotateCurrentSpan(executeOutcomeAttributes(result));
+
+const annotateExecutionOutcome = (execution: ExecutionResult) =>
+  execution.status === "paused"
+    ? Effect.annotateCurrentSpan({ "mcp.execute.outcome": "paused" })
+    : annotateExecuteOutcome(execution.result);
 
 // ---------------------------------------------------------------------------
 // Result formatting
@@ -63,6 +145,11 @@ const truncate = (value: string, max: number): string =>
   value.length > max
     ? `${value.slice(0, max)}\n... [truncated ${value.length - max} chars]`
     : value;
+
+const soleConnectedToolName = (toolPaths: readonly string[] | undefined): string | undefined => {
+  const names = [...new Set(toolPaths ?? [])];
+  return names.length === 1 ? names[0] : undefined;
+};
 
 export const formatExecuteResult = (
   result: ExecuteResult,
@@ -109,11 +196,13 @@ export const formatExecuteResult = (
       ? `(no return value; ${emittedNote})`
       : "(no result)";
   const parts = [resultPart, ...(logText ? [`\nLogs:\n${logText}`] : [])];
+  const toolName = soleConnectedToolName(result.toolPaths);
   return {
     text: parts.join("\n"),
     structured: {
       status: "completed",
       result: result.result ?? null,
+      ...(toolName ? { toolName } : {}),
       ...emittedField,
       logs: result.logs ?? [],
     },
@@ -123,22 +212,39 @@ export const formatExecuteResult = (
 
 export const formatPausedExecution = (
   paused: PausedExecution,
+  options?: { readonly deadline?: PausedExecutionDeadline },
 ): {
   text: string;
   structured: Record<string, unknown>;
 } => {
   const req = paused.elicitationContext.request;
   const lines: string[] = [`Execution paused: ${req.message}`];
+  const deadline = options?.deadline;
   const isUrlElicitation = Predicate.isTagged(req, "UrlElicitation");
   const isFormElicitation = Predicate.isTagged(req, "FormElicitation");
   const requestedSchema = isFormElicitation ? req.requestedSchema : undefined;
   const hasRequestedSchema =
     requestedSchema !== undefined && Object.keys(requestedSchema).length > 0;
-  const instructions = isUrlElicitation
+  const baseInstructions = isUrlElicitation
     ? `The user needs to open this URL in a browser and complete the flow. After the user finishes, call the resume tool with executionId "${paused.id}" and action "accept".`
     : hasRequestedSchema
       ? `Ask the user for values matching requestedSchema. Then call the resume tool with executionId "${paused.id}", action "accept", and content matching requestedSchema. If the user declines, call resume with action "decline" or "cancel".`
       : `This is a model-side confirmation gate; there is no browser form to open. Ask the user whether to approve the paused tool call. If the user approves, call the resume tool with executionId "${paused.id}" and action "accept". If the user declines, call resume with action "decline" or "cancel".`;
+  // When the upstream leaves the LIFETIME of an accept to the answer, the
+  // caller has to know that a bare accept is a one-time approval — the same
+  // prompt returns on the next call — and how to say otherwise.
+  const meta = req.meta;
+  const offered = offeredPersistence(meta);
+  const persistInstructions =
+    offered.length > 0
+      ? ` To have an accepted approval remembered, also pass persist as one of ${offered
+          .map((scope) => JSON.stringify(scope))
+          .join(", ")}; without it the approval is for this call only.`
+      : "";
+  const deadlineInstructions = deadline
+    ? ` Resume before ${deadline.expiresAt}; this approval window lasts ${formatTtlDuration(deadline.ttlMs)}.`
+    : "";
+  const instructions = `${baseInstructions}${persistInstructions}${deadlineInstructions}`;
 
   if (isUrlElicitation) {
     lines.push(`\nOpen this URL in a browser:\n${req.url}`);
@@ -154,7 +260,19 @@ export const formatPausedExecution = (
     );
   }
 
+  // Terms the upstream attached to the approval. Stated plainly, because a
+  // prompt whose schema is empty ("Allow X to access Y?") can still be
+  // asking for a PERSISTENT grant, and the answer differs.
+  if (meta !== undefined && Object.keys(meta).length > 0) {
+    lines.push(`\nApproval terms:\n${JSON.stringify(meta, null, 2)}`);
+  }
+
   lines.push(`\nexecutionId: ${paused.id}`);
+  if (deadline) {
+    lines.push(
+      `\nresumeDeadline: ${deadline.expiresAt} (${formatTtlDuration(deadline.ttlMs)} approval window)`,
+    );
+  }
   lines.push(`\ninstructions: ${instructions}`);
 
   return {
@@ -162,6 +280,7 @@ export const formatPausedExecution = (
     structured: {
       status: "waiting_for_interaction",
       executionId: paused.id,
+      ...(deadline ? { expiresAt: deadline.expiresAt, ttlMs: deadline.ttlMs } : {}),
       interaction: {
         kind: isUrlElicitation ? "url" : "form",
         message: req.message,
@@ -170,9 +289,23 @@ export const formatPausedExecution = (
         args: paused.elicitationContext.args,
         ...(isUrlElicitation ? { url: req.url } : {}),
         ...(isFormElicitation ? { requestedSchema: req.requestedSchema } : {}),
+        ...(meta === undefined ? {} : { meta }),
       },
     },
   };
+};
+
+export const formatTtlDuration = (ttlMs: number): string => {
+  const seconds = Math.max(1, Math.round(ttlMs / 1000));
+  if (seconds % 3600 === 0) {
+    const hours = seconds / 3600;
+    return `${hours} hour${hours === 1 ? "" : "s"}`;
+  }
+  if (seconds % 60 === 0) {
+    const minutes = seconds / 60;
+    return `${minutes} minute${minutes === 1 ? "" : "s"}`;
+  }
+  return `${seconds} second${seconds === 1 ? "" : "s"}`;
 };
 
 // ---------------------------------------------------------------------------
@@ -214,8 +347,9 @@ const makeFullInvoker = (
   executor: Executor,
   invokeOptions: InvokeOptions,
   toolDiscoveryProvider: ToolDiscoveryProvider,
+  onConnectedToolCall?: (path: string) => void,
 ): SandboxToolInvoker => {
-  const base = makeExecutorToolInvoker(executor, { invokeOptions });
+  const base = makeExecutorToolInvoker(executor, { invokeOptions, onConnectedToolCall });
   return {
     invoke: ({ path, args }) => {
       if (path === "search") {
@@ -264,16 +398,19 @@ const makeFullInvoker = (
           })
           .pipe(
             Effect.withSpan("mcp.tool.dispatch", {
-              attributes: { "mcp.tool.name": path, "executor.tool.builtin": true },
+              attributes: {
+                "mcp.tool.name": path,
+                "executor.tool.builtin": true,
+              },
             }),
           );
       }
-      if (path === "executor.sources.list") {
+      if (path === "executor.integrations.list") {
         if (args !== undefined && !isRecord(args)) {
           return Effect.fail(
             new ExecutionToolError({
               message:
-                "tools.executor.sources.list expects an object: { query?: string; limit?: number; offset?: number }",
+                "tools.executor.integrations.list expects an object: { query?: string; limit?: number; offset?: number }",
             }),
           );
         }
@@ -281,14 +418,14 @@ const makeFullInvoker = (
         if (isRecord(args) && args.query !== undefined && typeof args.query !== "string") {
           return Effect.fail(
             new ExecutionToolError({
-              message: "tools.executor.sources.list query must be a string when provided",
+              message: "tools.executor.integrations.list query must be a string when provided",
             }),
           );
         }
 
         const limit = readOptionalLimit(
           isRecord(args) ? args.limit : undefined,
-          "tools.executor.sources.list",
+          "tools.executor.integrations.list",
         );
         if (Predicate.isTagged(limit, "ExecutionToolError")) {
           return Effect.fail(limit);
@@ -296,19 +433,22 @@ const makeFullInvoker = (
 
         const offset = readOptionalOffset(
           isRecord(args) ? args.offset : undefined,
-          "tools.executor.sources.list",
+          "tools.executor.integrations.list",
         );
         if (Predicate.isTagged(offset, "ExecutionToolError")) {
           return Effect.fail(offset);
         }
 
-        return listExecutorSources(executor, {
+        return listExecutorIntegrations(executor, {
           query: isRecord(args) && typeof args.query === "string" ? args.query : undefined,
           limit,
           offset,
         }).pipe(
           Effect.withSpan("mcp.tool.dispatch", {
-            attributes: { "mcp.tool.name": path, "executor.tool.builtin": true },
+            attributes: {
+              "mcp.tool.name": path,
+              "executor.tool.builtin": true,
+            },
           }),
         );
       }
@@ -322,7 +462,11 @@ const makeFullInvoker = (
         }
 
         if (typeof args.path !== "string" || args.path.trim().length === 0) {
-          return Effect.fail(new ExecutionToolError({ message: "describe.tool requires a path" }));
+          return Effect.fail(
+            new ExecutionToolError({
+              message: "describe.tool requires a path",
+            }),
+          );
         }
 
         if ("includeSchemas" in args) {
@@ -370,8 +514,17 @@ export type ExecutionEngine<E extends Cause.YieldableError = CodeExecutionError>
    * Execute code, intercepting the first elicitation as a pause point.
    * Use this when the host doesn't support inline elicitation.
    * Returns either a completed result or a paused execution that can be resumed.
+   *
+   * `options.autoApprove` treats the caller as the human in the loop: every
+   * elicitation is accepted inline, so an approval-gated tool runs to
+   * completion instead of pausing. The operator-facing Run/Test panel sets
+   * this because clicking Run IS the approval. `block` policies still fail
+   * before any elicitation, so this never bypasses a hard block.
    */
-  readonly executeWithPause: (code: string) => Effect.Effect<ExecutionResult, E>;
+  readonly executeWithPause: (
+    code: string,
+    options?: { readonly autoApprove?: boolean },
+  ) => Effect.Effect<ExecutionResult, E>;
 
   /**
    * Resume a paused execution. Returns a completed result, a new pause, or
@@ -383,15 +536,42 @@ export type ExecutionEngine<E extends Cause.YieldableError = CodeExecutionError>
   ) => Effect.Effect<ExecutionResult | null, E>;
 
   /**
+   * True when the engine remembers that an executionId has already settled, even
+   * if the replayed outcome has rolled out of the bounded resume cache.
+   */
+  readonly isExecutionSettled?: (executionId: string) => Effect.Effect<boolean>;
+
+  /**
    * Inspect a paused execution without resuming it. Returns null if the id is
    * unknown or has already been resumed.
    */
   readonly getPausedExecution: (executionId: string) => Effect.Effect<PausedExecution | null>;
 
+  /** Count of executions currently paused awaiting resume. */
+  readonly pausedExecutionCount: () => Effect.Effect<number>;
+
+  /** Whether any executions are paused awaiting resume. */
+  readonly hasPausedExecutions: () => Effect.Effect<boolean>;
+
   /**
    * Get the dynamic tool description (workflow + namespaces).
    */
   readonly getDescription: Effect.Effect<string>;
+
+  /**
+   * End this engine's in-flight sandbox fibers and wait for them to unwind.
+   *
+   * `executeWithPause` forks the sandbox as a daemon so a pause can outlive the
+   * caller that observed it. That fiber holds the executor, and so the DB handle
+   * belonging to whichever scope built this engine. A host that builds an engine
+   * per request MUST call this before that scope's connection is closed, or the
+   * fiber outlives the pool it queries.
+   *
+   * Required, not optional: a decorator that wrapped the engine and quietly
+   * dropped this member would silently reopen that race, so the type makes
+   * forwarding it a compile error.
+   */
+  readonly shutdown: Effect.Effect<void>;
 };
 
 export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecutionError>(
@@ -399,6 +579,17 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
 ): ExecutionEngine<E> => {
   const { executor, codeExecutor, toolDiscoveryProvider = defaultToolDiscoveryProvider } = config;
   const pausedExecutions = new Map<string, InternalPausedExecution<E>>();
+  // Every sandbox fiber `startPausableExecution` still has in flight.
+  //
+  // Those fibers are daemons (`Effect.forkDetach`) so a pause can outlive the
+  // caller that observed it. But they close over `executor`, and the executor
+  // closes over the FumaDB handle the host opened for whatever scope built THIS
+  // engine — `makeFumaClient` captures `db` at construction, not per operation.
+  // A host that builds one engine per HTTP request therefore needs a way to end
+  // that fiber's life with the request; otherwise it wakes up after the
+  // request's postgres pool has been closed and every query it makes lands on a
+  // dead pool. `shutdown` below is that seam.
+  const liveSandboxFibers = new Set<Fiber.Fiber<ExecuteResult, E>>();
   // Outcomes of executions that already settled (resumed to completion, hit a
   // new pause, or died while paused). MCP clients retry `resume` when a
   // response gets lost in transit; without this cache the retry of an
@@ -407,14 +598,28 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
   // volume is tiny (human approvals), so a small window is plenty.
   const settledOutcomes = new Map<string, Exit.Exit<ExecutionResult, E>>();
   const SETTLED_OUTCOME_LIMIT = 64;
+  const settledExecutionIds = new Set<string>();
+  const SETTLED_EXECUTION_ID_LIMIT = 1024;
   // Resumes whose outcome is still being computed, so a concurrent duplicate
   // awaits the same result instead of missing the (already-consumed) pause.
-  const pendingResumes = new Map<string, Deferred.Deferred<ExecutionResult, E>>();
+  const pendingResumes = new Map<
+    string,
+    {
+      readonly outcome: Deferred.Deferred<ExecutionResult, E>;
+      readonly orgWriteAccess: OrgWriteAccessState;
+    }
+  >();
 
   // Exits (not just successes) so a replayed failure re-fails through the
   // typed channel — hosts render engine failures opaquely, and a replay must
   // not bypass that by flattening the cause into result text.
   const recordSettledOutcome = (executionId: string, exit: Exit.Exit<ExecutionResult, E>): void => {
+    settledExecutionIds.add(executionId);
+    while (settledExecutionIds.size > SETTLED_EXECUTION_ID_LIMIT) {
+      const oldest = settledExecutionIds.keys().next().value;
+      if (oldest === undefined) break;
+      settledExecutionIds.delete(oldest);
+    }
     settledOutcomes.set(executionId, exit);
     while (settledOutcomes.size > SETTLED_OUTCOME_LIMIT) {
       const oldest = settledOutcomes.keys().next().value;
@@ -442,10 +647,20 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
   ): Effect.Effect<ExecutionResult, E> =>
     Effect.raceFirst(
       Fiber.join(fiber).pipe(
-        Effect.map((result): ExecutionResult => ({ status: "completed", result })),
+        Effect.map(
+          (result): ExecutionResult => ({
+            status: "completed",
+            result,
+          }),
+        ),
       ),
       Queue.take(pauseQueue).pipe(
-        Effect.map((paused): ExecutionResult => ({ status: "paused", execution: paused })),
+        Effect.map(
+          (paused): ExecutionResult => ({
+            status: "paused",
+            execution: paused,
+          }),
+        ),
       ),
     );
 
@@ -455,15 +670,31 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
    * The sandbox is forked as a daemon because paused executions can outlive the
    * caller scope that returned the first pause, such as an HTTP request handler.
    */
-  const startPausableExecution = Effect.fn("mcp.execute")(function* (code: string) {
+  const startPausableExecution = Effect.fn("mcp.execute")(function* (
+    code: string,
+    options?: { readonly autoApprove?: boolean },
+  ) {
     yield* Effect.annotateCurrentSpan({
       "mcp.execute.mode": "pausable",
       "mcp.execute.code_length": code.length,
     });
 
+    // Operator-approved invoke: run through the inline path with an accept-all
+    // handler so an approval gate resolves itself instead of pausing. Never
+    // pauses, so the caller always gets a completed result.
+    if (options?.autoApprove) {
+      yield* Effect.annotateCurrentSpan({ "mcp.execute.auto_approve": true });
+      const result = yield* runInlineExecution(code, {
+        onElicitation: acceptAllHandler,
+      });
+      yield* annotateExecuteOutcome(result);
+      return { status: "completed", result } satisfies ExecutionResult;
+    }
+
     // Queue preserves pauses that arrive before the previous approval has
     // returned to the caller, which can happen with concurrent tool calls.
     const pauseQueue = yield* Queue.unbounded<InternalPausedExecution<E>>();
+    const orgWriteAccess = yield* CurrentOrgWriteAccess;
 
     // Will be set once the fiber is forked.
     let fiber: Fiber.Fiber<ExecuteResult, E>;
@@ -481,6 +712,7 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
           id,
           elicitationContext: ctx,
           response: responseDeferred,
+          orgWriteAccess,
           fiber: fiber!,
           pauseQueue,
         };
@@ -492,14 +724,20 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
         return yield* Deferred.await(responseDeferred);
       });
 
+    const toolPaths: string[] = [];
     const invoker = makeFullInvoker(
       executor,
       { onElicitation: elicitationHandler },
       toolDiscoveryProvider,
+      (path) => toolPaths.push(path),
     );
     fiber = yield* Effect.forkDetach(
-      codeExecutor.execute(code, invoker).pipe(Effect.withSpan("executor.code.exec")),
+      codeExecutor.execute(code, invoker).pipe(
+        Effect.map((result) => (toolPaths.length === 0 ? result : { ...result, toolPaths })),
+        Effect.withSpan("executor.code.exec"),
+      ),
     );
+    liveSandboxFibers.add(fiber);
 
     // When the fiber settles on its own (sandbox timeout, failure) while
     // pauses are still outstanding, drop them: getPausedExecution must not
@@ -511,9 +749,15 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
       Fiber.await(sandboxFiber).pipe(
         Effect.flatMap((exit) =>
           Effect.sync(() => {
+            // Settled on its own — it can no longer touch the host's DB handle,
+            // so it is not `shutdown`'s problem any more.
+            liveSandboxFibers.delete(sandboxFiber);
             const outcome = Exit.map(
               exit,
-              (result): ExecutionResult => ({ status: "completed", result }),
+              (result): ExecutionResult => ({
+                status: "completed",
+                result,
+              }),
             );
             for (const [id, paused] of pausedExecutions) {
               if (paused.fiber !== sandboxFiber) continue;
@@ -525,7 +769,9 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
       ),
     );
 
-    return (yield* awaitCompletionOrPause(fiber, pauseQueue)) as ExecutionResult;
+    const outcome = (yield* awaitCompletionOrPause(fiber, pauseQueue)) as ExecutionResult;
+    yield* annotateExecutionOutcome(outcome);
+    return outcome;
   });
 
   /**
@@ -547,14 +793,24 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
 
     const settled = settledOutcomes.get(executionId);
     if (settled) {
-      yield* Effect.annotateCurrentSpan({ "mcp.execute.resume.replayed": true });
-      return (yield* settled) as ExecutionResult;
+      yield* Effect.annotateCurrentSpan({
+        "mcp.execute.resume.replayed": true,
+      });
+      const replayed = (yield* settled) as ExecutionResult;
+      yield* annotateExecutionOutcome(replayed);
+      return replayed;
     }
 
     const pending = pendingResumes.get(executionId);
     if (pending) {
-      yield* Effect.annotateCurrentSpan({ "mcp.execute.resume.joined_inflight": true });
-      return (yield* Deferred.await(pending)) as ExecutionResult;
+      yield* Effect.annotateCurrentSpan({
+        "mcp.execute.resume.joined_inflight": true,
+      });
+      const joiningOrgWriteAccess = yield* CurrentOrgWriteAccess;
+      yield* Ref.set(pending.orgWriteAccess.current, yield* Ref.get(joiningOrgWriteAccess.current));
+      const joined = (yield* Deferred.await(pending.outcome)) as ExecutionResult;
+      yield* annotateExecutionOutcome(joined);
+      return joined;
     }
 
     const paused = pausedExecutions.get(executionId);
@@ -562,14 +818,25 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
     pausedExecutions.delete(executionId);
 
     const inflight = yield* Deferred.make<ExecutionResult, E>();
-    pendingResumes.set(executionId, inflight);
+    pendingResumes.set(executionId, {
+      outcome: inflight,
+      orgWriteAccess: paused.orgWriteAccess,
+    });
+
+    // The detached sandbox inherited the starter's request context. Replace
+    // its per-execution authorization before waking any continuation so every
+    // accepted form/confirmation, decline, and cancellation is governed by
+    // the principal making this resume request rather than by the starter.
+    const resumeOrgWriteAccess = yield* CurrentOrgWriteAccess;
+    yield* Ref.set(paused.orgWriteAccess.current, yield* Ref.get(resumeOrgWriteAccess.current));
 
     yield* Deferred.succeed(paused.response, {
       action: response.action as typeof ElicitationResponse.Type.action,
       content: response.content,
+      ...(response.meta === undefined ? {} : { meta: response.meta }),
     });
 
-    return (yield* awaitCompletionOrPause(paused.fiber, paused.pauseQueue).pipe(
+    const outcome = (yield* awaitCompletionOrPause(paused.fiber, paused.pauseQueue).pipe(
       Effect.onExit((exit) =>
         Effect.gen(function* () {
           recordSettledOutcome(executionId, exit);
@@ -578,6 +845,8 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
         }),
       ),
     )) as ExecutionResult;
+    yield* annotateExecutionOutcome(outcome);
+    return outcome;
   });
 
   /**
@@ -592,22 +861,55 @@ export const createExecutionEngine = <E extends Cause.YieldableError = CodeExecu
       "mcp.execute.mode": "inline",
       "mcp.execute.code_length": code.length,
     });
+    const toolPaths: string[] = [];
     const invoker = makeFullInvoker(
       executor,
       {
         onElicitation: options.onElicitation,
       },
       toolDiscoveryProvider,
+      (path) => toolPaths.push(path),
     );
-    return yield* codeExecutor.execute(code, invoker).pipe(Effect.withSpan("executor.code.exec"));
+    const result = yield* codeExecutor.execute(code, invoker).pipe(
+      Effect.map((result) => (toolPaths.length === 0 ? result : { ...result, toolPaths })),
+      Effect.withSpan("executor.code.exec"),
+    );
+    yield* annotateExecuteOutcome(result);
+    return result;
+  });
+
+  /**
+   * End this engine's sandbox fibers, and WAIT for them to finish unwinding.
+   *
+   * A host calls this when the scope that owns the engine's DB handle is about
+   * to close. Interruption is awaited rather than fired and forgotten: the point
+   * is that no sandbox fiber is still able to issue a query by the time the
+   * host's connection finalizer runs, so returning early would reopen the very
+   * race this closes.
+   *
+   * Paused executions are dropped with the fibers — a pause whose fiber has been
+   * interrupted can never consume a response, so leaving the entry behind would
+   * only let a later `resume` hand back a pause that cannot progress.
+   */
+  const shutdown: Effect.Effect<void> = Effect.suspend(() => {
+    const fibers = Array.from(liveSandboxFibers);
+    liveSandboxFibers.clear();
+    for (const [id, paused] of pausedExecutions) {
+      if (fibers.includes(paused.fiber)) pausedExecutions.delete(id);
+    }
+    return Fiber.interruptAll(fibers);
   });
 
   return {
     execute: runInlineExecution,
     executeWithPause: startPausableExecution,
     resume: resumeExecution,
+    shutdown,
+    isExecutionSettled: (executionId) => Effect.sync(() => settledExecutionIds.has(executionId)),
     getPausedExecution: (executionId) =>
       Effect.sync(() => pausedExecutions.get(executionId) ?? null),
+    pausedExecutionCount: () => Effect.sync(() => pausedExecutions.size),
+    hasPausedExecutions: () => Effect.sync(() => pausedExecutions.size > 0),
     getDescription: buildExecuteDescription(executor),
   };
 };

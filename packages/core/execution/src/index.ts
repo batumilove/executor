@@ -2,20 +2,36 @@ export {
   createExecutionEngine,
   formatExecuteResult,
   formatPausedExecution,
+  formatTtlDuration,
   type ExecutionEngine,
   type ExecutionEngineConfig,
   type ExecutionResult,
   type PausedExecution,
+  type PausedExecutionDeadline,
   type ResumeResponse,
 } from "./engine";
 
-export { buildExecuteDescription } from "./description";
+export {
+  buildExecuteDescription,
+  parseIntegrationInventory,
+  INTEGRATION_INVENTORY_HEADER,
+} from "./description";
+export {
+  EXECUTE_SKILL,
+  CREATE_ARTIFACT_SKILL,
+  SKILLS,
+  findSkill,
+  renderSkillsIndex,
+  skillCatalogFor,
+  type Skill,
+} from "./skills";
+export { PROVIDED_GLOBAL_NAMES } from "./provided-globals";
 export { ExecutionToolError } from "./errors";
 export {
   defaultToolDiscoveryProvider,
   makeExecutorToolInvoker,
   searchTools,
-  listExecutorSources,
+  listExecutorIntegrations,
   describeTool,
   type ToolDiscoveryInput,
   type ToolDiscoveryProvider,

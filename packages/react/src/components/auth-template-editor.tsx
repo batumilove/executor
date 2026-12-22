@@ -31,9 +31,14 @@ export type AuthTemplateEditorValue =
   | { readonly kind: "apikey"; readonly placements: readonly Placement[] }
   | {
       readonly kind: "oauth";
+      /** Display label of the stored method, carried through untouched so an
+       *  editor round-trip doesn't strip it. Not edited here. */
+      readonly label?: string;
       readonly authorizationUrl: string;
       readonly tokenUrl: string;
+      readonly resource?: string | null;
       readonly scopes: readonly string[];
+      readonly supportsClientIdMetadataDocument?: boolean;
     };
 
 export interface AuthTemplateEditorPreset {
@@ -89,8 +94,8 @@ export interface AuthTemplateEditorProps {
    *  tabs. Clicking a pill applies its value as an editable default. */
   readonly presets?: readonly AuthTemplateEditorPreset[];
   /** Some integrations, notably MCP, discover OAuth metadata from the server at
-   *  connection time. In that case the add form should declare OAuth but not
-   *  expose editable provider URLs/scopes that are not persisted. */
+   *  connection time. In that case the add form should declare OAuth without
+   *  editable provider URLs or scopes. */
   readonly oauthMetadata?: "editable" | "discovered";
 }
 

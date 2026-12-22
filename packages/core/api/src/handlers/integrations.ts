@@ -15,6 +15,7 @@ const toResponse = (i: Integration) => ({
   canRefresh: i.canRefresh,
   authMethods: i.authMethods,
   ...(i.displayUrl ? { displayUrl: i.displayUrl } : {}),
+  ...(i.family ? { family: i.family } : {}),
 });
 
 export const IntegrationsHandlers = HttpApiBuilder.group(ExecutorApi, "integrations", (handlers) =>
@@ -77,6 +78,31 @@ export const IntegrationsHandlers = HttpApiBuilder.group(ExecutorApi, "integrati
             name: r.name,
             slug: r.slug,
           }));
+        }),
+      ),
+    )
+    .handle("healthCheckGet", ({ params: path }) =>
+      capture(
+        Effect.gen(function* () {
+          const executor = yield* ExecutorService;
+          return yield* executor.integrations.healthCheck.get(path.slug);
+        }),
+      ),
+    )
+    .handle("healthCheckCandidates", ({ params: path }) =>
+      capture(
+        Effect.gen(function* () {
+          const executor = yield* ExecutorService;
+          return yield* executor.integrations.healthCheck.candidates(path.slug);
+        }),
+      ),
+    )
+    .handle("healthCheckSet", ({ params: path, payload }) =>
+      capture(
+        Effect.gen(function* () {
+          const executor = yield* ExecutorService;
+          yield* executor.integrations.healthCheck.set(path.slug, payload.spec);
+          return { ok: true };
         }),
       ),
     ),

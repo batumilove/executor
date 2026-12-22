@@ -1,11 +1,15 @@
-import { Link, Outlet, useLocation, useParams } from "@tanstack/react-router";
+import { Link, Outlet, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
+import { BookOpen, Command, ExternalLink, PlusIcon } from "lucide-react";
 import type { Integration } from "@executor-js/sdk/shared";
 import { integrationsOptimisticAtom } from "../api/atoms";
+import { trackEvent } from "../api/analytics";
+import { WorkspaceAdminHint } from "../components/workspace-admin-hint";
 import { Button } from "../components/button";
 import { Skeleton } from "../components/skeleton";
+import { SidebarUpdateCard } from "../components/update-card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -19,8 +23,10 @@ import {
   integrationPresetIconUrl,
 } from "../components/integration-favicon";
 import { CommandPalette } from "../components/command-palette";
-import { useIntegrationPlugins } from "@executor-js/sdk/client";
+import { Wordmark } from "../components/wordmark";
+import { useClientPlugins, useIntegrationPlugins } from "@executor-js/sdk/client";
 import { useAuth } from "./auth-context";
+import { useCanCreateWorkspaceConnections } from "./use-admin-nav";
 
 // ---------------------------------------------------------------------------
 // Shared multiplayer shell (cloud + self-host).
@@ -28,7 +34,7 @@ import { useAuth } from "./auth-context";
 // Provider-neutral: identity comes from the shared `useAuth()` seam. The bits
 // that genuinely differ per product are injected:
 //   - `onSignOut`     how the session is ended (WorkOS logout vs Better Auth)
-//   - `orgMenuSlot`   org switcher / create-org (cloud only)
+//   - `orgMenuSlot`   org switcher (cloud only)
 //   - `supportSlot`   support dialog button (cloud only)
 //   - `navItems`      which sections show (e.g. cloud adds Billing)
 // Everything visual is identical so both products look the same.
@@ -46,13 +52,38 @@ export const defaultShellNavItems: ReadonlyArray<ShellNavItem> = [
   { to: "/", label: "Integrations" },
   { to: "/secrets", label: "Providers" },
   { to: "/policies", label: "Policies" },
+  { to: "/toolkits", label: "Toolkits" },
+  { to: "/artifacts", label: "Artifacts" },
 ];
+
+/** Canonical public docs (Mintlify). Same-origin on cloud (executor.sh proxies
+ *  `/docs`); the correct external target for self-host / Cloudflare / local,
+ *  whose `/docs` is Swagger UI rather than the product docs. Hosts can override
+ *  via {@link ShellProps.docsUrl}. */
+export const DEFAULT_DOCS_URL = "https://executor.sh/docs";
+
+// The build version, surfaced in the sidebar footer so self-hosters can see
+// what they're running (and sanity-check the update card). Undefined on builds
+// that don't inject it (e.g. cloud) — then the line is hidden.
+const APP_VERSION = (
+  import.meta as ImportMeta & { readonly env?: { readonly VITE_APP_VERSION?: string } }
+).env?.VITE_APP_VERSION;
 
 // Scope-relative path -> the route id under the optional org segment
 // ("/" -> "/{-$orgSlug}", "/policies" -> "/{-$orgSlug}/policies"). Loosely
 // typed on purpose: host-specific items ("/admin", "/billing") resolve against
 // the host's own route tree, which this package can't see.
 const orgScopedTo = (to: string): string => (to === "/" ? "/{-$orgSlug}" : `/{-$orgSlug}${to}`);
+
+const normalizePluginPagePath = (path: string): string => {
+  if (!path || path === "/") return "/";
+  return path.startsWith("/") ? path : `/${path}`;
+};
+
+const pluginPageNavPath = (pluginId: string, path: string): string => {
+  const normalized = normalizePluginPagePath(path);
+  return normalized === "/" ? `/plugins/${pluginId}/` : `/plugins/${pluginId}${normalized}`;
+};
 
 /** The pathname with the active org-slug prefix stripped, for active-state
  *  comparisons against scope-relative paths. */
@@ -71,10 +102,12 @@ export interface ShellProps {
   readonly onSignOut: () => void | Promise<void>;
   /** Nav sections; defaults to {@link defaultShellNavItems}. */
   readonly navItems?: ReadonlyArray<ShellNavItem>;
-  /** Injected into the account dropdown — cloud's org switcher / create-org. */
+  /** Injected into the account dropdown — cloud's org switcher. */
   readonly orgMenuSlot?: ReactNode;
   /** Injected support button above the account footer (cloud). */
   readonly supportSlot?: ReactNode;
+  /** Docs link target; defaults to {@link DEFAULT_DOCS_URL}. Opens in a new tab. */
+  readonly docsUrl?: string;
   /** Replaces the routed `<Outlet />` (the org-slug gate's in-shell 404). */
   readonly content?: ReactNode;
 }
@@ -83,11 +116,8 @@ export interface ShellProps {
 
 function Brand(props: { onNavigate?: () => void }) {
   return (
-    <Link to="/{-$orgSlug}" onClick={props.onNavigate} className="flex items-center gap-1.5">
-      <span className="font-display text-base tracking-tight text-foreground">executor</span>
-      <span className="rounded-sm bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-primary">
-        Beta
-      </span>
+    <Link to="/{-$orgSlug}" onClick={props.onNavigate} className="flex items-center">
+      <Wordmark />
     </Link>
   );
 }
@@ -108,6 +138,45 @@ function NavItem(props: { to: string; label: string; active: boolean; onNavigate
     >
       {props.label}
     </Link>
+  );
+}
+
+// ── DocsLink ───────────────────────────────────────────────────────────────
+
+/** External link to the documentation. Lives in the sidebar footer (always
+ *  visible, outside the scrollable nav) so docs are reachable from inside the
+ *  app, not only the marketing site. */
+function DocsLink(props: { href: string; onNavigate?: () => void }) {
+  return (
+    <a
+      href={props.href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={() => {
+        trackEvent("docs_opened", { surface: "sidebar" });
+        props.onNavigate?.();
+      }}
+      className="group flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-sidebar-foreground transition-colors hover:bg-sidebar-active/60 hover:text-foreground"
+    >
+      <BookOpen className="size-4 shrink-0" />
+      <span className="flex-1">Docs</span>
+      <ExternalLink className="size-3 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100" />
+    </a>
+  );
+}
+
+function CommandsButton(props: { onOpen: () => void }) {
+  return (
+    // oxlint-disable-next-line react/forbid-elements
+    <button
+      type="button"
+      onClick={props.onOpen}
+      className="group flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-sidebar-foreground transition-colors hover:bg-sidebar-active/60 hover:text-foreground"
+    >
+      <Command className="size-4 shrink-0" />
+      <span className="flex-1 text-left">Commands</span>
+      <span className="font-mono text-[11px] text-muted-foreground">⌘K</span>
+    </button>
   );
 }
 
@@ -163,6 +232,7 @@ function IntegrationList(props: { pathname: string; onNavigate?: () => void }) {
                     { id: slug, kind: integration.kind, name, url: integration.displayUrl },
                     integrationPlugins,
                   )}
+                  integrationId={slug}
                   url={
                     integration.displayUrl ??
                     integrationInferredUrl({ id: slug, name }) ??
@@ -273,9 +343,29 @@ function UserFooter(props: Pick<ShellProps, "onSignOut" | "orgMenuSlot">) {
 // ── SidebarContent ───────────────────────────────────────────────────────
 
 function SidebarContent(
-  props: ShellProps & { pathname: string; onNavigate?: () => void; showBrand?: boolean },
+  props: ShellProps & {
+    pathname: string;
+    onNavigate?: () => void;
+    showBrand?: boolean;
+    onOpenCommands: () => void;
+    onOpenIntegrationConnect: () => void;
+  },
 ) {
-  const navItems = props.navItems ?? defaultShellNavItems;
+  const plugins = useClientPlugins();
+  const canCreateIntegration = useCanCreateWorkspaceConnections();
+  const pluginNavItems = plugins.flatMap((plugin) =>
+    (plugin.pages ?? []).flatMap((page) =>
+      page.nav
+        ? [
+            {
+              to: pluginPageNavPath(plugin.id, page.path),
+              label: page.nav.label,
+            },
+          ]
+        : [],
+    ),
+  );
+  const navItems = [...(props.navItems ?? defaultShellNavItems), ...pluginNavItems];
   return (
     <>
       {props.showBrand !== false && (
@@ -295,12 +385,38 @@ function SidebarContent(
           />
         ))}
 
-        <div className="mt-5 mb-1 px-2.5 text-xs font-medium uppercase tracking-widest text-muted-foreground">
+        <div className="mt-5 mb-1 flex items-center justify-between px-2.5 text-xs font-medium uppercase tracking-widest text-muted-foreground">
           <span>Integrations</span>
+          <WorkspaceAdminHint allowed={canCreateIntegration}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              disabled={!canCreateIntegration}
+              aria-label="Browse integrations"
+              title="Browse integrations"
+              onClick={props.onOpenIntegrationConnect}
+              className="-my-1 text-muted-foreground hover:bg-sidebar-active/60 hover:text-foreground"
+            >
+              <PlusIcon className="size-3.5" />
+            </Button>
+          </WorkspaceAdminHint>
         </div>
 
         <IntegrationList pathname={props.pathname} onNavigate={props.onNavigate} />
       </nav>
+
+      <SidebarUpdateCard />
+
+      <div className="shrink-0 border-t border-sidebar-border p-2">
+        <CommandsButton onOpen={props.onOpenCommands} />
+        <DocsLink href={props.docsUrl ?? DEFAULT_DOCS_URL} onNavigate={props.onNavigate} />
+        {APP_VERSION && (
+          <p className="px-2.5 pt-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+            v{APP_VERSION}
+          </p>
+        )}
+      </div>
 
       {props.supportSlot && <div className="shrink-0 px-2 pb-2">{props.supportSlot}</div>}
 
@@ -315,6 +431,14 @@ export function Shell(props: ShellProps) {
   const pathname = useScopeRelativePathname();
   const lastPathname = useRef(pathname);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const navigate = useNavigate();
+  // The connect dialog became the full-page picker; the sidebar affordance
+  // navigates instead of opening a modal.
+  const openIntegrationBrowse = () => {
+    trackEvent("integration_browse_opened", { via: "sidebar" });
+    void navigate({ to: "/{-$orgSlug}/integrations/browse" });
+  };
   if (lastPathname.current !== pathname) {
     lastPathname.current = pathname;
     if (mobileSidebarOpen) setMobileSidebarOpen(false);
@@ -331,10 +455,15 @@ export function Shell(props: ShellProps) {
 
   return (
     <div className="flex h-screen overflow-hidden">
-      <CommandPalette />
+      <CommandPalette open={commandPaletteOpen} onOpenChange={setCommandPaletteOpen} />
       {/* Desktop sidebar */}
       <aside className="hidden w-52 shrink-0 border-r border-sidebar-border bg-sidebar md:flex md:flex-col lg:w-56">
-        <SidebarContent {...props} pathname={pathname} />
+        <SidebarContent
+          {...props}
+          pathname={pathname}
+          onOpenCommands={() => setCommandPaletteOpen(true)}
+          onOpenIntegrationConnect={openIntegrationBrowse}
+        />
       </aside>
 
       {/* Mobile sidebar overlay */}
@@ -373,6 +502,14 @@ export function Shell(props: ShellProps) {
               pathname={pathname}
               onNavigate={() => setMobileSidebarOpen(false)}
               showBrand={false}
+              onOpenCommands={() => {
+                setMobileSidebarOpen(false);
+                setCommandPaletteOpen(true);
+              }}
+              onOpenIntegrationConnect={() => {
+                setMobileSidebarOpen(false);
+                openIntegrationBrowse();
+              }}
             />
           </div>
         </div>

@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Keep the front Worker's local bindings for the routing tests. This fork
+  // has no public zone routes or Worker deployment workflow.
+  "name": "executor-cloud-edge",
+  "compatibility_date": "2025-04-01",
+  "main": "src/edge/front.ts",
+  "workers_dev": false,
+  "preview_urls": false,
+  // No `placement`, on purpose: this Worker exists to run where the request
+  // lands. `executor-cloud` stays placed for v1's own requests.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+  },
+  "logpush": true,
+  // The same Workers and v2 settings as `executor-cloud`'s wrangler.jsonc,
+  // which keeps its own copy of the edge. src/edge/production-config.test.ts
+  // fails when the two differ.
+  "services": [
+    {
+      "binding": "MARKETING",
+      "service": "executor-marketing",
+    },
+    {
+      "binding": "V2",
+      "service": "executor-next-marketing-v2",
+    },
+  ],
+  "vars": {
+    "V2_SIGN_UP_URL": "https://app.executor.sh/login?mode=signup",
+    "V2_OAUTH_STATE_PREFIX": "x2.",
+    "V2_ANALYTICS_PROXY_PATH": "/api/00e2e1f082a6ef17",
+    "V2_ERROR_TUNNEL_PATH": "/api/fd6fab1fbb4883e1/submit",
+  },
+}

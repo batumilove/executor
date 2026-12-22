@@ -2,6 +2,7 @@ import {
   ConnectionAddress,
   PolicyId,
   ProviderKey,
+  type ArtifactId,
   type AuthTemplateSlug,
   type Connection,
   type ConnectionName,
@@ -11,10 +12,12 @@ import {
   type OAuthGrant,
   type Owner,
   type ProviderItemId,
+  type TokenEndpointAuthMethod,
   type ToolAddress,
 } from "@executor-js/sdk/shared";
 import * as Atom from "effect/unstable/reactivity/Atom";
 import * as AsyncResult from "effect/unstable/reactivity/AsyncResult";
+import * as Reactivity from "effect/unstable/reactivity/Reactivity";
 import * as Effect from "effect/Effect";
 
 import { ExecutorApiClient } from "./client";
@@ -76,6 +79,25 @@ export const integrationAtom = (slug: IntegrationSlug) =>
     (integrations) => integrations.find((i) => i.slug === slug) ?? null,
   );
 
+/** The integration's currently declared health check (null when none is set).
+ *  Backs the editor's "current selection" and the status surfaces deciding
+ *  whether a connection can be probed at all. */
+export const integrationHealthCheckAtom = (slug: IntegrationSlug) =>
+  ExecutorApiClient.query("integrations", "healthCheckGet", {
+    params: { slug },
+    timeToLive: "30 seconds",
+    reactivityKeys: [ReactivityKey.healthChecks],
+  });
+
+/** Operations the user can pick as the health check, server-ranked
+ *  (non-destructive + fewest-required-args first). Backs the editor picker. */
+export const integrationHealthCheckCandidatesAtom = (slug: IntegrationSlug) =>
+  ExecutorApiClient.query("integrations", "healthCheckCandidates", {
+    params: { slug },
+    timeToLive: "5 minutes",
+    reactivityKeys: [ReactivityKey.integrations],
+  });
+
 // ---------------------------------------------------------------------------
 // Connections — owner-scoped credentials (was `secrets` + `connections`).
 // ---------------------------------------------------------------------------
@@ -112,7 +134,10 @@ export const providersAtom = ExecutorApiClient.query("providers", "list", {
 export const providerItemsAtom = (key: ProviderKey) =>
   ExecutorApiClient.query("providers", "items", {
     params: { key },
-    timeToLive: "30 seconds",
+    // Long retention on purpose: external-provider listings (1Password) are
+    // slow, so pickers render the last-known list instantly and revalidate in
+    // the background on mount instead of flashing a loading state each open.
+    timeToLive: "10 minutes",
     reactivityKeys: [ReactivityKey.providers],
   });
 
@@ -131,6 +156,24 @@ export const pausedExecutionAtom = (executionId: string) =>
     timeToLive: "5 seconds",
   });
 
+export const artifactsAtom = ExecutorApiClient.query("artifacts", "list", {
+  timeToLive: "30 seconds",
+  reactivityKeys: [ReactivityKey.artifacts],
+});
+
+/**
+ * One artifact, with its `code`. `artifacts.list` deliberately omits the source
+ * so a long list stays cheap, so the detail page must fetch the row itself —
+ * it cannot derive from the list atom the way `integrationAtom` does.
+ */
+export const artifactAtom = Atom.family((artifactId: ArtifactId) =>
+  ExecutorApiClient.query("artifacts", "get", {
+    params: { artifactId },
+    timeToLive: "30 seconds",
+    reactivityKeys: [ReactivityKey.artifacts],
+  }),
+);
+
 // ---------------------------------------------------------------------------
 // Mutation atoms — reactivityKeys must be passed at call site (effect-atom
 // does not accept them at definition time). See `reactivity-keys.tsx` for the
@@ -147,11 +190,62 @@ export const updateConnection = ExecutorApiClient.mutation("connections", "updat
 
 export const refreshConnection = ExecutorApiClient.mutation("connections", "refresh");
 
+/** Probe a SAVED connection's health on demand (the "Check now" button). The
+ *  server persists the verdict on the connection row (`last_health`), so a check
+ *  that changes the verdict must invalidate the connections cache or a later
+ *  read within the atom TTL serves the pre-check state. Callers pass
+ *  `reactivityKeys: connectionCheckKeys` (see `use-connection-health.ts` for the
+ *  manual-vs-automatic split that keeps the automatic path from churning the
+ *  cache on every load). */
+export const checkConnectionHealth = ExecutorApiClient.mutation("connections", "checkHealth");
+
+export interface CheckConnectionHealthArgs {
+  readonly params: {
+    readonly owner: Owner;
+    readonly integration: IntegrationSlug;
+    readonly name: ConnectionName;
+  };
+  readonly query: { readonly ifStaleMs?: number };
+  readonly reactivityKeys?: ReadonlyArray<unknown>;
+}
+
+/** The AUTOMATIC health probe, one atom PER CONNECTION.
+ *
+ *  `checkConnectionHealth` above is one shared mutation atom. Awaiting it
+ *  (`useAtomSet(..., { mode: "promiseExit" })`) resolves with the atom's next
+ *  settled result, whichever call produced it, and a new call interrupts the
+ *  one in flight. A surface that probes every row of a list in one pass
+ *  therefore cancels all but the last probe and hands every row the LAST
+ *  row's verdict. Each row then reads a foreign verdict as a change to its own
+ *  connection, refreshes the connections cache, and re-probes: the probe storm
+ *  the automatic path was built to avoid. Keying the atom by connection address
+ *  gives every probe its own fiber and its own result. */
+export const checkConnectionHealthFor = Atom.family((address: ConnectionAddress) =>
+  ExecutorApiClient.runtime.fn<CheckConnectionHealthArgs>()((args) => {
+    const probe = Effect.gen(function* () {
+      const client = yield* ExecutorApiClient;
+      return yield* client.connections.checkHealth({ params: args.params, query: args.query });
+    }).pipe(Effect.withSpan("connection.health.probe", { attributes: { address } }));
+    return args.reactivityKeys ? Reactivity.mutation(probe, args.reactivityKeys) : probe;
+  }),
+);
+
+/** Validate an IN-FLIGHT credential without saving it (the key-first connect
+ *  flow). Returns the probe result the UI derives a connection name from. */
+export const validateConnection = ExecutorApiClient.mutation("connections", "validate");
+
 export const updateIntegration = ExecutorApiClient.mutation("integrations", "update");
 
 export const removeIntegration = ExecutorApiClient.mutation("integrations", "remove");
 
 export const detectIntegration = ExecutorApiClient.mutation("integrations", "detect");
+
+/** Set or clear an integration's declared health check.
+ *  Pass `reactivityKeys: healthCheckWriteKeys` at the call site. */
+export const setIntegrationHealthCheck = ExecutorApiClient.mutation(
+  "integrations",
+  "healthCheckSet",
+);
 
 // ---------------------------------------------------------------------------
 // OAuth — v2 flow. `start` runs a registered client to mint a connection for an
@@ -205,6 +299,19 @@ export const createPolicy = ExecutorApiClient.mutation("policies", "create");
 export const updatePolicy = ExecutorApiClient.mutation("policies", "update");
 
 export const removePolicy = ExecutorApiClient.mutation("policies", "remove");
+
+export const renameArtifact = ExecutorApiClient.mutation("artifacts", "rename");
+
+export const removeArtifact = ExecutorApiClient.mutation("artifacts", "remove");
+
+/**
+ * Upgrade an artifact's gallery preview to a snapshot of a settled render.
+ *
+ * Fired by the artifact page after the shell reports that its render has
+ * settled with real data. Best-effort by design: a failure here means the card
+ * keeps showing its layout preview, which is a perfectly good picture.
+ */
+export const setArtifactPreview = ExecutorApiClient.mutation("artifacts", "setPreview");
 
 export const resumeExecution = ExecutorApiClient.mutation("executions", "resume");
 
@@ -327,6 +434,8 @@ export const addConnectionOptimistic = Atom.family((owner: Owner) =>
             oauthClient: null,
             oauthClientOwner: null,
             oauthScope: null,
+            missingOAuthScopes: [],
+            lastHealth: null,
           };
           return [optimistic, ...rows];
         }),
@@ -415,6 +524,42 @@ export const removePolicyOptimistic = policiesOptimisticAtom.pipe(
 );
 
 // ---------------------------------------------------------------------------
+// Artifacts — optimistic surface. Rename and delete are the only writes the
+// console makes (artifacts are created by the model through `create-artifact`), so
+// the list is the single optimistic surface both mutations reduce over.
+// ---------------------------------------------------------------------------
+
+export const artifactsOptimisticAtom = Atom.optimistic(artifactsAtom);
+
+export const renameArtifactOptimistic = artifactsOptimisticAtom.pipe(
+  Atom.optimisticFn({
+    reducer: (
+      current,
+      arg: {
+        readonly params: { readonly artifactId: ArtifactId };
+        readonly payload: { readonly title: string };
+      },
+    ) =>
+      AsyncResult.map(current, (rows) =>
+        rows.map((row) =>
+          row.id === arg.params.artifactId
+            ? { ...row, title: arg.payload.title, updatedAt: Date.now() }
+            : row,
+        ),
+      ),
+    fn: renameArtifact,
+  }),
+);
+
+export const removeArtifactOptimistic = artifactsOptimisticAtom.pipe(
+  Atom.optimisticFn({
+    reducer: (current, arg: { readonly params: { readonly artifactId: ArtifactId } }) =>
+      AsyncResult.map(current, (rows) => rows.filter((row) => row.id !== arg.params.artifactId)),
+    fn: removeArtifact,
+  }),
+);
+
+// ---------------------------------------------------------------------------
 // OAuth clients (apps) — optimistic surface. The list reads through
 // `oauthClientsOptimisticAtom`; the remove mutation drops the matching
 // `(owner, slug)` row immediately, then `oauthClientWriteKeys` refreshes the
@@ -459,7 +604,9 @@ export const createOAuthClientOptimistic = oauthClientsOptimisticAtom.pipe(
           readonly tokenUrl: string;
           readonly grant: OAuthGrant;
           readonly clientId: string;
+          readonly tokenEndpointAuthMethod?: TokenEndpointAuthMethod;
           readonly resource?: string | null;
+          readonly originIntegration?: IntegrationSlug | null;
         };
       },
     ) =>
@@ -472,7 +619,12 @@ export const createOAuthClientOptimistic = oauthClientsOptimisticAtom.pipe(
           tokenUrl: arg.payload.tokenUrl,
           resource: arg.payload.resource ?? null,
           clientId: arg.payload.clientId,
-          origin: { kind: "manual" },
+          ...(arg.payload.tokenEndpointAuthMethod === undefined
+            ? {}
+            : { tokenEndpointAuthMethod: arg.payload.tokenEndpointAuthMethod }),
+          // Mirror the server's stamp so the just-registered app matches its
+          // integration in the picker immediately (before the refetch lands).
+          origin: { kind: "manual", integration: arg.payload.originIntegration ?? null },
         };
         const index = rows.findIndex(
           (client) => client.owner === summary.owner && client.slug === summary.slug,

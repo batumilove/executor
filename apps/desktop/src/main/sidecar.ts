@@ -4,9 +4,10 @@
  * In dev: spawns `bun run apps/desktop/src/sidecar/server.ts`.
  * In prod: spawns the bundled CLI binary in foreground daemon mode.
  *
- * Either way, the child receives EXECUTOR_PORT/EXECUTOR_HOST/EXECUTOR_AUTH_TOKEN
- * The dev sidecar announces `EXECUTOR_READY:<port>`. The packaged CLI daemon
- * announces `Daemon ready on http://host:port`. This controller accepts both.
+ * Either way, the child receives EXECUTOR_PORT/EXECUTOR_HOST/EXECUTOR_AUTH_TOKEN.
+ * The dev sidecar and packaged CLI child announce the structured stdout sentinel
+ * `EXECUTOR_READY:<port>`. Human-readable log text is never part of the desktop
+ * startup contract.
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
@@ -15,7 +16,6 @@ import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { app } from "electron";
 import log from "electron-log/main.js";
-import { Option, Schema } from "effect";
 import {
   normalizeExecutorServerConnection,
   parseExecutorLocalServerManifest,
@@ -25,6 +25,8 @@ import { loadOrMintLocalAuthToken } from "./local-auth";
 import { getServerSettings } from "./settings";
 import { reportSidecarCrash, sidecarCrashReportingEnv } from "./diagnostics";
 import { resolveSupervisedDaemonAttach } from "./supervised-daemon";
+import { classifySidecarExit } from "./sidecar-exit";
+import { isAppQuitting } from "./app-quit";
 import { SERVER_SETTINGS_USERNAME, type DesktopServerSettings } from "../shared/server-settings";
 
 // Sidecar output is echoed to the terminal (visible when Electron is run
@@ -35,6 +37,7 @@ const sidecarLog = log.scope("sidecar");
 // Rolling stderr tail attached to crash reports. Bounded so a chatty
 // sidecar can't grow it unbounded over a long session.
 const STDERR_TAIL_LIMIT = 8 * 1024;
+const READY_SENTINEL = "EXECUTOR_READY";
 
 // Children deliberately stopped via stopSidecar (quit, restart, update) —
 // their exits are expected and must not be reported as crashes.
@@ -43,8 +46,12 @@ const expectedExits = new WeakSet<ChildProcess>();
 // Main/index.ts subscribes to swap the dead web UI for the in-window crash
 // screen. A callback (not an import) keeps this module free of window
 // concerns.
-let unexpectedExitListener: (() => void) | null = null;
-export const onUnexpectedSidecarExit = (listener: () => void) => {
+export interface SidecarExitNotice {
+  /** False for an expected shutdown, where nothing was sent upstream. */
+  readonly reported: boolean;
+}
+let unexpectedExitListener: ((notice: SidecarExitNotice) => void) | null = null;
+export const onUnexpectedSidecarExit = (listener: (notice: SidecarExitNotice) => void) => {
   unexpectedExitListener = listener;
 };
 
@@ -101,15 +108,6 @@ const sidecarManifestPathByPid = new Map<number, string>();
 const serverControlDir = (dataDir: string): string => join(dataDir, "server-control");
 const localServerManifestPath = (dataDir: string): string =>
   join(serverControlDir(dataDir), "server.json");
-const localServerStartLockPath = (dataDir: string): string =>
-  join(serverControlDir(dataDir), "startup.lock");
-
-const LocalServerStartLockFile = Schema.Struct({
-  pid: Schema.Number,
-  startedAt: Schema.String,
-});
-const decodeUnknownJsonOption = Schema.decodeUnknownOption(Schema.UnknownFromJsonString);
-const decodeLocalServerStartLockFile = Schema.decodeUnknownOption(LocalServerStartLockFile);
 
 const isPidAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -134,52 +132,6 @@ const removeManifestIfOwnedBy = (dataDir: string, pid: number) => {
   rmSync(localServerManifestPath(dataDir), { force: true });
 };
 
-const assertNoOtherLocalServerOwner = (dataDir: string) => {
-  const manifest = readManifest(dataDir);
-  if (!manifest) return;
-  if (!isPidAlive(manifest.pid)) {
-    removeManifestIfOwnedBy(dataDir, manifest.pid);
-    return;
-  }
-  // oxlint-disable-next-line executor/no-error-constructor, executor/no-try-catch-or-throw -- boundary: startup failure is surfaced in the Electron main process
-  throw new Error(
-    [
-      `A local Executor ${manifest.kind} is already running at ${manifest.connection.origin} (pid ${manifest.pid}).`,
-      `It owns the current data directory: ${manifest.dataDir}`,
-      "Stop it before starting the desktop sidecar.",
-    ].join("\n"),
-  );
-};
-
-const readLockPid = (dataDir: string): number | null => {
-  const path = localServerStartLockPath(dataDir);
-  if (!existsSync(path)) return null;
-  const json = decodeUnknownJsonOption(readFileSync(path, "utf8"));
-  if (Option.isNone(json)) return null;
-  const decoded = decodeLocalServerStartLockFile(json.value);
-  return Option.isSome(decoded) ? decoded.value.pid : null;
-};
-
-const acquireLocalServerStartLock = (dataDir: string): (() => void) => {
-  mkdirSync(serverControlDir(dataDir), { recursive: true });
-  const lockPath = localServerStartLockPath(dataDir);
-  const payload = `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }, null, 2)}\n`;
-  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: lock acquisition uses atomic Node fs flags and maps contention to startup failure
-  try {
-    writeFileSync(lockPath, payload, { flag: "wx" });
-  } catch {
-    const existingPid = readLockPid(dataDir);
-    if (existingPid !== null && !isPidAlive(existingPid)) {
-      rmSync(lockPath, { force: true });
-      writeFileSync(lockPath, payload, { flag: "wx" });
-    } else {
-      // oxlint-disable-next-line executor/no-error-constructor, executor/no-try-catch-or-throw -- boundary: startup failure is surfaced in the Electron main process
-      throw new Error("Another local Executor server startup is already in progress.");
-    }
-  }
-  return () => rmSync(lockPath, { force: true });
-};
-
 const writeSidecarManifest = (input: {
   readonly dataDir: string;
   readonly scopeDir: string;
@@ -194,6 +146,7 @@ const writeSidecarManifest = (input: {
     displayName: "Desktop sidecar",
     auth: { kind: "bearer" as const, token: input.authToken },
   });
+  mkdirSync(serverControlDir(input.dataDir), { recursive: true });
   const manifestPath = localServerManifestPath(input.dataDir);
   writeFileSync(
     manifestPath,
@@ -237,8 +190,12 @@ const resolveSidecarCommand = (input: {
         String(input.port),
         "--hostname",
         input.hostname,
-        "--auth-token",
-        input.authToken,
+        // Combined `--flag=value` form: the auth token is base64url and can
+        // start with "-", which the space-separated form makes the CLI parser
+        // read as an unknown flag, so the daemon prints help and exits and the
+        // desktop reports a fatal "server crashed during startup". Persistent
+        // until the token rotates, and cross-platform (~1 in 64 fresh installs).
+        `--auth-token=${input.authToken}`,
       ],
       cwd: process.resourcesPath,
       cliManagedManifest: true,
@@ -258,6 +215,18 @@ const resolveClientDir = (): string => {
 const delay = (ms: number): Promise<void> =>
   new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
 
+/**
+ * Where this app keeps `data.db`, `auth.json`, and the server manifest.
+ *
+ * A dev run overrides it: that SQLite has ONE owner, so a dev build started
+ * beside an installed Executor otherwise dies on the installed app's lock.
+ * Redirecting HOME is not an alternative — the machine-local tools a plugin
+ * drives resolve their own paths from it, and Codex Computer Use fails at
+ * "native pipe startup" under a synthetic home.
+ */
+const executorScopeDir = (): string =>
+  process.env.EXECUTOR_DESKTOP_SCOPE_DIR ?? join(homedir(), ".executor");
+
 export async function startSidecar(options: StartOptions = {}): Promise<SidecarConnection> {
   const hostname = options.hostname ?? "127.0.0.1";
   const settings = getServerSettings();
@@ -269,7 +238,7 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
   // userData (set in main/index.ts) is still used for electron-store,
   // electron-log, and window-state — those stay app-scoped to avoid colliding
   // with anything else under HOME.
-  const scopeDir = join(homedir(), ".executor");
+  const scopeDir = executorScopeDir();
   const dataDir = scopeDir;
   mkdirSync(dataDir, { recursive: true });
 
@@ -291,59 +260,37 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
     );
   }
 
-  const releaseStartupLock = cliManagedManifest ? null : acquireLocalServerStartLock(dataDir);
-  let startupLockReleased = false;
-  const releaseLock = () => {
-    if (startupLockReleased) return;
-    startupLockReleased = true;
-    releaseStartupLock?.();
-  };
-
-  if (!cliManagedManifest) {
-    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: startup lock must be released before rethrowing Electron startup failures
-    try {
-      assertNoOtherLocalServerOwner(dataDir);
-    } catch (error) {
-      releaseLock();
-      // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: preserve Electron startup failure after releasing local startup lock
-      throw error;
-    }
-  }
-
-  let child: ChildProcess;
+  // No process-level startup lock: the dev sidecar child opens the DB through
+  // openOwnedLocalDatabase, whose ownership lock is the real gate. If the child
+  // loses the race, startup fails as before; only the packaged supervised boot
+  // path attaches to an existing daemon.
   const webBaseUrl = `http://${hostname}:${settings.port}`;
-  // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: spawn can throw synchronously and the local startup lock must be released
-  try {
-    child = spawn(command, args, {
-      cwd,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        EXECUTOR_PORT: String(settings.port),
-        EXECUTOR_HOST: hostname,
-        EXECUTOR_WEB_BASE_URL: webBaseUrl,
-        PORT: String(settings.port),
-        // The bearer token the child validates and the main process injects into
-        // the webview. Always set — auth is unconditional.
-        EXECUTOR_AUTH_TOKEN: authToken,
-        ...(clientDir ? { EXECUTOR_CLIENT_DIR: clientDir } : {}),
-        EXECUTOR_SCOPE_DIR: scopeDir,
-        EXECUTOR_DATA_DIR: dataDir,
-        EXECUTOR_CLIENT: "desktop",
-        // Crash reporting (desktop builds with a baked-in DSN only). The
-        // CLI's `executor web` never sets these, so the shared server code
-        // stays telemetry-free outside the desktop app.
-        ...sidecarCrashReportingEnv(),
-      },
-    });
-  } catch (error) {
-    releaseLock();
-    // oxlint-disable-next-line executor/no-try-catch-or-throw -- boundary: preserve spawn failure after releasing local startup lock
-    throw error;
-  }
+  const child = spawn(command, args, {
+    cwd,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      EXECUTOR_PORT: String(settings.port),
+      EXECUTOR_HOST: hostname,
+      EXECUTOR_WEB_BASE_URL: webBaseUrl,
+      PORT: String(settings.port),
+      // The bearer token the child validates and the main process injects into
+      // the webview. Always set — auth is unconditional.
+      EXECUTOR_AUTH_TOKEN: authToken,
+      ...(clientDir ? { EXECUTOR_CLIENT_DIR: clientDir } : {}),
+      EXECUTOR_SCOPE_DIR: scopeDir,
+      EXECUTOR_DATA_DIR: dataDir,
+      EXECUTOR_CLIENT: "desktop",
+      // Crash reporting (desktop builds with a baked-in DSN only). The
+      // CLI's `executor web` never sets these, so the shared server code
+      // stays telemetry-free outside the desktop app.
+      ...sidecarCrashReportingEnv(),
+    },
+  });
 
   return new Promise<SidecarConnection>((resolveStart, rejectStart) => {
     let stderrBuffer = "";
+    let stdoutControlBuffer = "";
     let resolved = false;
     let rejected = false;
 
@@ -353,7 +300,6 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
     const reject = (err: Error) => {
       if (resolved || rejected) return;
       rejected = true;
-      releaseLock();
       // oxlint-disable-next-line executor/no-promise-reject -- boundary: sidecar startup surfaces as a rejected promise
       rejectStart(err);
     };
@@ -362,10 +308,14 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
       const text = chunk.toString("utf8");
       process.stdout.write(`[executor-server] ${text}`);
       logStdoutLine(text);
-      const match =
-        text.match(/EXECUTOR_READY:(\d+)/) ??
-        text.match(/Daemon ready on http:\/\/(?:\[[^\]]+\]|[^:\s]+):(\d+)/);
-      if (match && !resolved) {
+      stdoutControlBuffer += text;
+      const rawControlLines = stdoutControlBuffer.split(/\r?\n/);
+      stdoutControlBuffer = rawControlLines.pop() ?? "";
+      const stdoutLines = rawControlLines
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const readyLine = stdoutLines.find((line) => line.startsWith(`${READY_SENTINEL}:`));
+      if (readyLine && !resolved) {
         if (!child.pid) {
           reject(
             // oxlint-disable-next-line executor/no-error-constructor -- boundary: sidecar startup failure surfaces here as a rejected start promise
@@ -374,7 +324,7 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
           return;
         }
         resolved = true;
-        const port = parseInt(match[1], 10);
+        const port = parseInt(readyLine.slice(`${READY_SENTINEL}:`.length), 10);
         const baseUrl = `http://${hostname}:${port}`;
         if (!cliManagedManifest) {
           writeSidecarManifest({
@@ -385,7 +335,6 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
             childPid: child.pid,
           });
         }
-        releaseLock();
         resolveStart({
           baseUrl,
           hostname,
@@ -410,17 +359,34 @@ export async function startSidecar(options: StartOptions = {}): Promise<SidecarC
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (resolved) {
-        // Post-boot exit: expected when we stopped it ourselves (quit,
-        // restart, update); anything else is a sidecar crash under a live
-        // window — log it and report upstream with the stderr tail.
-        if (expectedExits.has(child)) {
-          sidecarLog.info(`exited (code=${code} signal=${signal})`);
+        // Post-boot exit. Expected when we stopped it ourselves (quit, restart,
+        // update) and when something outside the app interrupted it — the child
+        // shares Electron's process group, so a group-wide SIGINT reaches it
+        // directly and surfaces as code 130. Only the rest is a crash under a
+        // live window, reported upstream with the stderr tail.
+        const classification = classifySidecarExit({
+          code,
+          signal,
+          stoppedByUs: expectedExits.has(child),
+          appQuitting: isAppQuitting(),
+        });
+        if (classification.kind === "managed-stop") {
+          sidecarLog.info(`exited (code=${code} signal=${signal}) — ${classification.reason}`);
+          return;
+        }
+        if (classification.kind === "external-shutdown") {
+          // The server really is gone, so the window still has to say so; it
+          // just wasn't a crash, so nothing is reported.
+          sidecarLog.info(
+            `Sidecar shut down by ${classification.reason} (code=${code} signal=${signal})`,
+          );
+          unexpectedExitListener?.({ reported: false });
           return;
         }
         const message = `Sidecar exited unexpectedly (code=${code} signal=${signal})`;
         sidecarLog.error(message);
         reportSidecarCrash(message, stderrBuffer);
-        unexpectedExitListener?.();
+        unexpectedExitListener?.({ reported: true });
         return;
       }
       if (rejected) return;
@@ -475,7 +441,7 @@ const isDaemonReachable = async (origin: string): Promise<boolean> => {
  * is handled by the existing single-instance / ownership logic.
  */
 export async function attachToSupervisedDaemon(): Promise<SidecarConnection | null> {
-  const dataDir = join(homedir(), ".executor");
+  const dataDir = executorScopeDir();
   const manifest = readManifest(dataDir);
   const decision = await resolveSupervisedDaemonAttach(manifest, {
     isReachable: isDaemonReachable,

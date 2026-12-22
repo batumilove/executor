@@ -9,6 +9,7 @@ import {
 } from "@executor-js/react/multiplayer/auth-context";
 import type { AuthHint } from "@executor-js/react/multiplayer/auth-hint";
 
+import { writeLastOrgCookie } from "../auth/last-org-cookie";
 import { CloudApiClient } from "./client";
 
 // ---------------------------------------------------------------------------
@@ -17,7 +18,7 @@ import { CloudApiClient } from "./client";
 // shared `onIdentify` callback. Identity comes from the provider-neutral
 // account surface, identical to self-host.
 //
-// Cloud-only multi-org bits (org switcher, create-org, pending invites) stay
+// Cloud-only multi-org bits (org switcher, pending invites) stay
 // here as cloud-local atoms over CloudApiClient — they are NOT part of the
 // shared account contract and coexist with the shared `/account/*` atoms.
 // ---------------------------------------------------------------------------
@@ -33,7 +34,14 @@ export const organizationsAtom = Atom.refreshOnWindowFocus(
   }),
 );
 
-export const createOrganization = CloudApiClient.mutation("cloudAuth", "createOrganization");
+// Whether the selected org can move to Executor v2, and where. Eligibility
+// reads WorkOS and Autumn, so it is fetched once per dashboard load and kept.
+export const v2ImportAtom = CloudApiClient.query("cloudAuth", "v2Import", {
+  timeToLive: "5 minutes",
+  reactivityKeys: [ReactivityKey.auth],
+});
+
+export const deleteOrganization = CloudApiClient.mutation("cloudAuth", "deleteOrganization");
 
 export const pendingInvitationsAtom = CloudApiClient.query("cloudAuth", "pendingInvitations", {
   timeToLive: "1 minute",
@@ -55,9 +63,22 @@ export const AuthProvider = ({
 
   const onIdentify = React.useCallback<IdentifyFn>(
     (state) => {
+      // Record the org this browser is verifiably viewing: onIdentify fires
+      // only on resolved `/account/me` answers (never hint optimism), and that
+      // call is URL-scoped, so `state.organization` IS the org of the current
+      // tab. The cookie makes the next bare entry (`/`) and the next login
+      // land here instead of the session's login-time org — see
+      // ../auth/last-org-cookie.ts. Deliberately not cleared on signout: the
+      // preference is the point of surviving the session.
+      if (state.status === "authenticated" && state.organization) {
+        writeLastOrgCookie(state.organization.slug);
+      }
       if (!posthog) return;
       if (state.status === "authenticated") {
-        posthog.identify(state.user.id, { email: state.user.email, name: state.user.name });
+        posthog.identify(state.user.id, {
+          email: state.user.email,
+          name: state.user.name,
+        });
         if (state.organization) {
           posthog.group("organization", state.organization.id, {
             name: state.organization.name,

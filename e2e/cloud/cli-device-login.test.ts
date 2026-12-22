@@ -6,7 +6,7 @@
 // URL, confirms the code, and clicks "Authorize device" on the WorkOS
 // emulator's verification page, exactly the human hop, the way the MCP
 // approval scenarios drive their browser step. The terminal then runs `whoami`
-// and `tools sources`; a clean exit of that chain proves the resulting WorkOS
+// and `tools integrations`; a clean exit of that chain proves the resulting WorkOS
 // access token (a JWT) is accepted by the protected `/api/*` plane.
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -24,9 +24,24 @@ import { CLOUD_BASE_URL } from "../targets/cloud";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const CLI_ENTRY = join(REPO_ROOT, "apps", "cli", "src", "main.ts");
 
+// The WorkOS emulator's compiled dist (@executor-js/emulate) has zero
+// references to device_authorization/device_code/verification_uri anywhere —
+// it does not implement the OAuth 2.0 Device Authorization Grant (RFC 8628)
+// that `executor login`'s device flow depends on (apps/cli/src/device-login.ts
+// posts to a `deviceAuthorizationEndpoint` discovered via
+// `GET /api/auth/cli-login` and expects `user_code`/`verification_uri[_complete]`
+// back). Against the real WorkOS this works; against the emulator the device
+// endpoint doesn't exist, so the CLI never prints a `user_code=` URL and both
+// scenarios below time out / exit non-zero waiting for it. Real gap in the
+// emulator (a separate repo, out of e2e scope here), not a stale test or an
+// app regression — suspect: @executor-js/emulate's WorkOS emulator lacking
+// RFC 8628 device-authorization support.
+const CLI_DEVICE_FLOW_SKIP =
+  "the WorkOS emulator doesn't implement RFC 8628 device-authorization (no device_code/verification_uri anywhere in its compiled dist), so `executor login`'s device flow never gets a user_code to print — suspect: @executor-js/emulate's WorkOS emulator";
+
 scenario(
   "CLI · executor login device flow → authenticated /api call",
-  { timeout: 180_000 },
+  { timeout: 180_000, skip: CLI_DEVICE_FLOW_SKIP },
   Effect.scoped(
     Effect.gen(function* () {
       const target = yield* Target;
@@ -68,12 +83,12 @@ scenario(
 
       // The terminal journey, recorded to terminal.cast. `&&` means a clean
       // exit only happens if every step, including the authenticated /api call
-      // (`tools sources`), succeeded.
+      // (`tools integrations`), succeeded.
       const cli_ = `bun run ${CLI_ENTRY}`;
       const journey =
         `${cli_} login --base-url ${CLOUD_BASE_URL} --no-browser --name cloud && ` +
         `${cli_} whoami --server cloud && ` +
-        `${cli_} tools sources --server cloud`;
+        `${cli_} tools integrations --server cloud`;
 
       const terminal = cli.session(
         ["bash", "-c", journey],
@@ -182,7 +197,7 @@ const runCliLogin = (
 
 scenario(
   "CLI · two accounts on the same host get separate profiles",
-  { timeout: 120_000 },
+  { timeout: 120_000, skip: CLI_DEVICE_FLOW_SKIP },
   Effect.gen(function* () {
     const target = yield* Target;
     if (target.name !== "cloud") return;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Data, Deferred, Effect } from "effect";
+import type * as Tracer from "effect/Tracer";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ElicitRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -16,7 +17,11 @@ import {
 import type { ToolFileValue } from "@executor-js/sdk";
 import type { ExecutionEngine, ExecutionResult } from "@executor-js/execution";
 
-import { createExecutorMcpServer, type ExecutorMcpServerConfig } from "./tool-server";
+import {
+  createExecutorMcpServer,
+  formatMcpExecutionOutcome,
+  type ExecutorMcpServerConfig,
+} from "./tool-server";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -26,10 +31,19 @@ class TestExecutionError extends Data.TaggedError("TestExecutionError")<{
   readonly message: string;
 }> {}
 
+const expectString: (value: unknown) => asserts value is string = (value) => {
+  expect(typeof value).toBe("string");
+};
+
+const expectDefined: <T>(value: T) => asserts value is NonNullable<T> = (value) => {
+  expect(value).toBeDefined();
+};
+
 const makeStubEngine = <E extends Cause.YieldableError = never>(overrides: {
   execute?: ExecutionEngine<E>["execute"];
   executeWithPause?: ExecutionEngine<E>["executeWithPause"];
   resume?: ExecutionEngine<E>["resume"];
+  isExecutionSettled?: ExecutionEngine<E>["isExecutionSettled"];
   description?: string;
 }): ExecutionEngine<E> => ({
   execute: overrides.execute ?? (() => Effect.succeed({ result: "default" })),
@@ -37,18 +51,35 @@ const makeStubEngine = <E extends Cause.YieldableError = never>(overrides: {
     overrides.executeWithPause ??
     (() => Effect.succeed({ status: "completed", result: { result: "default" } })),
   resume: overrides.resume ?? (() => Effect.succeed(null)),
+  isExecutionSettled: overrides.isExecutionSettled,
   getPausedExecution: () => Effect.succeed(null),
+  pausedExecutionCount: () => Effect.succeed(0),
+  hasPausedExecutions: () => Effect.succeed(false),
   getDescription: Effect.succeed(overrides.description ?? "test executor"),
+  // The fake forks nothing, so there is no sandbox fiber to end.
+  shutdown: Effect.void,
 });
+
+type TestServerConfig<E extends Cause.YieldableError> = Pick<
+  ExecutorMcpServerConfig<E>,
+  | "debug"
+  | "elicitationMode"
+  | "browserApprovalStore"
+  | "pausedExecutionHooks"
+  | "pausedExecutionLeaseMs"
+  | "resumeFallback"
+>;
 
 /** Connect a real MCP Client to our executor MCP server over in-memory transports. */
 const withClient = async <E extends Cause.YieldableError>(
   engine: ExecutionEngine<E>,
   capabilities: ClientCapabilities,
   fn: (client: Client) => Promise<void>,
-  config?: Pick<ExecutorMcpServerConfig<E>, "debug" | "elicitationMode" | "browserApprovalStore">,
+  config?: TestServerConfig<E> & { readonly tracer?: Tracer.Tracer },
 ) => {
-  const mcpServer = await Effect.runPromise(createExecutorMcpServer({ engine, ...config }));
+  const { tracer, ...serverConfig } = config ?? {};
+  const create = createExecutorMcpServer({ engine, ...serverConfig });
+  const mcpServer = await Effect.runPromise(tracer ? Effect.withTracer(create, tracer) : create);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "test-client", version: "1.0.0" }, { capabilities });
   await mcpServer.connect(serverTransport);
@@ -67,6 +98,60 @@ const withNativeClient = async <E extends Cause.YieldableError>(
   capabilities: ClientCapabilities,
   fn: (client: Client) => Promise<void>,
 ) => withClient(engine, capabilities, fn, { elicitationMode: { mode: "native" } });
+
+type RecordedSpan = {
+  readonly name: string;
+  readonly attributes: ReadonlyMap<string, unknown>;
+  ended: boolean;
+};
+
+/** A tracer that records every span + its attributes and end state. */
+const makeRecordingTracer = (): { tracer: Tracer.Tracer; spans: RecordedSpan[] } => {
+  const spans: RecordedSpan[] = [];
+  const tracer: Tracer.Tracer = {
+    span: (options) => {
+      const attributes = new Map<string, unknown>();
+      const recorded: RecordedSpan = { name: options.name, attributes, ended: false };
+      spans.push(recorded);
+      let status: Tracer.SpanStatus = { _tag: "Started", startTime: options.startTime };
+      return {
+        _tag: "Span",
+        name: options.name,
+        spanId: `span-${spans.length}`,
+        traceId: "trace-1",
+        parent: options.parent,
+        annotations: options.annotations,
+        get status() {
+          return status;
+        },
+        attributes,
+        links: options.links,
+        sampled: options.sampled,
+        kind: options.kind,
+        end: (endTime, exit) => {
+          recorded.ended = true;
+          status = { _tag: "Ended", startTime: options.startTime, endTime, exit };
+        },
+        attribute: (key, value) => {
+          attributes.set(key, value);
+        },
+        event: () => undefined,
+        addLinks: () => undefined,
+      };
+    },
+  };
+  return { tracer, spans };
+};
+
+/** withClient, but with a recording tracer installed for the whole server. */
+const withTracedClient = async <E extends Cause.YieldableError>(
+  engine: ExecutionEngine<E>,
+  fn: (client: Client, spans: RecordedSpan[]) => Promise<void>,
+  config?: TestServerConfig<E>,
+) => {
+  const { tracer, spans } = makeRecordingTracer();
+  await withClient(engine, NO_CAPS, (client) => fn(client, spans), { ...config, tracer });
+};
 
 const ELICITATION_CAPS: ClientCapabilities = {
   elicitation: { form: {}, url: {} },
@@ -112,9 +197,11 @@ const toolFile = (input: {
 /** Build an engine whose execute triggers one elicitation and returns the handler's result. */
 const makeElicitingEngine = (
   request: FormElicitation | UrlElicitation,
-  formatResult: (response: { action: string; content?: Record<string, unknown> }) => unknown = (
-    r,
-  ) => r.action,
+  formatResult: (response: {
+    action: string;
+    content?: Record<string, unknown>;
+    meta?: { readonly persist?: string };
+  }) => unknown = (r) => r.action,
 ): ExecutionEngine =>
   makeStubEngine({
     execute: (_code, { onElicitation }) =>
@@ -186,6 +273,44 @@ describe("MCP host server — native elicitation mode", () => {
       expect(result.structuredContent).toMatchObject({
         status: "completed",
         result: { keptReturn: true },
+      });
+      expect(result.isError).toBeFalsy();
+    });
+  });
+
+  it("execute tool keeps the returned value in content when output was also emitted", async () => {
+    const engine = makeStubEngine({
+      execute: () =>
+        Effect.succeed({
+          result: { subject: "Flight receipt", total: 42 },
+          output: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: "Flight receipt",
+              },
+            },
+          ],
+        }),
+    });
+
+    await withNativeClient(engine, ELICITATION_CAPS, async (client) => {
+      const result = await client.callTool({
+        name: "execute",
+        arguments: { code: "emit(subject); return receipt;" },
+      });
+
+      const content = result.content as Array<Record<string, unknown>>;
+      expect(content).toHaveLength(2);
+      expect(content[0]).toMatchObject({ type: "text", text: "Flight receipt" });
+      expect(content[1]).toMatchObject({
+        type: "text",
+        text: JSON.stringify({ subject: "Flight receipt", total: 42 }, null, 2),
+      });
+      expect(result.structuredContent).toMatchObject({
+        status: "completed",
+        result: { subject: "Flight receipt", total: 42 },
       });
       expect(result.isError).toBeFalsy();
     });
@@ -332,6 +457,10 @@ describe("MCP host server — native elicitation mode", () => {
           uri: "executor-file:///remote.pdf",
           name: "remote.pdf",
           mimeType: "application/pdf",
+        },
+        {
+          type: "text",
+          text: JSON.stringify({ forwarded: true }, null, 2),
         },
       ]);
       expect(result.structuredContent).toMatchObject({
@@ -815,6 +944,33 @@ describe("MCP host server — native elicitation mode", () => {
     });
   });
 
+  it("surfaces a code syntax error descriptively, not as an opaque internal error", async () => {
+    // The runtime classifies a genuine parse error (a compile failure in
+    // the user's own code) onto the success channel as ExecuteResult.error.
+    // It must reach the model verbatim so it can self-correct, in contrast
+    // to a genuine Effect failure, which stays opaque (see the
+    // "execution failure stays opaque" test that asserts the masked form).
+    const engine = makeStubEngine({
+      execute: () =>
+        Effect.succeed({
+          result: null,
+          error: 'Unexpected token, expected "," (1:54)',
+        }),
+    });
+
+    await withNativeClient(engine, ELICITATION_CAPS, async (client) => {
+      const result = await client.callTool({
+        name: "execute",
+        arguments: { code: "const { items } = await tools.search({ query: 'x' }" },
+      });
+      expect(result.isError).toBe(true);
+      const text = textOf(result);
+      expect(text).toContain("Unexpected token");
+      expect(text).toContain("(1:54)");
+      expect(text).not.toContain("Internal tool error");
+    });
+  });
+
   it("resume tool is hidden in native elicitation mode", async () => {
     await withNativeClient(makeStubEngine({}), ELICITATION_CAPS, async (client) => {
       const { tools } = await client.listTools();
@@ -885,12 +1041,15 @@ describe("MCP host server — native form-only elicitation", () => {
 // ---------------------------------------------------------------------------
 
 describe("MCP host server — client without elicitation (pause/resume)", () => {
-  it("completed execution returns result directly", async () => {
+  it("completed execution returns result and connected-tool metadata directly", async () => {
     const engine = makeStubEngine({
       executeWithPause: () =>
         Effect.succeed({
           status: "completed",
-          result: { result: "done" },
+          result: {
+            result: "done",
+            toolPaths: ["linear.org.work.issues.list"],
+          },
         }),
     });
 
@@ -900,6 +1059,10 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
         arguments: { code: "ok" },
       });
       expect(result.content).toEqual([{ type: "text", text: "done" }]);
+      expect(result.structuredContent).toMatchObject({
+        status: "completed",
+        toolName: "linear.org.work.issues.list",
+      });
       expect(result.isError).toBeFalsy();
     });
   });
@@ -957,9 +1120,18 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
   });
 
   it("browser approval mode consumes a user-approved response and returns the resumed result", async () => {
-    const approved = new Map<string, { action: "accept"; content?: Record<string, unknown> }>();
+    const approved = new Map<
+      string,
+      {
+        response: { action: "accept"; content?: Record<string, unknown> };
+        orgWriteAccess: "allowed";
+      }
+    >();
     const waiter = await Effect.runPromise(
-      Deferred.make<{ action: "accept"; content?: Record<string, unknown> }>(),
+      Deferred.make<{
+        response: { action: "accept"; content?: Record<string, unknown> };
+        orgWriteAccess: "allowed";
+      }>(),
     );
     const engine = makeStubEngine({
       resume: (executionId, response) =>
@@ -978,9 +1150,12 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
           name: "resume",
           arguments: { executionId: "exec_1" },
         });
-        const response = { action: "accept" as const, content: {} };
-        approved.set("exec_1", response);
-        await Effect.runPromise(Deferred.succeed(waiter, response));
+        const decision = {
+          response: { action: "accept" as const, content: {} },
+          orgWriteAccess: "allowed" as const,
+        };
+        approved.set("exec_1", decision);
+        await Effect.runPromise(Deferred.succeed(waiter, decision));
         const resumed = await waiting;
         expect(resumed.content).toEqual([{ type: "text", text: "resumed-after-browser" }]);
         expect(resumed.structuredContent).toMatchObject({
@@ -1048,7 +1223,7 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
         Effect.succeed(
           makePausedResult(
             "exec_confirm",
-            FormElicitation.make({ message: "Confirm source add", requestedSchema: {} }),
+            FormElicitation.make({ message: "Confirm integration add", requestedSchema: {} }),
           ),
         ),
     });
@@ -1068,6 +1243,7 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
   });
 
   it("resume tool completes a paused execution when model resume is explicitly enabled", async () => {
+    let fallbackCalled = false;
     const engine = makeStubEngine({
       resume: (executionId, response) =>
         Effect.succeed(
@@ -1087,8 +1263,140 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
         });
         expect(result.content).toEqual([{ type: "text", text: "resumed-ok" }]);
         expect(result.isError).toBeFalsy();
+        expect(fallbackCalled).toBe(false);
       },
-      { elicitationMode: { mode: "model" } },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () =>
+          Effect.sync(() => {
+            fallbackCalled = true;
+            return null;
+          }),
+      },
+    );
+  });
+
+  it("model resume can fall back to an owning session and return its resumed result", async () => {
+    const ownerEvents: string[] = [];
+    const ownerEngine = makeStubEngine({
+      resume: (executionId, response) =>
+        Effect.succeed(
+          executionId === "exec_owner" && response.action === "accept"
+            ? { status: "completed", result: { result: "owner-resumed" } }
+            : null,
+        ),
+    });
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_owner", action: "accept", content: "{}" },
+        });
+
+        expect(result.content).toEqual([{ type: "text", text: "owner-resumed" }]);
+        expect(result.structuredContent).toMatchObject({
+          status: "completed",
+          result: "owner-resumed",
+        });
+        expect(result.isError).toBeFalsy();
+        expect(ownerEvents).toEqual(["resume-start:exec_owner", "resume-settle:exec_owner"]);
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: (executionId, response) =>
+          Effect.gen(function* () {
+            ownerEvents.push(`resume-start:${executionId}`);
+            const outcome = yield* ownerEngine
+              .resume(executionId, response)
+              .pipe(
+                Effect.ensuring(
+                  Effect.sync(() => ownerEvents.push(`resume-settle:${executionId}`)),
+                ),
+              );
+            return outcome
+              ? { status: "result" as const, result: formatMcpExecutionOutcome(outcome) }
+              : { status: "execution_expired" as const, ttlMs: 240_000 };
+          }),
+      },
+    );
+  });
+
+  it("cross-session identity mismatch returns execution_forbidden and leaves owner pause untouched", async () => {
+    let ownerResumeCalled = false;
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_owner", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_forbidden",
+          executionId: "exec_owner",
+        });
+        expect(textOf(result)).toContain("same account and organization");
+        expect(ownerResumeCalled).toBe(false);
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () =>
+          Effect.sync(() => {
+            ownerResumeCalled = false;
+            return { status: "execution_forbidden" as const };
+          }),
+      },
+    );
+  });
+
+  it("reports pause and resume lifecycle boundaries", async () => {
+    const events: string[] = [];
+    const approval = FormElicitation.make({ message: "Approve", requestedSchema: {} });
+    const engine = makeStubEngine({
+      executeWithPause: () => Effect.succeed(makePausedResult("exec_1", approval)),
+      resume: () => Effect.succeed(makePausedResult("exec_2", approval)),
+    });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        await client.callTool({
+          name: "execute",
+          arguments: { code: "pause" },
+        });
+        expect(events).toEqual(["pause:exec_1"]);
+
+        await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_1", action: "accept", content: "{}" },
+        });
+        expect(events).toEqual([
+          "pause:exec_1",
+          "resume-start:exec_1",
+          "resume-settle:exec_1",
+          "pause:exec_2",
+        ]);
+      },
+      {
+        elicitationMode: { mode: "model" },
+        pausedExecutionHooks: {
+          onExecutionPaused: (executionId) =>
+            Effect.sync(() => events.push(`pause:${executionId}`)),
+          onResumeStarted: (executionId) =>
+            Effect.sync(() => events.push(`resume-start:${executionId}`)),
+          onResumeSettled: (executionId) =>
+            Effect.sync(() => events.push(`resume-settle:${executionId}`)),
+        },
+      },
     );
   });
 
@@ -1161,8 +1469,187 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
         });
         expect(result.isError).toBe(true);
         expect(textOf(result)).toContain("does-not-exist");
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_not_found",
+          executionId: "does-not-exist",
+        });
       },
       { elicitationMode: { mode: "model" } },
+    );
+  });
+
+  it("directory entry with a lost owner pause returns execution_expired", async () => {
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_lost", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_expired",
+          executionId: "exec_lost",
+          ttlMs: 240_000,
+        });
+        expect(textOf(result)).toContain("Approval windows last 4 minutes");
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () =>
+          Effect.succeed({ status: "execution_expired" as const, ttlMs: 240_000 }),
+      },
+    );
+  });
+
+  it("defaults the paused approval window to 2 hours when execution_expired omits ttlMs", async () => {
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_default_ttl", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_expired",
+          executionId: "exec_default_ttl",
+          ttlMs: 2 * 60 * 60 * 1000,
+        });
+        expect(textOf(result)).toContain("Approval windows last 2 hours");
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () => Effect.succeed({ status: "execution_expired" as const }),
+      },
+    );
+  });
+
+  it("directory mapping to the current session plus local miss returns execution_expired once", async () => {
+    let fallbackCalls = 0;
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_current_lost", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_expired",
+          executionId: "exec_current_lost",
+        });
+        expect(fallbackCalls).toBe(1);
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () =>
+          Effect.sync(() => {
+            fallbackCalls += 1;
+            return { status: "execution_expired" as const, ttlMs: 240_000 };
+          }),
+      },
+    );
+  });
+
+  it("directory read failure degrades to execution_not_found", async () => {
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_directory_down", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_not_found",
+          executionId: "exec_directory_down",
+        });
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () => Effect.fail("directory unavailable"),
+      },
+    );
+  });
+
+  it("local miss for a settled execution with no replay returns execution_already_settled", async () => {
+    const engine = makeStubEngine({
+      resume: () => Effect.succeed(null),
+      isExecutionSettled: () => Effect.succeed(true),
+    });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_settled", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_already_settled",
+          executionId: "exec_settled",
+        });
+        expect(textOf(result)).toContain("already settled");
+      },
+      { elicitationMode: { mode: "model" } },
+    );
+  });
+
+  it("pause payload includes expiresAt and ttlMs when the host supplies a lease duration", async () => {
+    const engine = makeStubEngine({
+      executeWithPause: () =>
+        Effect.succeed(
+          makePausedResult(
+            "exec_deadline",
+            FormElicitation.make({ message: "Approve soon", requestedSchema: {} }),
+          ),
+        ),
+    });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const before = Date.now();
+        const result = await client.callTool({
+          name: "execute",
+          arguments: { code: "pause-with-deadline" },
+        });
+        const after = Date.now();
+        const structured = result.structuredContent as Record<string, unknown>;
+        const expiresAt = structured.expiresAt;
+
+        expect(structured.ttlMs).toBe(60_000);
+        expectString(expiresAt);
+        const expiresAtMs = Date.parse(expiresAt);
+        expect(expiresAtMs).toBeGreaterThanOrEqual(before + 60_000);
+        expect(expiresAtMs).toBeLessThanOrEqual(after + 60_000);
+        expect(textOf(result)).toContain("resumeDeadline");
+        expect(textOf(result)).toContain("1 minute approval window");
+        const interaction = structured.interaction as Record<string, unknown>;
+        expect(interaction.instructions).toContain("Resume before");
+      },
+      { elicitationMode: { mode: "model" }, pausedExecutionLeaseMs: 60_000 },
     );
   });
 
@@ -1203,11 +1690,93 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
 });
 
 // ---------------------------------------------------------------------------
+// Approval terms — the request's ride out as `_meta`, the answer's ride back
+// ---------------------------------------------------------------------------
+
+describe("MCP host server — approval terms", () => {
+  const appApproval = FormElicitation.make({
+    message: 'Allow Computer Use to use "Finder"?',
+    requestedSchema: {},
+    meta: { persist: ["session", "always"], connector_name: "Computer Use" },
+  });
+
+  // The engine hands the response back as the execution's result, so the
+  // structured output carries it verbatim.
+  const responseOf = (structuredContent: unknown): unknown =>
+    (structuredContent as { readonly result: unknown }).result;
+
+  it("native mode shows the client the offered scopes and returns the one it chose", async () => {
+    const engine = makeElicitingEngine(appApproval, (r) => r);
+    let seen: unknown;
+
+    await withNativeClient(engine, ELICITATION_CAPS, async (client) => {
+      client.setRequestHandler(ElicitRequestSchema, async (request) => {
+        seen = request.params._meta;
+        return { action: "accept" as const, content: {}, _meta: { persist: "always" } };
+      });
+
+      const result = await client.callTool({ name: "execute", arguments: { code: "finder" } });
+      expect(seen).toEqual({ persist: ["session", "always"], connector_name: "Computer Use" });
+      expect(responseOf(result.structuredContent)).toEqual({
+        action: "accept",
+        content: {},
+        meta: { persist: "always" },
+      });
+    });
+  });
+
+  it("native mode invents no terms when the client states none", async () => {
+    const engine = makeElicitingEngine(appApproval, (r) => r);
+
+    await withNativeClient(engine, ELICITATION_CAPS, async (client) => {
+      client.setRequestHandler(ElicitRequestSchema, async () => ({
+        action: "accept" as const,
+        content: {},
+      }));
+
+      const result = await client.callTool({ name: "execute", arguments: { code: "finder" } });
+      expect(responseOf(result.structuredContent)).toEqual({ action: "accept", content: {} });
+    });
+  });
+
+  it("model mode passes the resume tool's persist choice to the engine", async () => {
+    const received: unknown[] = [];
+    const engine = makeStubEngine({
+      resume: (_id, response) =>
+        Effect.sync(() => {
+          received.push(response);
+          return { status: "completed", result: { result: "ok" } };
+        }),
+    });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_1", action: "accept", persist: "session" },
+        });
+        await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_2", action: "accept" },
+        });
+        expect(received).toEqual([
+          { action: "accept", content: undefined, meta: { persist: "session" } },
+          { action: "accept", content: undefined },
+        ]);
+      },
+      { elicitationMode: { mode: "model" } },
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Elicitation error handling
 // ---------------------------------------------------------------------------
 
 describe("MCP host server — elicitation error handling", () => {
-  it("elicitInput failure falls back to cancel", async () => {
+  it("elicitInput failure is not reported as user cancellation", async () => {
     const engine = makeElicitingEngine(
       FormElicitation.make({
         message: "will fail",
@@ -1229,7 +1798,15 @@ describe("MCP host server — elicitation error handling", () => {
         name: "execute",
         arguments: { code: "fail" },
       });
-      expect(result.content).toEqual([{ type: "text", text: "fallback:cancel" }]);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toMatch(
+        /^Error: Native elicitation transport failed \[[0-9a-f]{8}\]\. Reconnect the MCP client and try again\.$/,
+      );
+      expect(result.structuredContent).toMatchObject({
+        status: "error",
+        errorCode: "native_elicitation_transport_failed",
+      });
+      expect(textOf(result)).not.toContain("fallback:cancel");
     });
   });
 });
@@ -1347,5 +1924,247 @@ describe("MCP host server — multiple elicitations", () => {
       expect(result.content).toEqual([{ type: "text", text: "name=Alice,confirmed=true" }]);
       expect(callCount).toBe(2);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// skills tool
+// ---------------------------------------------------------------------------
+
+describe("MCP host server — skills tool", () => {
+  it("registers a skills tool alongside execute", async () => {
+    await withClient(makeStubEngine({}), NO_CAPS, async (client) => {
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name)).toContain("skills");
+    });
+  });
+
+  // pi and other hosts that ship no skill tool of their own read
+  // `executor_skills` as the general skill reader they are missing, so the
+  // description has to scope itself to this server before a model tries to
+  // read a SKILL.md through it.
+  it("scopes the skills tool description to this server's own docs", async () => {
+    await withClient(makeStubEngine({}), NO_CAPS, async (client) => {
+      const { tools } = await client.listTools();
+      const description = tools.find((t) => t.name === "skills")?.description ?? "";
+      expect(description).toContain("Not a general skill reader");
+      expect(description).toContain("SKILL.md");
+    });
+  });
+
+  it("returns the execute skill body by name", async () => {
+    await withClient(makeStubEngine({}), NO_CAPS, async (client) => {
+      const result = await client.callTool({
+        name: "skills",
+        arguments: { name: "execute" },
+      });
+      const text = textOf(result);
+      // The how-to that the execute description used to inline.
+      expect(text).toContain("## Workflow");
+      expect(text).toContain("## Rules");
+      expect(text).toContain("Use `emit(value)` to append user-visible output");
+      expect(result.isError).toBeFalsy();
+      // The body is the payload, returned ONLY as text content. Attaching a
+      // partial structuredContent ({status,name}) makes clients that prefer
+      // structured output surface that and drop the text, so the guide silently
+      // fails to load. Pin the single-channel shape so that can't regress.
+      expect(result.structuredContent).toBeUndefined();
+    });
+  });
+
+  it("appends the live integration inventory to the execute skill", async () => {
+    const description = [
+      "Execute TypeScript in a sandboxed runtime.",
+      "",
+      "## Available integrations",
+      "",
+      "Integrations you have connected. Their tools live under `tools.<integration>.…`.",
+      "- `acme`",
+    ].join("\n");
+    await withClient(makeStubEngine({ description }), NO_CAPS, async (client) => {
+      const result = await client.callTool({ name: "skills", arguments: { name: "execute" } });
+      const text = textOf(result);
+      // The how-to body still comes first ...
+      expect(text).toContain("## Workflow");
+      // ... and the live inventory the description carries is appended.
+      expect(text).toContain("## Available integrations");
+      expect(text).toContain("- `acme`");
+    });
+  });
+
+  it("lists available skills when called without a name", async () => {
+    await withClient(makeStubEngine({}), NO_CAPS, async (client) => {
+      const result = await client.callTool({
+        name: "skills",
+        arguments: {},
+      });
+      expect(textOf(result)).toContain("`execute`");
+      expect(result.structuredContent).toBeUndefined();
+    });
+  });
+
+  it("reports an unknown skill name as an error and lists valid names", async () => {
+    await withClient(makeStubEngine({}), NO_CAPS, async (client) => {
+      const result = await client.callTool({
+        name: "skills",
+        arguments: { name: "nope" },
+      });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('No skill named "nope"');
+      // The miss is where a model that asked for an outside skill lands, so the
+      // note names the boundary instead of only reporting the bad name.
+      expect(textOf(result)).toContain("only Executor's own docs");
+      expect(textOf(result)).toContain("`execute`");
+      expect(result.structuredContent).toBeUndefined();
+    });
+  });
+});
+
+describe("MCP host server — hang-visibility tracing", () => {
+  it("execute emits a start marker and stamps the JSON-RPC id on execution spans", async () => {
+    const engine = makeStubEngine({});
+
+    await withTracedClient(engine, async (client, spans) => {
+      await client.callTool({ name: "execute", arguments: { code: "1+1" } });
+
+      // The start marker ends (becomes exportable) the moment execution
+      // begins: a start without a matching completed `mcp.host.tool.execute`
+      // is the killed-execution signal.
+      const start = spans.find((span) => span.name === "mcp.host.tool.execute.start");
+      expectDefined(start);
+      expect(start.ended).toBe(true);
+      expect(start.attributes.get("mcp.rpc.id")).toBeDefined();
+      // Session id is stamped even without a transport session so the rpc id
+      // is never ambiguous across sessions.
+      expect(start.attributes.get("mcp.request.session_id")).toBeDefined();
+
+      // The completion span carries the same join key.
+      const execute = spans.find((span) => span.name === "mcp.host.tool.execute");
+      expectDefined(execute);
+      expect(execute.attributes.get("mcp.rpc.id")).toBe(start.attributes.get("mcp.rpc.id"));
+      expect(execute.ended).toBe(true);
+    });
+  });
+
+  it("resume emits a start marker carrying the execution id and rpc id", async () => {
+    const engine = makeStubEngine({
+      resume: () => Effect.succeed({ status: "completed", result: { result: "resumed" } }),
+    });
+
+    await withTracedClient(engine, async (client, spans) => {
+      await client.callTool({
+        name: "resume",
+        arguments: { executionId: "exec-1", action: "accept" },
+      });
+
+      const start = spans.find((span) => span.name === "mcp.host.tool.resume.start");
+      expectDefined(start);
+      expect(start.ended).toBe(true);
+      expect(start.attributes.get("mcp.execute.execution_id")).toBe("exec-1");
+      expect(start.attributes.get("mcp.rpc.id")).toBeDefined();
+
+      const resume = spans.find((span) => span.name === "mcp.host.tool.resume");
+      expectDefined(resume);
+      expect(resume.attributes.get("mcp.rpc.id")).toBe(start.attributes.get("mcp.rpc.id"));
+    });
+  });
+
+  it("browser-approval resume emits its own start marker paired to its completion span", async () => {
+    const engine = makeStubEngine({
+      resume: () => Effect.succeed({ status: "completed", result: { result: "resumed" } }),
+    });
+
+    await withTracedClient(
+      engine,
+      async (client, spans) => {
+        await client.callTool({ name: "resume", arguments: { executionId: "exec-2" } });
+
+        // Distinct marker name: pairing start↔completion 1:1 keeps the
+        // started-without-finishing query unambiguous across resume modes.
+        const start = spans.find(
+          (span) => span.name === "mcp.host.tool.resume.browser_approval.start",
+        );
+        expectDefined(start);
+        expect(start.ended).toBe(true);
+        expect(start.attributes.get("mcp.execute.execution_id")).toBe("exec-2");
+
+        const completion = spans.find(
+          (span) => span.name === "mcp.host.tool.resume.browser_approval",
+        );
+        expectDefined(completion);
+        expect(completion.attributes.get("mcp.rpc.id")).toBe(start.attributes.get("mcp.rpc.id"));
+      },
+      {
+        elicitationMode: { mode: "browser", approvalUrl: (id) => `/approve/${id}` },
+        browserApprovalStore: {
+          takeResponse: () =>
+            Effect.succeed({
+              response: { action: "accept" as const },
+              orgWriteAccess: "allowed" as const,
+            }),
+        },
+      },
+    );
+  });
+});
+
+// Pins that formatting a completed execution for MCP walks the result value
+// exactly once (`formatExecuteResult`'s pretty print), with or without emit()
+// output — the with-output and without-output branches are alternatives, never
+// stacked. A `toJSON` probe counts full `JSON.stringify` walks of the value.
+describe("formatMcpExecutionOutcome serialization cost", () => {
+  const instrumented = () => {
+    let walks = 0;
+    const probe = {
+      toJSON: () => {
+        walks += 1;
+        return "probe";
+      },
+    };
+    return { value: { data: [1, 2, 3], probe }, walks: () => walks };
+  };
+
+  it("stringifies the result value once for a plain completed outcome", () => {
+    const fixture = instrumented();
+    const outcome: ExecutionResult = {
+      status: "completed",
+      result: { result: fixture.value, logs: [] },
+    };
+
+    const result = formatMcpExecutionOutcome(outcome);
+
+    expect(fixture.walks()).toBe(1);
+    const first = result.content[0];
+    expectDefined(first);
+    expect(first).toEqual({
+      type: "text",
+      text: JSON.stringify(fixture.value, null, 2),
+    });
+    expectDefined(result.structuredContent);
+    expect(result.structuredContent["result"]).toBe(fixture.value);
+    // The identity probe above walked the value once more; discount it.
+    expect(fixture.walks()).toBe(2);
+  });
+
+  it("stringifies the result value once when emit() output is present", () => {
+    const fixture = instrumented();
+    const outcome: ExecutionResult = {
+      status: "completed",
+      result: {
+        result: fixture.value,
+        logs: [],
+        output: [{ type: "content", content: { type: "text", text: "emitted" } }],
+      },
+    };
+
+    const result = formatMcpExecutionOutcome(outcome);
+
+    expect(fixture.walks()).toBe(1);
+    expect(result.content[0]).toEqual({ type: "text", text: "emitted" });
+    const returned = result.content[1];
+    expectDefined(returned);
+    expect(returned.type).toBe("text");
+    if (returned.type !== "text") return;
+    expect(returned.text).toContain('"data"');
   });
 });

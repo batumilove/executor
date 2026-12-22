@@ -1,8 +1,10 @@
+import { verifyAdmin } from "./support/admin-mfa";
 // Cloud-only: the connection OWNER model, with real multi-user organizations.
 // Every connection is filed under `owner: "org"` (shared with the whole tenant)
 // or `owner: "user"` (this subject's own). The org membership is built through
-// the real product flows — invite → accept-invitation, create-organization,
-// switch-organization — so the guarantees hold for genuine sessions:
+// the real product flows — invite → accept-invitation, and a second org the
+// account belongs to in WorkOS (v1 creates none; see `addOrg`) — so the
+// guarantees hold for genuine sessions:
 //
 //   1. A user-owned connection is private to its creator, even from co-workers
 //      in the same org (personal OAuth tokens don't leak to colleagues).
@@ -21,6 +23,7 @@ import { AuthTemplateSlug, ConnectionName, IntegrationSlug } from "@executor-js/
 import { scenario } from "../src/scenario";
 import { Api, Target } from "../src/services";
 import type { Identity, Target as TargetShape } from "../src/target";
+import { addOrg } from "./support/session";
 
 const api = composePluginApi([openApiHttpPlugin()] as const);
 type Client = HttpApiClient.ForApi<typeof api>;
@@ -65,16 +68,17 @@ const freshConnectionName = () => ConnectionName.make(`conn${randomBytes(4).toSt
 // These mirror what the product web app does: cookie-authenticated calls whose
 // responses re-seal the session when the active org changes.
 
-const cookieOf = (identity: Identity): string => identity.headers?.["cookie"] ?? "";
-
 const postJson = (target: TargetShape, path: string, identity: Identity, body: unknown) =>
   Effect.promise(async () => {
     const response = await fetch(new URL(path, target.baseUrl), {
       method: "POST",
       headers: {
+        // The identity's own headers (session cookie + org selector) exactly
+        // as its API client would send them — org-scoped endpoints fail
+        // closed without the selector.
+        ...(identity.headers ?? {}),
         "content-type": "application/json",
         origin: new URL(target.baseUrl).origin,
-        cookie: cookieOf(identity),
       },
       body: JSON.stringify(body),
     });
@@ -84,50 +88,78 @@ const postJson = (target: TargetShape, path: string, identity: Identity, body: u
     return response;
   });
 
-/** The identity re-bound to the refreshed session cookie a response set. */
-const withRefreshedSession = (identity: Identity, response: Response): Identity => {
+/** The identity re-bound to the refreshed session cookie a response set,
+ *  scoped to `orgSelector` via the selector header (see switchOrg). */
+const withRefreshedSession = (
+  identity: Identity,
+  response: Response,
+  orgSelector: string,
+): Identity => {
   const refreshed = (response.headers.getSetCookie?.() ?? [])
     .find((header) => header.startsWith("wos-session="))
     ?.split(";")[0];
   if (!refreshed) throw new Error("response did not refresh the session cookie");
-  return { ...identity, headers: { cookie: refreshed } };
+  return {
+    ...identity,
+    headers: { cookie: refreshed, [ORG_SELECTOR_HEADER]: orgSelector },
+  };
+};
+
+/** The org selector this identity's requests carry — the same header the web
+ *  client derives from the console URL (identities minted with an org carry
+ *  it; org-scoped reads fail closed without one). */
+const orgSelectorOf = (identity: Identity): string => {
+  const selector = identity.headers?.[ORG_SELECTOR_HEADER];
+  if (!selector) throw new Error(`identity ${identity.label} carries no org selector header`);
+  return selector;
 };
 
 /** Invite `member` into `admin`'s org and accept — the real invite flow.
- *  Returns the member identity with its session re-bound to that org. */
+ *  Returns the member identity with its requests scoped to that org. */
 const joinOrg = (target: TargetShape, admin: Identity, member: Identity) =>
   Effect.gen(function* () {
-    const inviteResponse = yield* postJson(target, "/api/account/members/invite", admin, {
+    const verifiedAdmin = yield* verifyAdmin(target.baseUrl, admin);
+    const inviteResponse = yield* postJson(target, "/api/account/members/invite", verifiedAdmin, {
       email: member.credentials?.email,
     });
     const invitation = (yield* Effect.promise(() => inviteResponse.json())) as { id: string };
     const acceptResponse = yield* postJson(target, "/api/auth/accept-invitation", member, {
       invitationId: invitation.id,
     });
-    return withRefreshedSession(member, acceptResponse);
+    return withRefreshedSession(member, acceptResponse, orgSelectorOf(admin));
   });
 
-/** Create another org for this account; returns the identity bound to it. */
-const createAnotherOrg = (target: TargetShape, identity: Identity, name: string) =>
-  Effect.gen(function* () {
-    const response = yield* postJson(target, "/api/auth/create-organization", identity, { name });
-    return withRefreshedSession(identity, response);
+// `/api/auth/switch-organization` (session-cookie-based org switching) was
+// removed in #1000 (commit 1f9bfe06b): the URL is now the scope authority, not
+// the session. A request picks its active org via the `x-executor-organization`
+// header (apps/cloud/src/auth/organization.ts's `ORG_SELECTOR_HEADER`,
+// `EXECUTOR_ORG_SELECTOR_HEADER = "x-executor-organization"` in
+// packages/core/sdk/src/server-connection.ts). Org-scoped API reads FAIL
+// CLOSED without it — there is deliberately no fallback to the session's
+// cookie-pinned org (that fallback served wrong-tenant data to multi-org
+// users). The header is a SELECTOR, not a trust boundary — the server
+// re-checks live membership — so attaching it directly to the identity here
+// is exactly what the real web client does from the console URL's slug.
+const ORG_SELECTOR_HEADER = "x-executor-organization";
+
+/** Switch this account's active org; returns the identity scoped to it via
+ *  the per-request org-selector header (no session mutation involved). */
+const switchOrg = (
+  _target: TargetShape,
+  identity: Identity,
+  organizationId: string,
+): Effect.Effect<Identity> =>
+  Effect.succeed({
+    ...identity,
+    headers: { ...identity.headers, [ORG_SELECTOR_HEADER]: organizationId },
   });
 
-/** Switch this account's active org; returns the identity bound to it. */
-const switchOrg = (target: TargetShape, identity: Identity, organizationId: string) =>
-  Effect.gen(function* () {
-    const response = yield* postJson(target, "/api/auth/switch-organization", identity, {
-      organizationId,
-    });
-    return withRefreshedSession(identity, response);
-  });
-
-/** The org this identity's session is currently bound to. */
+/** The org this identity's requests are scoped to (selector header included,
+ *  mirroring the web client). */
 const activeOrganizationId = (target: TargetShape, identity: Identity) =>
   Effect.promise(async () => {
     const response = await fetch(new URL("/api/auth/me", target.baseUrl), {
-      headers: { cookie: cookieOf(identity) },
+      headers: identity.headers ?? {},
     });
     if (!response.ok) throw new Error(`/api/auth/me failed (${response.status})`);
     const body = (await response.json()) as { organization: { id: string } | null };
@@ -259,8 +291,8 @@ scenario(
       },
     });
 
-    // The SAME account creates and switches into a second org.
-    const userInOrgB = yield* createAnotherOrg(
+    // The SAME account in a second org.
+    const { identity: userInOrgB } = yield* addOrg(
       target,
       userInOrgA,
       `Second Org ${randomBytes(3).toString("hex")}`,

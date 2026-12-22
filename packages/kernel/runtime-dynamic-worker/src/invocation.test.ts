@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import type { SandboxToolInvoker } from "@executor-js/codemode-core";
 import { ExecutionToolError } from "@executor-js/execution";
 import {
+  classifySandboxFailure,
   ToolDispatcher,
   makeDynamicWorkerExecutor,
   renderWorkerError,
@@ -156,6 +157,52 @@ describe("serializeWorkerCause", () => {
   });
 });
 
+describe("classifySandboxFailure", () => {
+  // Each string here is a real `status.message` seen on the
+  // executor.runtime.* spans in production. They reject the worker loader
+  // or the evaluate RPC and were collapsed to an opaque "Internal tool
+  // error" before the model could act on them. CPU/memory/capacity limits
+  // can't be triggered deterministically inside a unit-test isolate, so we
+  // pin their classification here; the syntax and serialization paths also
+  // have live WorkerLoader coverage above.
+  it.each([
+    ["Failed to start Worker:\nUncaught SyntaxError: Unexpected token '='", "compilation"],
+    ["Unexpected token '{'", "compilation"],
+    ["Invalid or unexpected token", "compilation"],
+    ["Symbol(nope) could not be cloned.", "runtime"],
+    [
+      'Could not serialize object of type "Cloudflare". This type does not support serialization.',
+      "runtime",
+    ],
+    ["Worker exceeded CPU time limit.", "runtime"],
+    ["Worker exceeded memory limit.", "runtime"],
+    ["Too many concurrent dynamic workers", "runtime"],
+  ] as const)("classifies %j as %s", (message, expected) => {
+    expect(classifySandboxFailure({ __type: "Error", name: "Error", message }, message)).toBe(
+      expected,
+    );
+  });
+
+  it("classifies a SyntaxError by name even when the message is bare", () => {
+    expect(
+      classifySandboxFailure({ __type: "Error", name: "SyntaxError", message: "boom" }, "boom"),
+    ).toBe("compilation");
+  });
+
+  it("classifies a DataCloneError by name even when the message is bare", () => {
+    expect(
+      classifySandboxFailure({ __type: "Error", name: "DataCloneError", message: "boom" }, "boom"),
+    ).toBe("runtime");
+  });
+
+  it("leaves an unrecognized defect opaque (internal)", () => {
+    const message = "the RPC receiver does not implement the method";
+    expect(classifySandboxFailure({ __type: "Error", name: "TypeError", message }, message)).toBe(
+      "internal",
+    );
+  });
+});
+
 describe("makeDynamicWorkerExecutor", () => {
   const loader = (env as { LOADER: WorkerLoader }).LOADER;
 
@@ -236,6 +283,7 @@ describe("makeDynamicWorkerExecutor", () => {
     );
 
     expect(result.error).toBe('{"code":"bad_request","detail":"team missing"}');
+    expect(result.errorKind).toBe("thrown");
     expect(result.result).toBeNull();
   });
 
@@ -257,6 +305,7 @@ describe("makeDynamicWorkerExecutor", () => {
     );
 
     expect(result.error).toBeUndefined();
+    expect(result.errorKind).toBeUndefined();
     expect(result.result).toBe(7);
   });
 
@@ -269,6 +318,80 @@ describe("makeDynamicWorkerExecutor", () => {
     );
 
     expect(result.error).toBe("Internal tool error");
+    expect(result.errorKind).toBe("tool_error");
+  });
+
+  it("classifies a wrong-shape property access as a type error", async () => {
+    const executor = makeDynamicWorkerExecutor({ loader });
+    const invoker = makeInvoker(() => ({ ok: true, data: {} }));
+
+    // The wrong-shape-guess signature: the script assumes a response field
+    // that isn't there and dereferences undefined.
+    const result = await Effect.runPromise(
+      executor.execute(
+        "async () => { const r = await tools.issues.list({}); return r.issues.length; }",
+        invoker,
+      ),
+    );
+
+    expect(result.result).toBeNull();
+    expect(result.error).toContain("undefined");
+    expect(result.errorKind).toBe("type_error");
+  });
+
+  it("surfaces a syntax error with the parser's descriptive message, not an opaque generic", async () => {
+    const executor = makeDynamicWorkerExecutor({ loader });
+    const invoker = makeInvoker(() => null);
+
+    // A genuine parse error: `const` with no binding name. Before the fix
+    // this threw in stripTypeScript, became a DynamicWorkerExecutionError
+    // on the failure channel, and the host collapsed it to the opaque
+    // "Internal tool error". The model needs the real reason to self-correct.
+    const result = await Effect.runPromise(
+      executor.execute("async () => { const = 5; return 1; }", invoker),
+    );
+
+    expect(result.result).toBeNull();
+    expect(result.error).toBeDefined();
+    expect(result.error).not.toBe("Internal tool error");
+    expect(result.error).not.toContain("Internal tool error");
+    expect(result.error?.toLowerCase()).toContain("unexpected");
+    expect(result.errorKind).toBe("syntax_error");
+  });
+
+  it("surfaces smart-quote paste errors descriptively", async () => {
+    const executor = makeDynamicWorkerExecutor({ loader });
+    const invoker = makeInvoker(() => null);
+
+    // Curly quotes from a copy-paste are the most common real-world cause:
+    // the snippet looks fine to a human but is invalid JavaScript.
+    const result = await Effect.runPromise(
+      executor.execute("async () => { return “hello”; }", invoker),
+    );
+
+    expect(result.result).toBeNull();
+    expect(result.error).toBeDefined();
+    expect(result.error).not.toBe("Internal tool error");
+  });
+
+  it("surfaces a non-serializable return value descriptively, not opaquely", async () => {
+    const executor = makeDynamicWorkerExecutor({ loader });
+    const invoker = makeInvoker(() => null);
+
+    // Returning a value that can't cross the sandbox boundary (a Symbol, a
+    // host object) rejects the evaluate RPC with a DataCloneError. That is
+    // the user's own code, not a sandbox defect, so the model needs to be
+    // told what it returned can't be serialized rather than getting an
+    // opaque "Internal tool error". Production analog: "Could not serialize
+    // object of type Cloudflare".
+    const result = await Effect.runPromise(executor.execute("async () => Symbol('nope')", invoker));
+
+    expect(result.result).toBeNull();
+    expect(result.error).toBeDefined();
+    expect(result.error).not.toBe("Internal tool error");
+    expect(result.error).not.toContain("Internal tool error");
+    expect(result.error?.toLowerCase()).toContain("could not be cloned");
+    expect(result.errorKind).toBe("serialization_error");
   });
 
   it("preserves public ExecutionToolError messages across the worker bridge", async () => {
@@ -290,6 +413,7 @@ describe("makeDynamicWorkerExecutor", () => {
     expect(result.error).toBe(
       "tools.search expects an object: { query?: string; namespace?: string; limit?: number; offset?: number }",
     );
+    expect(result.errorKind).toBe("tool_error");
   });
 
   it("does not expose host error stack details to sandbox error handlers", async () => {
@@ -382,6 +506,66 @@ describe("makeDynamicWorkerExecutor", () => {
 
     expect(result.error).toBeUndefined();
     expect(result.result).toBe(30);
+  });
+
+  it("suspends the execution deadline while a tool dispatch is in flight", async () => {
+    const timeoutMs = 200;
+    const executor = makeDynamicWorkerExecutor({
+      loader,
+      timeoutMs,
+      hostTimeoutGraceMs: 5_000,
+    });
+    const invoker: SandboxToolInvoker = {
+      invoke: () => Effect.sleep(timeoutMs * 3).pipe(Effect.as("slow result")),
+    };
+
+    const result = await Effect.runPromise(
+      executor.execute("async () => await tools.slow.wait({})", invoker),
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.result).toBe("slow result");
+  });
+
+  it("still times out continuous autonomous compute", async () => {
+    const timeoutMs = 200;
+    const executor = makeDynamicWorkerExecutor({
+      loader,
+      timeoutMs,
+      hostTimeoutGraceMs: 5_000,
+    });
+    const invoker = makeInvoker(() => null);
+
+    const result = await Effect.runPromise(
+      executor.execute("async () => await new Promise(() => {})", invoker),
+    );
+
+    expect(result.result).toBeNull();
+    expect(result.error).toBe(`Execution timed out after ${timeoutMs}ms`);
+    expect(result.errorKind).toBe("timeout");
+  });
+
+  it("resets the execution deadline after a tool dispatch returns", async () => {
+    const timeoutMs = 200;
+    const executor = makeDynamicWorkerExecutor({
+      loader,
+      timeoutMs,
+      hostTimeoutGraceMs: 5_000,
+    });
+    const invoker: SandboxToolInvoker = {
+      invoke: () => Effect.sleep(timeoutMs * 3).pipe(Effect.as("done")),
+    };
+
+    const result = await Effect.runPromise(
+      executor.execute(
+        "async () => { await tools.slow.wait({}); await new Promise(() => {}); }",
+        invoker,
+      ),
+    );
+
+    expect(result.result).toBeNull();
+    expect(result.error).toBe(`Execution timed out after ${timeoutMs}ms`);
+    expect(result.errorKind).toBe("timeout");
   });
 
   it("returns an execution error for circular tool args", async () => {
@@ -815,6 +999,58 @@ describe("makeDynamicWorkerExecutor", () => {
       expect(result.error).toBeUndefined();
       expect(capturedPath).toBe("a.b.c.d.e");
       expect(result.result).toBe("a.b.c.d.e");
+    }),
+  );
+
+  it.effect("tools proxy throws a search hint on enumeration", () =>
+    Effect.gen(function* () {
+      const executor = makeDynamicWorkerExecutor({ loader });
+      const invoker = makeInvoker(() => null);
+
+      const result = yield* executor.execute(
+        `async () => {
+          const outcomes = {};
+          try {
+            Object.keys(tools);
+            outcomes.keys = "no error";
+          } catch (e) {
+            outcomes.keys = e instanceof Error ? e.message : String(e);
+          }
+          try {
+            ({ ...tools.github });
+            outcomes.spread = "no error";
+          } catch (e) {
+            outcomes.spread = e instanceof Error ? e.message : String(e);
+          }
+          return outcomes;
+        }`,
+        invoker,
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toEqual({
+        keys: 'tools is a lazy proxy and cannot be enumerated. Use tools.search({ query: "..." }) to find tools, tools.search({ namespace: "<integration>", query: "" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.',
+        spread:
+          'tools.github is a lazy proxy and cannot be enumerated. Use tools.search({ query: "..." }) to find tools, tools.search({ namespace: "<integration>", query: "" }) to list every tool in an integration, or tools.executor.coreTools.connections.list({}) to list saved connections.',
+      });
+    }),
+  );
+
+  it.effect("tools proxy still invokes and chains after the enumeration traps", () =>
+    Effect.gen(function* () {
+      const executor = makeDynamicWorkerExecutor({ loader });
+      const invoker = makeInvoker(({ path }) => path);
+
+      const result = yield* executor.execute(
+        `async () => {
+          try { Object.keys(tools); } catch {}
+          return tools.a.b.c({});
+        }`,
+        invoker,
+      );
+
+      expect(result.error).toBeUndefined();
+      expect(result.result).toBe("a.b.c");
     }),
   );
 });
