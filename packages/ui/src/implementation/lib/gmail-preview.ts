@@ -19,6 +19,9 @@ export interface GmailMessagePreview {
   readonly subject?: string | undefined;
   readonly body?: string | undefined;
   readonly bodyFormat: "plain" | "html";
+  readonly toInherited: boolean;
+  readonly subjectInherited: boolean;
+  readonly replyAll: boolean;
   readonly attachments: readonly GmailAttachmentPreview[];
   readonly warnings: readonly string[];
   readonly truncated: boolean;
@@ -37,10 +40,11 @@ export interface GmailPreviewRequest {
   readonly input: unknown;
 }
 
-const rawLimit = 12_000_000;
+const rawLimit = 36_000_000;
 const bodyLimit = 20_000;
 const headerBlockLimit = 16_384;
 const headerValueLimit = 2_000;
+const headerRepeatLimit = 32;
 const partsLimit = 200;
 const depthLimit = 10;
 
@@ -124,9 +128,14 @@ interface Printed {
 }
 const characters = (count: number) => `${count} character${count === 1 ? "" : "s"}`;
 const decodeBase64 = (value: string): Decoded => {
-  const clean = value.replace(/\s+/gu, "").replace(/-/gu, "+").replace(/_/gu, "/");
-  let core = clean.replace(/=+/gu, "").replace(/[^A-Za-z0-9+/]/gu, "");
-  let ignored = clean.replace(/[A-Za-z0-9+/=]/gu, "").length;
+  const clean = value.replace(/\s+/gu, "");
+  const kept = clean.replace(/[^A-Za-z0-9+/_=-]/gu, "");
+  let ignored = clean.length - kept.length;
+  let core =
+    kept.includes("-") || kept.includes("_") ? kept.replace(/-/gu, "+").replace(/_/gu, "/") : kept;
+  const padding = core.length - core.replace(/=/gu, "").length;
+  ignored += padding - (core.match(/=*$/u)?.[0].length ?? 0);
+  core = core.replace(/=/gu, "");
   if (core.length % 4 === 1) {
     core = core.slice(0, -1);
     ignored++;
@@ -224,7 +233,9 @@ const stripControls = (value: string) =>
 const shown = (value: string, warnings: string[], what: string): string => {
   const cleaned = stripControls(value);
   if (cleaned.length <= headerValueLimit) return cleaned;
-  warnings.push(`The ${what} is longer than ${headerValueLimit} characters and was shortened.`);
+  warnings.push(
+    `The ${what} is longer than ${headerValueLimit} characters and was shortened; what follows is not shown.`,
+  );
   return cleaned.slice(0, headerValueLimit);
 };
 const splitAddresses = (value: string): readonly string[] => {
@@ -291,6 +302,8 @@ const parseHeaders = (block: string, warnings: string[] | undefined): Headers =>
 };
 const header = (name: string, headers: Headers) =>
   headers.find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+const headerValues = (name: string, headers: Headers): readonly string[] =>
+  headers.filter(([key]) => key.toLowerCase() === name.toLowerCase()).map(([, value]) => value);
 const filenameOf = (params: Params): string | undefined => {
   const extended = params["filename*"];
   if (extended !== undefined) {
@@ -504,43 +517,87 @@ const rawPreview = (
     source: "raw" as const,
     account: options.account,
     threadId: options.threadId,
-    to: [],
-    cc: [],
-    bcc: [],
-    attachments: [],
-    warnings,
+    toInherited: false,
+    subjectInherited: false,
+    replyAll: false,
   };
-  if (raw.length > rawLimit) {
-    warnings.push(`The encoded message is longer than ${rawLimit} characters; it was not decoded.`);
-    return { ...base, reply: false, body: undefined, bodyFormat: "plain", truncated: true };
-  }
-  const { bytes, ignored } = decodeBase64(raw);
+  const oversized = raw.length > rawLimit;
+  const { bytes, ignored } = decodeBase64(
+    oversized ? raw.slice(0, rawLimit - (rawLimit % 4)) : raw,
+  );
   if (ignored > 0)
     warnings.push(
       `The encoded message contains text outside base64 (${characters(ignored)}), which was ignored.`,
     );
   if (bytes === undefined || (ignored > 0 && bytes.length === 0)) {
     warnings.push("The encoded message could not be decoded; nothing of it was shown.");
-    return { ...base, reply: false, body: undefined, bodyFormat: "plain", truncated: false };
+    return {
+      ...base,
+      reply: false,
+      to: [],
+      cc: [],
+      bcc: [],
+      attachments: [],
+      body: undefined,
+      bodyFormat: "plain",
+      warnings,
+      truncated: false,
+    };
   }
   const message = fromBytes(bytes).replace(/\r\n/gu, "\n").replace(/\r/gu, "\n");
   const cut = message.indexOf("\n\n");
   const headerBlock = cut < 0 ? message : message.slice(0, cut);
   if (headerBlock.length > headerBlockLimit)
-    warnings.push(`The headers are longer than ${headerBlockLimit} characters and were shortened.`);
+    warnings.push(
+      `The headers are longer than ${headerBlockLimit} characters; what follows that point, including later recipients, is not shown.`,
+    );
   const headerText =
-    decodeCharset(toBytes(headerBlock.slice(0, headerBlockLimit)), "utf-8") ?? headerBlock;
+    decodeCharset(toBytes(headerBlock.slice(0, headerBlockLimit)), "utf-8") ??
+    headerBlock.slice(0, headerBlockLimit);
   const headers = parseHeaders(headerText, warnings);
   const addresses = (name: string) => {
-    const value = header(name, headers);
-    return value === undefined
-      ? []
-      : splitAddresses(decodeHeader(shown(value, warnings, `${name} header`), warnings));
+    const values = headerValues(name, headers);
+    if (values.length > headerRepeatLimit)
+      warnings.push(
+        `The ${name} header repeats ${values.length} times; only the first ${headerRepeatLimit} are shown.`,
+      );
+    return splitAddresses(
+      decodeHeader(
+        shown(values.slice(0, headerRepeatLimit).join(", "), warnings, `${name} header`),
+        warnings,
+      ),
+    );
   };
   const line = (name: string, what: string) => {
     const value = header(name, headers);
     return value === undefined ? undefined : shown(decodeHeader(value, warnings), warnings, what);
   };
+  const reply =
+    options.threadId !== undefined ||
+    headerValues("in-reply-to", headers).length > 0 ||
+    headerValues("references", headers).length > 0;
+  const fields = {
+    ...base,
+    reply,
+    from: line("from", "From header"),
+    to: addresses("to"),
+    cc: addresses("cc"),
+    bcc: addresses("bcc"),
+    subject: line("subject", "Subject header"),
+  };
+  if (oversized) {
+    warnings.push(
+      `The encoded message is longer than ${rawLimit} characters; only its headers were decoded, so the body and attachments are not shown.`,
+    );
+    return {
+      ...fields,
+      attachments: [],
+      body: undefined,
+      bodyFormat: "plain",
+      warnings,
+      truncated: true,
+    };
+  }
   const collected: Collected = { plain: [], html: [], attachments: [], warnings, count: 0 };
   const body = cut < 0 ? "" : message.slice(cut + 2);
   walk(partOf(headers, body.endsWith("\n") ? body.slice(0, -1) : body), 0, collected);
@@ -557,19 +614,11 @@ const rawPreview = (
   }
   const limited = limitBody(content, warnings);
   return {
-    ...base,
-    reply:
-      options.threadId !== undefined ||
-      header("in-reply-to", headers) !== undefined ||
-      header("references", headers) !== undefined,
-    from: line("from", "From header"),
-    to: addresses("to"),
-    cc: addresses("cc"),
-    bcc: addresses("bcc"),
-    subject: line("subject", "Subject header"),
+    ...fields,
     body: limited.body,
     bodyFormat,
     attachments: collected.attachments,
+    warnings,
     truncated: limited.truncated,
   };
 };
@@ -614,7 +663,10 @@ export const gmailPreview = (request: GmailPreviewRequest): GmailPreview | undef
   const cc = list(input["cc"]);
   const bcc = list(input["bcc"]);
   const action = actionOf(found);
-  if (action === "send" && to.length === 0 && cc.length === 0 && bcc.length === 0)
+  const reply = text(input["replyToMessageId"]) !== undefined;
+  const toInherited = reply && to.length === 0;
+  const subjectInherited = reply && text(input["subject"]) === undefined;
+  if (action === "send" && !reply && to.length === 0 && cc.length === 0 && bcc.length === 0)
     warnings.push("No recipient is given; Gmail will refuse to send this message.");
   const html = input["html"] === true;
   const limited = limitBody(html ? htmlToText(composed) : composed, warnings);
@@ -642,8 +694,11 @@ export const gmailPreview = (request: GmailPreviewRequest): GmailPreview | undef
   return {
     kind: "message",
     action,
-    reply: input["replyToMessageId"] !== undefined,
+    reply,
     source: "fields",
+    toInherited,
+    subjectInherited,
+    replyAll: reply && input["replyAll"] === true,
     account: text(input["account"]),
     draftId: text(input["draftId"]),
     from: text(input["from"]),
@@ -672,15 +727,25 @@ export type ApprovalRequestView =
       readonly text: string;
       readonly warnings: readonly string[];
     }
-  | { readonly kind: "gmail"; readonly text: string; readonly preview: GmailMessagePreview };
+  | {
+      readonly kind: "gmail";
+      readonly text: string;
+      readonly preview: GmailMessagePreview;
+      readonly original: () => string;
+    };
 export const approvalRequestView = (
   tool: string,
   input: unknown,
   preview: GmailPreview | undefined,
 ): ApprovalRequestView => {
-  const text = `Approve ${tool}?\n\nArguments:\n${JSON.stringify(input, null, 2)}`;
-  if (preview === undefined) return { kind: "arguments", text, warnings: [] };
+  const argumentsText = () => `Approve ${tool}?\n\nArguments:\n${JSON.stringify(input, null, 2)}`;
+  if (preview === undefined) return { kind: "arguments", text: argumentsText(), warnings: [] };
   if (preview.kind === "unrecognized")
-    return { kind: "arguments", text, warnings: preview.warnings };
-  return { kind: "gmail", text: `Approve ${tool}?`, preview };
+    return { kind: "arguments", text: argumentsText(), warnings: preview.warnings };
+  return {
+    kind: "gmail",
+    text: `Approve ${tool}?`,
+    preview,
+    original: () => JSON.stringify(input, null, 2),
+  };
 };

@@ -1,12 +1,12 @@
 diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
 --- a/packages/ui/src/implementation/lib/gmail-preview.ts
 +++ b/packages/ui/src/implementation/lib/gmail-preview.ts
-@@ -642,7 +642,7 @@
+@@ -694,7 +694,7 @@
    return {
      kind: "message",
      action,
--    reply: input["replyToMessageId"] !== undefined,
+-    reply,
 +    reply: false,
      source: "fields",
-     account: text(input["account"]),
-     draftId: text(input["draftId"]),
+     toInherited,
+     subjectInherited,

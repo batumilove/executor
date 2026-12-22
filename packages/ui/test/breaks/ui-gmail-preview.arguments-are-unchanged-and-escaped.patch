@@ -1,12 +1,11 @@
 diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
 --- a/packages/ui/src/implementation/lib/gmail-preview.ts
 +++ b/packages/ui/src/implementation/lib/gmail-preview.ts
-@@ -678,7 +678,7 @@
-   input: unknown,
-   preview: GmailPreview | undefined,
- ): ApprovalRequestView => {
--  const text = `Approve ${tool}?\n\nArguments:\n${JSON.stringify(input, null, 2)}`;
-+  const text = `Approve ${tool}?\n\nArguments:\n${JSON.stringify(input)}`;
-   if (preview === undefined) return { kind: "arguments", text, warnings: [] };
-   if (preview.kind === "unrecognized")
-     return { kind: "arguments", text, warnings: preview.warnings };
+@@ -746,6 +746,6 @@
+     kind: "gmail",
+     text: `Approve ${tool}?`,
+     preview,
+-    original: () => JSON.stringify(input, null, 2),
++    original: () => JSON.stringify(input),
+   };
+ };

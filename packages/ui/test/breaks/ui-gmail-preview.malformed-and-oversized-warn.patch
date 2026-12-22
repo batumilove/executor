@@ -1,7 +1,7 @@
 diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
 --- a/packages/ui/src/implementation/lib/gmail-preview.ts
 +++ b/packages/ui/src/implementation/lib/gmail-preview.ts
-@@ -455,8 +455,7 @@
+@@ -468,8 +468,7 @@
        return;
      }
      const { parts, closed } = splitMultipart(part.body, part.params["boundary"]);

@@ -28,15 +28,35 @@ export function GmailPreview({ preview }: { readonly preview: GmailMessagePrevie
       <dl className="space-y-1.5">
         {preview.account !== undefined && <Row label="Account">{preview.account}</Row>}
         {preview.from !== undefined && <Row label="From">{preview.from}</Row>}
-        <Row label="To">{preview.to.length > 0 ? preview.to.join(", ") : "(none)"}</Row>
+        <Row label="To">
+          {preview.to.length > 0
+            ? preview.to.join(", ")
+            : preview.toInherited
+              ? "the sender of the message being answered"
+              : "(none)"}
+        </Row>
         {preview.cc.length > 0 && <Row label="Cc">{preview.cc.join(", ")}</Row>}
         {preview.bcc.length > 0 && <Row label="Bcc">{preview.bcc.join(", ")}</Row>}
         <Row label="Subject">
-          {preview.subject === undefined || preview.subject === "" ? "(none)" : preview.subject}
+          {preview.subject !== undefined && preview.subject !== ""
+            ? preview.subject
+            : preview.subjectInherited
+              ? "Re: plus the subject of the message being answered"
+              : "(none)"}
         </Row>
         {preview.threadId !== undefined && <Row label="Thread">{preview.threadId}</Row>}
         {preview.draftId !== undefined && <Row label="Draft">{preview.draftId}</Row>}
       </dl>
+      {preview.replyAll && (
+        <p className="text-muted-foreground">
+          Reply All: the other recipients of the message being answered are copied too.
+        </p>
+      )}
+      {(preview.toInherited || preview.subjectInherited) && (
+        <p className="text-muted-foreground">
+          Gmail fills these in from the message being answered when the message is sent.
+        </p>
+      )}
       {preview.body !== undefined && (
         <div className="rounded-md border bg-background p-3">
           {preview.bodyFormat === "html" && (

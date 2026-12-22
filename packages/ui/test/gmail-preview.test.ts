@@ -144,6 +144,9 @@ tests(declarations, {
           action: "send",
           reply: true,
           source: "fields",
+          toInherited: false,
+          subjectInherited: false,
+          replyAll: true,
           account: "stan@example.com",
           from: "stan@example.com",
           to: ["ana@example.com", "Nino <nino@example.com>"],
@@ -181,6 +184,46 @@ tests(declarations, {
         expect(html.bodyFormat).toBe("html");
         expect(html.body).toBe("Hi you");
         expect(html.warnings).toHaveLength(1);
+        const implicit = readable(
+          preview("gmail.send", { replyToMessageId: "msg-7", body: "Thanks" }),
+        );
+        expect(implicit).toMatchObject({
+          action: "send",
+          reply: true,
+          to: [],
+          cc: [],
+          bcc: [],
+          toInherited: true,
+          subjectInherited: true,
+          replyAll: false,
+          warnings: [],
+        });
+        expect(implicit.subject).toBeUndefined();
+        expect(
+          readable(
+            preview("gmail.send", { replyToMessageId: "msg-7", replyAll: true, body: "Thanks" }),
+          ).replyAll,
+        ).toBe(true);
+        const nulls = readable(
+          preview("gmail.send", {
+            to: null,
+            cc: null,
+            subject: null,
+            replyToMessageId: null,
+            replyAll: null,
+            body: "Not a reply",
+          }),
+        );
+        expect(nulls).toMatchObject({
+          reply: false,
+          to: [],
+          toInherited: false,
+          subjectInherited: false,
+          replyAll: false,
+        });
+        expect(nulls.warnings).toEqual([
+          "No recipient is given; Gmail will refuse to send this message.",
+        ]);
         const none = readable(preview("gmail.send", { body: "No recipients" }));
         expect(none.warnings).toEqual([
           "No recipient is given; Gmail will refuse to send this message.",
@@ -248,6 +291,27 @@ tests(declarations, {
           { name: "logo.png", size: 3, type: "image/png", inline: true },
         ]);
         expect(withPdf.warnings).toEqual([]);
+        const repeated = readable(
+          preview(
+            "api.gmail.usersMessagesSend",
+            freeze(
+              rawSend(
+                message(
+                  [
+                    "To: first@example.com",
+                    "To: second@example.com",
+                    "Cc: third@example.com",
+                    "Cc: fourth@example.com",
+                    "Subject: Many",
+                  ],
+                  lines("Body"),
+                ),
+              ),
+            ),
+          ),
+        );
+        expect(repeated.to).toEqual(["first@example.com", "second@example.com"]);
+        expect(repeated.cc).toEqual(["third@example.com", "fourth@example.com"]);
         const single = readable(
           preview(
             "usersMessagesSend",
@@ -341,7 +405,7 @@ tests(declarations, {
         expect(broken.body).toBe("Hello");
         expect(broken.warnings).toEqual(
           expect.arrayContaining([
-            "A text part contains text outside base64 (1 character), which was ignored.",
+            "A text part contains text outside base64 (2 characters), which was ignored.",
             "The message ends before its closing boundary; it may be truncated.",
             "A header line has no colon and was skipped.",
             "A text part uses the unsupported transfer encoding x-uuencode; it was not shown.",
@@ -357,13 +421,25 @@ tests(declarations, {
         expect(html.warnings).toEqual([
           "The message has only an HTML body; it is shown as plain text without formatting or links.",
         ]);
-        const oversized = readable(
-          preview("api.gmail.usersMessagesSend", freeze(rawSend(`${"A".repeat(12_000_000)}AAA`))),
+        const big = rawSend(
+          message(
+            ["To: ana@example.com", "Cc: cc@example.com", "Subject: Big"],
+            "A".repeat(27_000_000),
+          ),
         );
-        expect(oversized).toMatchObject({ truncated: true, attachments: [] });
+        expect(big.input.body.raw.length).toBeGreaterThan(36_000_000);
+        const oversized = readable(preview("api.gmail.usersMessagesSend", freeze(big)));
+        expect(oversized).toMatchObject({
+          action: "send",
+          to: ["ana@example.com"],
+          cc: ["cc@example.com"],
+          subject: "Big",
+          truncated: true,
+          attachments: [],
+        });
         expect(oversized.body).toBeUndefined();
         expect(oversized.warnings).toEqual([
-          `The encoded message is longer than 12000000 characters; it was not decoded.`,
+          "The encoded message is longer than 36000000 characters; only its headers were decoded, so the body and attachments are not shown.",
         ]);
         const undecodable = readable(
           preview("api.gmail.usersMessagesSend", freeze(rawSend("!!!!"))),
@@ -434,6 +510,7 @@ tests(declarations, {
       Effect.sync(() => {
         const input = freeze(rawSend(rawWithPdf));
         const before = JSON.stringify(input);
+        const shownText = JSON.stringify(input, null, 2);
         const result = preview("api.gmail.usersMessagesSend", input);
         expect(JSON.stringify(input)).toBe(before);
         const shown = readable(result);
@@ -441,7 +518,8 @@ tests(declarations, {
         expect(view.kind).toBe("gmail");
         expect(view.kind === "gmail" && view.text).toBe("Approve api.gmail.usersMessagesSend?");
         expect(view.kind === "gmail" && view.preview).toBe(shown);
-        expect(view.kind === "gmail" && JSON.stringify(input)).toBe(before);
+        expect(view.kind === "gmail" && view.original()).toBe(shownText);
+        expect(JSON.stringify(input)).toBe(before);
         const plain = {
           tool: "drive.files.create",
           name: "a'b\"c",
