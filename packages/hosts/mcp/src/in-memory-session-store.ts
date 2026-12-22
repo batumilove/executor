@@ -633,7 +633,13 @@ export const makeInMemoryMcpSessionStore = (
    */
   const sweepIdleSessions = async (now: number = Date.now()): Promise<number> => {
     if (idleTtlMs <= 0) return 0;
-    const stale: string[] = [];
+    const isStillIdle = (id: string, requiredTtlMs: number): boolean => {
+      const seen = lastSeen.get(id);
+      return (
+        seen !== undefined && (activeRequests.get(id) ?? 0) === 0 && now - seen >= requiredTtlMs
+      );
+    };
+    const candidates: Array<readonly [id: string, requiredTtlMs: number]> = [];
     for (const [id, seen] of lastSeen.entries()) {
       if ((activeRequests.get(id) ?? 0) !== 0) continue;
       const idleForMs = now - seen;
@@ -646,9 +652,16 @@ export const makeInMemoryMcpSessionStore = (
             )
           : false;
         if (hasPaused) continue;
+        candidates.push([id, idleTtlMs]);
+      } else {
+        candidates.push([id, pausedIdleTtlMs]);
       }
-      stale.push(id);
     }
+    // Revalidate immediately before disposal: an await above may have allowed a
+    // new request to arrive and refresh `lastSeen` or claim `activeRequests`.
+    const stale = candidates
+      .filter(([id, requiredTtlMs]) => isStillIdle(id, requiredTtlMs))
+      .map(([id]) => id);
     // Both flags: an evicted session's transport has no other owner, and leaving
     // it open would keep the very handles the eviction exists to release.
     await Promise.all(stale.map((id) => dispose(id, { transport: true, server: true })));
