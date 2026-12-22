@@ -12,10 +12,8 @@
 // The policy is removed in an `ensuring` finalizer — a leaked require_approval
 // gate on a shared built-in tool would pause unrelated scenarios.
 //
-// Cross-target: runs on every host that wires browser approval (cloud's Durable
-// Object, self-host's in-process store, Cloudflare's DO). The host differences —
-// where the approval URL points, which engine holds the pause — are invisible
-// here; the scenario only drives the rendered console page.
+// The scenario drives the same console page for Cloud's Durable Object and
+// the self-hosted server's in-process approval store.
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { composePluginApi } from "@executor-js/api/server";

@@ -108,8 +108,8 @@ export interface ExecutorDbHandle<
 > extends ExecutorFumaDb<TTables> {
   readonly close: () => Promise<void>;
   /**
-   * Optional blob backend assembled alongside the driver (an R2 bucket on the
-   * Cloudflare hosts). `makeScopedExecutor` threads it into
+   * Optional blob backend assembled alongside the driver (an R2 bucket in
+   * Executor Cloud). `makeScopedExecutor` threads it into
    * `createExecutor({ blobs })`; absent, the executor defaults to the FumaDB
    * `blob` table over `db`.
    */

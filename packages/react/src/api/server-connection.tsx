@@ -85,8 +85,7 @@ let activeConnection = resolveInitialExecutorServerConnection();
 // current URL with no effect-timing to get wrong. The org is the first path
 // segment when it's a valid slug; reserved console roots (`/policies`,
 // `/login`, …) are NOT valid slugs, so a bare path sends no header and the
-// server falls back to the session org. Hosts without slugs (self-host,
-// cloudflare) never produce one either.
+// server falls back to the session org. Hosts without slugs never send it.
 export const EXECUTOR_ORG_HEADER = "x-executor-organization";
 
 export const getActiveOrgSlug = (): string | null => {

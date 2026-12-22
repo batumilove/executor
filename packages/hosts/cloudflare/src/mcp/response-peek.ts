@@ -5,7 +5,7 @@ import { jsonRpcErrorBody } from "@executor-js/host-mcp";
 const DEFAULT_SSE_PEEK_TIMEOUT_MS = 10_000;
 
 /** Observe a JSON-RPC internal error (-32603) seen on a peeked response. The
- *  host injects this (cloud: Sentry capture; the Cloudflare host: console / omit). */
+ *  Cloud host reports these errors to Sentry. */
 export type OnInternalJsonRpcError = (message: string) => void;
 
 class ResponseBodyTimeoutError extends Data.TaggedError("ResponseBodyTimeoutError")<{

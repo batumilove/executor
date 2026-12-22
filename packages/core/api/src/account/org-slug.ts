@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Organization URL slugs — the shared vocabulary for org-prefixed console URLs
-// (`executor.sh/<org-slug>/policies`). One module so every host (cloud,
-// self-host, cloudflare) mints, validates, and reserves slugs identically.
+// (`executor.sh/<org-slug>/policies`). Cloud and self-hosted servers use the
+// same rules to mint, validate and reserve slugs.
 //
 // Grammar: 2-48 chars of [a-z0-9-], no leading/trailing/double hyphen. Tighter
 // than DNS labels on purpose — slugs share the URL root with console routes,
@@ -16,7 +16,7 @@ const ORG_SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){1,47}$/;
  * Sources of truth (each entry exists because something routes there today or
  * predictably will):
  *  - App planes:        api, mcp, .well-known (cloud `app-paths.ts`, selfhost
- *                       envelope, cloudflare `run_worker_first`)
+ *                       envelope)
  *  - Console routes:    integrations, policies, secrets, tools, resume,
  *                       plugins (the shared contract), plus host extras:
  *                       api-keys, org, billing, create-org, setup-mcp (cloud),

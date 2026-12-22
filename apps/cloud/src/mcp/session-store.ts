@@ -1,9 +1,8 @@
 // ---------------------------------------------------------------------------
 // Cloud McpSessionStore — the shared Durable-Object dispatcher
 // (@executor-js/cloudflare) over cloud's `env.MCP_SESSION` namespace. Cloud
-// supplies only the stub accessors + the Sentry capture for internal errors;
-// all dispatch/identity/trace/peek logic is in the shared package, identical to
-// the Cloudflare host.
+// supplies the stub accessors and Sentry reporting for internal errors.
+// The shared package handles dispatch, identity, tracing and response peeking.
 // ---------------------------------------------------------------------------
 
 import * as Sentry from "@sentry/cloudflare";

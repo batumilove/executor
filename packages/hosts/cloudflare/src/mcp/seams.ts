@@ -2,8 +2,7 @@ import type { IncomingPropagationHeaders, McpElicitationMode } from "./do-header
 
 // ---------------------------------------------------------------------------
 // The injection seams shared between the worker-side DO dispatcher and the
-// DO-side base class. A host (cloud / the Cloudflare host) supplies its own DO
-// namespace + runtime builder; everything else is platform-generic.
+// DO-side base class. The host supplies its DO namespace and runtime builder.
 // ---------------------------------------------------------------------------
 
 /** What the worker tells the session DO at creation (owner + elicitation mode). */

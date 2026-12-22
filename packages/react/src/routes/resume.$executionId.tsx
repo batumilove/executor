@@ -37,7 +37,7 @@ const McpPausedExecutionInfo = Schema.Struct({
 });
 const decodeMcpPausedExecutionInfo = Schema.decodeUnknownOption(McpPausedExecutionInfo);
 
-// Paused-execution detail for the in-process / Cloudflare hosts, fetched
+// Paused-execution detail for the in-process hosts, fetched
 // session-scoped: the MCP paused execution lives in its session's engine, so it
 // is resolved through `/api/mcp-sessions/:id/...`, not the session-less
 // `/api/executions/:id` (which hits a different engine and can't see it). Cloud

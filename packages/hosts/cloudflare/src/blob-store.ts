@@ -1,6 +1,6 @@
 // ---------------------------------------------------------------------------
 // BlobStore over a Cloudflare R2 bucket — the object-store backend for the
-// SDK's blob seam on the Cloudflare hosts. The SDK defines only the
+// SDK's blob storage in Executor Cloud. The SDK defines only the
 // `BlobStore` contract (plus its FumaDB/in-memory defaults); this R2 binding
 // lives here so the SDK stays platform-agnostic.
 //
