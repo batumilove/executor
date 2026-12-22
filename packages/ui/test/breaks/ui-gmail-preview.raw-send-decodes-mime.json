@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "Base64 body text in a raw Gmail message decodes to nothing, so the person approving sees an empty body for every base64 message."
+}

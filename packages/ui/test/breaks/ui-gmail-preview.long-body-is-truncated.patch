@@ -1,0 +1,12 @@
+diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
+--- a/packages/ui/src/implementation/lib/gmail-preview.ts
++++ b/packages/ui/src/implementation/lib/gmail-preview.ts
+@@ -38,7 +38,7 @@
+ }
+ 
+ const rawLimit = 12_000_000;
+-const bodyLimit = 20_000;
++const bodyLimit = 200_000;
+ const headerBlockLimit = 16_384;
+ const headerValueLimit = 2_000;
+ const partsLimit = 200;

@@ -1,0 +1,12 @@
+diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
+--- a/packages/ui/src/implementation/lib/gmail-preview.ts
++++ b/packages/ui/src/implementation/lib/gmail-preview.ts
+@@ -384,7 +384,7 @@
+       warnings.push("A text part could not be decoded from base64; it was not shown.");
+       return undefined;
+     }
+-    bytes = decoded.bytes;
++    bytes = toBytes("");
+   } else if (part.encoding === "quoted-printable") {
+     const decoded = decodeQuotedPrintable(part.body);
+     if (decoded.ignored > 0)

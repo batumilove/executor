@@ -1,0 +1,13 @@
+diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
+--- a/packages/ui/src/implementation/lib/gmail-preview.ts
++++ b/packages/ui/src/implementation/lib/gmail-preview.ts
+@@ -455,8 +455,7 @@
+       return;
+     }
+     const { parts, closed } = splitMultipart(part.body, part.params["boundary"]);
+-    if (!closed)
+-      out.warnings.push("The message ends before its closing boundary; it may be truncated.");
++
+     if (parts.length >= partsLimit)
+       out.warnings.push(`The message has more than ${partsLimit} parts; the rest were not shown.`);
+     for (const source of parts) walk(parsePart(source), depth + 1, out);

@@ -1895,6 +1895,48 @@ export const invariants = {
       "The prompt is text copied to the clipboard; a journey can press Copy prompt but reads no clipboard, and the dialog shows only the button. The test runs the dialog's own prompt builder over listings of both versions.",
     imports: ["@executor-js/ui/contracts/publish-listing"],
   },
+  "gmail-preview-compose-fields": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "A Gmail send or draft whose arguments are plain fields is shown with its action, reply flag, account, sender, recipients, subject and body, lists any attachments by name and size, marks an HTML body as shown as plain text, and warns when a send has no recipient.",
+    whyNoSurface:
+      "The approval page fetches a pending request the product created; a pending Gmail request needs a linked Google account and a message the test would have to send. The test runs the page's own preview builder over synthetic fields.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
+  "gmail-preview-raw-message": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "A raw Gmail API send, base64url RFC 5322 with RFC 2047 headers, base64 or quoted-printable text and base64 attachments, is shown with decoded recipients, subject and paragraphs, its thread and account, and each attachment's name, type and exact decoded size, without changing the arguments.",
+    whyNoSurface:
+      "The approval page fetches a pending request the product created; a pending Gmail request needs a linked Google account and a message the test would have to send. The test runs the page's own preview builder over synthetic MIME.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
+  "gmail-preview-draft-paths": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "Raw draft creations and updates through the Gmail API, and field-based draft creation and update, are named as draft actions, while sending an existing draft and other Gmail operations keep the default rendering.",
+    whyNoSurface:
+      "The approval page fetches a pending request the product created; a pending Gmail request needs a linked Google account and a message the test would have to send. The test runs the page's own preview builder over synthetic drafts.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
+  "gmail-preview-warns": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "A message with characters outside base64, a missing closing boundary, a header without a colon, an unsupported transfer encoding, charset or encoded-word charset, or only an HTML body says exactly what was ignored, skipped or shown as plain text; a message over the raw limit is not decoded and says so; a Gmail request in an unrecognized shape says so; a tool outside Gmail send and draft gets no preview.",
+    whyNoSurface:
+      "The approval page fetches a pending request the product created; malformed and oversized messages cannot be sent to reach it. The test runs the page's own preview builder over synthetic malformed input.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
+  "gmail-preview-bounds-body": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "A body longer than the preview limit, from plain fields or decoded from MIME, is cut at exactly the limit, marked truncated, and the cut is stated in the warnings.",
+    whyNoSurface:
+      "The approval page fetches a pending request the product created; a pending Gmail request needs a linked Google account and a message the test would have to send. The test runs the page's own preview builder over a synthetic long body.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
+  "gmail-preview-leaves-arguments-unchanged": {
+    file: "packages/ui/test/gmail-preview.test.ts",
+    rule: "Building a preview leaves the arguments byte for byte as they were; the arguments text the page shows is exactly the text it showed before the preview; a previewed request keeps that text available beside the preview; a request with no message to preview keeps the arguments and names the problem; message text is passed to the page as plain text, so markup in a subject or body stays text.",
+    whyNoSurface:
+      "The arguments block is what the person approves, so the check runs the page's own view builder over frozen synthetic arguments; a pending Gmail request would need a linked Google account and a message the test would have to send.",
+    imports: ["../src/implementation/lib/gmail-preview.ts"],
+  },
   "apps-host-contract-rebuild-report-only": {
     file: "packages/app-management/test/apps-host-contract-rebuild.test.ts",
     rule: "Data step 16_rebuild_apps_host_on_contract_v2 reports each app whose active apps-host build speaks a contract before 2, or names none, as rebuild when Executor keeps that version's source and source-missing when it does not, and an app already on contract 2 as current; it deploys nothing.",
