@@ -7,7 +7,7 @@ export const SESSION_TIMEOUT_MS = 5 * 60 * 1000;
 export const PAUSED_EXECUTION_LEASE_MS = PAUSED_APPROVAL_TIMEOUT_MS;
 
 /** Lease extension while requests or client streams are still active. */
-export const RUNNING_EXECUTION_LEASE_MS = PAUSED_APPROVAL_TIMEOUT_MS;
+export const RUNNING_EXECUTION_LEASE_MS = 4 * 60 * 1000;
 
 /**
  * Hard upper bound on idle time before a paused session is torn down regardless

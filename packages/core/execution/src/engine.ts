@@ -297,6 +297,10 @@ export const formatPausedExecution = (
 
 export const formatTtlDuration = (ttlMs: number): string => {
   const seconds = Math.max(1, Math.round(ttlMs / 1000));
+  if (seconds % 3600 === 0) {
+    const hours = seconds / 3600;
+    return `${hours} hour${hours === 1 ? "" : "s"}`;
+  }
   if (seconds % 60 === 0) {
     const minutes = seconds / 60;
     return `${minutes} minute${minutes === 1 ? "" : "s"}`;

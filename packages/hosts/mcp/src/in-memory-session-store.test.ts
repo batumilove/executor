@@ -12,7 +12,7 @@ import {
   type McpBuildServerOptions,
 } from "./in-memory-session-store";
 import { defaultMcpResource, type Principal } from "./seams";
-import { createExecutorMcpServer } from "./tool-server";
+import { createExecutorMcpServer, PAUSED_APPROVAL_TIMEOUT_MS } from "./tool-server";
 
 const TEST_PRINCIPAL: Principal = {
   accountId: "acct_test",
@@ -539,6 +539,77 @@ it("never evicts a session while one of its requests is still in flight", async 
     await sessions.close();
   }
 });
+
+it.effect(
+  "keeps a session with a paused execution alive until the 2-hour approval window expires",
+  () =>
+    Effect.gen(function* () {
+      const pausedEngine: ExecutionEngine = {
+        ...makeIdleTestEngine(),
+        pausedExecutionCount: () => Effect.succeed(1),
+        hasPausedExecutions: () => Effect.succeed(true),
+      };
+      const sessions = makeInMemoryMcpSessionStore(
+        (_principal, options) =>
+          createExecutorMcpServer({
+            engine: pausedEngine,
+            ...options,
+          }).pipe(Effect.map((mcpServer) => ({ mcpServer, engine: pausedEngine }))),
+        { sessionSweepIntervalMs: 60_000 },
+      );
+
+      yield* Effect.gen(function* () {
+        const startedAt = Date.now();
+        const init = yield* sessions.store.dispatch({
+          request: new Request("https://executor.test/mcp?elicitation_mode=browser", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "paused-approval-test", version: "1.0.0" },
+              },
+            }),
+          }),
+          principal: TEST_PRINCIPAL,
+          resource: defaultMcpResource,
+          sessionId: null,
+          method: "POST",
+        });
+        expect(init).toBeInstanceOf(Response);
+        expect(sessions.sessionCount()).toBe(1);
+
+        // Past the 30-minute default idle TTL, a paused session must still be kept.
+        expect(
+          yield* Effect.promise(() => sessions.sweepIdleSessions(startedAt + 45 * 60 * 1000)),
+        ).toBe(0);
+        expect(sessions.sessionCount()).toBe(1);
+
+        // Still alive just before the 2-hour approval timeout.
+        expect(
+          yield* Effect.promise(() =>
+            sessions.sweepIdleSessions(startedAt + PAUSED_APPROVAL_TIMEOUT_MS - 1_000),
+          ),
+        ).toBe(0);
+        expect(sessions.sessionCount()).toBe(1);
+
+        // Evicted once the 2-hour approval window elapses.
+        expect(
+          yield* Effect.promise(() =>
+            sessions.sweepIdleSessions(startedAt + PAUSED_APPROVAL_TIMEOUT_MS + 1_000),
+          ),
+        ).toBe(1);
+        expect(sessions.sessionCount()).toBe(0);
+      }).pipe(Effect.ensuring(Effect.promise(() => sessions.close())));
+    }),
+);
 
 // ---------------------------------------------------------------------------
 // The pre-initialize guard, through the real store path.

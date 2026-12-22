@@ -33,7 +33,11 @@ import {
   type Principal,
   type McpResource,
 } from "./seams";
-import type { BrowserApprovalStore, McpPassthroughUnavailableError } from "./tool-server";
+import {
+  PAUSED_APPROVAL_TIMEOUT_MS,
+  type BrowserApprovalStore,
+  type McpPassthroughUnavailableError,
+} from "./tool-server";
 
 // ---------------------------------------------------------------------------
 // In-process McpSessionStore — the single-node serving store, shared by every
@@ -265,6 +269,10 @@ export const makeInMemoryMcpSessionStore = (
   const activeRequests = new Map<string, number>();
 
   const idleTtlMs = options.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS;
+  const pausedIdleTtlMs =
+    options.sessionIdleTtlMs !== undefined
+      ? idleTtlMs
+      : Math.max(idleTtlMs, PAUSED_APPROVAL_TIMEOUT_MS);
   const sweepIntervalMs =
     options.sessionSweepIntervalMs ?? Math.max(MIN_SWEEP_INTERVAL_MS, Math.floor(idleTtlMs / 4));
 
@@ -619,12 +627,40 @@ export const makeInMemoryMcpSessionStore = (
    * Dispose every session whose last request is older than the idle window AND
    * which has nothing in flight. A session serving a request is busy, however
    * long ago that request started; it gets a fresh stamp the moment it ends, so
-   * a later sweep still reclaims it if the client then goes quiet.
+   * a later sweep still reclaims it if the client then goes quiet. A session
+   * holding a paused execution awaiting human approval gets up to
+   * `pausedIdleTtlMs` (matching `PAUSED_APPROVAL_TIMEOUT_MS` by default).
    */
   const sweepIdleSessions = async (now: number = Date.now()): Promise<number> => {
     if (idleTtlMs <= 0) return 0;
-    const stale = [...lastSeen.entries()]
-      .filter(([id, seen]) => now - seen >= idleTtlMs && (activeRequests.get(id) ?? 0) === 0)
+    const isStillIdle = (id: string, requiredTtlMs: number): boolean => {
+      const seen = lastSeen.get(id);
+      return (
+        seen !== undefined && (activeRequests.get(id) ?? 0) === 0 && now - seen >= requiredTtlMs
+      );
+    };
+    const candidates: Array<readonly [id: string, requiredTtlMs: number]> = [];
+    for (const [id, seen] of lastSeen.entries()) {
+      if ((activeRequests.get(id) ?? 0) !== 0) continue;
+      const idleForMs = now - seen;
+      if (idleForMs < idleTtlMs) continue;
+      if (idleForMs < pausedIdleTtlMs) {
+        const engine = engines.get(id);
+        const hasPaused = engine
+          ? await Effect.runPromise(
+              engine.hasPausedExecutions().pipe(Effect.orElseSucceed(() => false)),
+            )
+          : false;
+        if (hasPaused) continue;
+        candidates.push([id, idleTtlMs]);
+      } else {
+        candidates.push([id, pausedIdleTtlMs]);
+      }
+    }
+    // Revalidate immediately before disposal: an await above may have allowed a
+    // new request to arrive and refresh `lastSeen` or claim `activeRequests`.
+    const stale = candidates
+      .filter(([id, requiredTtlMs]) => isStillIdle(id, requiredTtlMs))
       .map(([id]) => id);
     // Both flags: an evicted session's transport has no other owner, and leaving
     // it open would keep the very handles the eviction exists to release.
