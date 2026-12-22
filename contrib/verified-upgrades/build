@@ -4,8 +4,11 @@ set -euo pipefail
 out=$1
 bun run apps:build
 (cd apps/local/web && node node_modules/vite-plus/bin/vp build)
-node node_modules/vitest/vitest.mjs run packages/mcp/test/tool-surface.test.ts apps/local/server/test/{auth-api,auth-api-conformance,sign-in-link-expiry}.test.ts
+node node_modules/vitest/vitest.mjs run packages/mcp/test/tool-surface.test.ts apps/local/server/test/{auth-api,auth-api-conformance,sign-in-link-expiry}.test.ts packages/ui/test/gmail-preview.test.ts
 node bundle.mjs "$out"
+# The server renders documents from the bundle inside the executable and serves
+# the scripts and styles it names from disk, so both come from this one build.
+COPYFILE_DISABLE=1 tar --format=ustar -czf "$out/web.tgz" -C apps/local/web/dist client
 cd "$out"
 bun build --compile --target=bun-linux-x64 --compile-executable-path="$out/package/executor" \
   --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig \

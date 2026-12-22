@@ -98,9 +98,19 @@ with tempfile.TemporaryDirectory(prefix="rolling-smoke-") as d:
                 assert p.poll() is None, "service stopped"
                 try:
                     with urllib.request.urlopen(base + "/", timeout=45) as r:
-                        assert b"Open Executor locally" in r.read()
+                        html = r.read()
+                        assert b"Open Executor locally" in html
                         if binary == new:
                             assert r.headers["Executor-Build"] == "2.0.0-beta." + v
+                            assets = root + "/package/apps/local/web/dist/client/assets/"
+                            for path in set(
+                                re.findall(rb'"/assets/([a-zA-Z0-9_.-]+[.](?:css|js))"', html)
+                            ):
+                                assert os.path.isfile(assets + path.decode()), path
+                                with urllib.request.urlopen(
+                                    base + "/assets/" + path.decode(), timeout=30
+                                ) as asset:
+                                    assert asset.status == 200 and asset.read()
                     break
                 except (urllib.error.URLError, TimeoutError):
                     time.sleep(0.2)

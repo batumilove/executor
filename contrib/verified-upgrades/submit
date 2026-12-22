@@ -2,10 +2,10 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd -P)
 cd "$4"
-for file in executor render; do test -f "$file" && test ! -L "$file"; done
-python3 - <<'PY' | gzip -1 | "$here/transport" "/usr/local/lib/executor-gate/gate verify $1 $2 $3 $(shasum -a 256 executor | cut -d' ' -f1) $(shasum -a 256 render | cut -d' ' -f1)"
+for file in executor render web.tgz; do test -f "$file" && test ! -L "$file"; done
+python3 - <<'PY' | gzip -1 | "$here/transport" "/usr/local/lib/executor-gate/gate verify $1 $2 $3 $(shasum -a 256 executor | cut -d' ' -f1) $(shasum -a 256 render | cut -d' ' -f1) $(shasum -a 256 web.tgz | cut -d' ' -f1)"
 import os,struct,sys,shutil
-for name in ('executor','render'):
+for name in ('executor','render','web.tgz'):
  with open(name,'rb') as f:
   sys.stdout.buffer.write(struct.pack('>I',os.fstat(f.fileno()).st_size))
   shutil.copyfileobj(f,sys.stdout.buffer)

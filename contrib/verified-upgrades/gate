@@ -66,16 +66,16 @@ case $1 in
     logger -p daemon.err -t executor-update -- "$(cat "$state/upgrade-status")" ;;
   verify)
     test ! -e "$dest"
-    [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[0-9a-f]{64}$ && $5 =~ ^[0-9a-f]{64}$ && $6 =~ ^[0-9a-f]{64}$ ]]
+    [[ $# == 7 && $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[a-f0-9]{64}$ && $6 =~ ^[a-f0-9]{64}$ && $7 =~ ^[a-f0-9]{64}$ ]] || exit 2
     echo "$4  $base/runtime.tgz" | sha256sum --quiet -c -
     test "$(df --output=avail -k /opt | tail -1)" -gt 5242880
     work=$(mktemp -d /opt/executor-verify.XXXXXXXX)
     trap 'rm -rf -- "$work"' EXIT
-    # Inputs are two length-delimited files. No uploaded paths or shell fragments.
+    # Inputs are three length-delimited files. No uploaded paths or shell fragments.
     python3 -c '
 import sys,struct,hashlib,gzip
 with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
- for name,sha in zip(("executor","render"),sys.argv[2:]):
+ for name,sha in zip(("executor","render","web.tgz"),sys.argv[2:]):
   n,=struct.unpack(">I",stream.read(4))
   if not 0<n<350000000: raise ValueError("length")
   h=hashlib.sha256()
@@ -86,11 +86,29 @@ with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
     out.write(b);h.update(b);n-=len(b)
   if h.hexdigest()!=sha: raise ValueError("digest")
  if stream.read(1): raise ValueError("trailing bytes")
-' "$work" "$5" "$6"
+' "$work" "$5" "$6" "$7"
     tar -xzf "$base/runtime.tgz" --no-same-owner -C "$work"
     mv "$work/executor" "$work/package/executor"
     chmod -R a+rX "$work"
     chmod 755 "$work/package/executor" "$work/render"
+    # The executable names the browser assets its server renders and serves them
+    # from disk. Install the ones built with it in place of the release's, then
+    # prove that every name the executable references is present.
+    web=$work/package/apps/local/web/dist
+    test -d "$web/client/assets"
+    tar -xzf "$work/web.tgz" --no-same-owner -C "$work" client
+    test -f "$work/client/favicon.png" && test -d "$work/client/assets"
+    test -z "$(find "$work/client" -name '._*' -print -quit)"
+    rm -rf "$web/client"
+    mv "$work/client" "$web/client"
+    rm "$work/web.tgz"
+    chmod -R a+rX "$web/client"
+    grep -ao '/assets/[A-Za-z0-9_.-]*\.\(js\|css\)' "$work/package/executor" | sort -u >"$work/referenced"
+    test -s "$work/referenced"
+    while read -r path; do
+      test -f "$web/client$path" || { echo "Missing browser asset $path" >&2; exit 1; }
+    done <"$work/referenced"
+    rm "$work/referenced"
     mkdir -m755 "$work/mirror"
     python3 cache-apps.py "$running" "$work/package/executor" "$work/mirror"
     node --test approval-routing.test.mjs gateway-session.test.mjs
@@ -101,7 +119,7 @@ with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
     rm -rf "$work/mirror"
     echo "$running" >"$work/parent"
     echo "2.0.0-beta.$v" >"$work/version"
-    printf '%s\n' "$3" "$4" "$5" "$6" >"$work/provenance"
+    printf '%s\n' "$3" "$4" "$5" "$6" "$7" >"$work/provenance"
     (cd "$work"; find package -type f -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
       sha256sum render parent version provenance >>SHA256SUMS)
     check "$work"
