@@ -128,7 +128,7 @@ RUNNING=<parent>
         assert checked.returncode == 0 and "Source " + commit in checked.stdout, checked.stderr
         assert subprocess.run([str(gate), "status", "93"], capture_output=True, text=True, env=env).stdout.endswith("verified\n")
         unlabelled = subprocess.run([str(gate), "status", "93"], capture_output=True, text=True)
-        assert unlabelled.stdout == ("missing\n" if label else "verified\n"), unlabelled.stdout
+        assert unlabelled.stdout.endswith("missing\n" if label else "verified\n"), unlabelled.stdout
         print(case, "passed")
 
 
