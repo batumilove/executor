@@ -6,7 +6,7 @@ import type { VirtualRouteNode } from "@tanstack/virtual-file-routes";
 // these paths (`Link to="/{-$orgSlug}/integrations/$namespace"` etc.), so every
 // app that renders the shared console MUST register them — historically each
 // app re-declared the same route files by hand and they drifted
-// (host-cloudflare shipped `/sources/*` while the shell linked
+// (legacy hosts shipped `/sources/*` while the shell linked
 // `/integrations/*`).
 //
 // `consoleRoutes()` makes the contract executable: app vite configs compose it
