@@ -3,6 +3,7 @@
 import gzip
 import hashlib
 import io
+import os
 import struct
 import subprocess
 import tarfile
@@ -48,7 +49,7 @@ release = tgz(stock)
 render = b"#!/bin/bash\nexit 0\n"
 
 
-def run(case, web, digest=None, legacy=False):
+def run(case, web, digest=None, legacy=False, label=None):
     with TemporaryDirectory() as d:
         root = Path(d)
         for folder in (
@@ -82,13 +83,17 @@ RUNNING=<parent>
         gate = root / "usr/local/lib/executor-gate/gate"
         gate.write_text(body)
         gate.chmod(0o700)
-        dest = root / "opt/executor-v2-beta93-guarded"
+        dest = root / ("opt/executor-v2-beta93-guarded" + ("-" + label if label else ""))
+        assert not (root / "opt/executor-v2-beta93-guarded").exists() or label is None
         args = [str(gate), "verify", "93", commit, sha(release), sha(executor), sha(render)]
         args += [digest or sha(web)] if not legacy else []
+        args += [label] if label else []
+        env = dict(os.environ, EXECUTOR_CANDIDATE_LABEL=label) if label else dict(os.environ)
         result = subprocess.run(
             args,
             input=submission([executor, render, web] if not legacy else [executor, render]),
             capture_output=True,
+            env=env,
         )
         result.stderr = result.stderr.decode()
         assert (dest.exists()) == (case == "accepted"), (case, result.returncode, result.stderr)
@@ -119,9 +124,11 @@ RUNNING=<parent>
         assert (dest / "version").read_text() == "2.0.0-beta.93\n"
         status = root / "var/lib/executor-health/upgrade-status"
         assert status.read_text() == "beta.93 verified for review\n"
-        checked = subprocess.run([str(gate), "check", "93"], capture_output=True, text=True)
+        checked = subprocess.run([str(gate), "check", "93"], capture_output=True, text=True, env=env)
         assert checked.returncode == 0 and "Source " + commit in checked.stdout, checked.stderr
-        assert subprocess.run([str(gate), "status", "93"], capture_output=True, text=True).stdout.endswith("verified\n")
+        assert subprocess.run([str(gate), "status", "93"], capture_output=True, text=True, env=env).stdout.endswith("verified\n")
+        unlabelled = subprocess.run([str(gate), "status", "93"], capture_output=True, text=True)
+        assert unlabelled.stdout == ("missing\n" if label else "verified\n"), unlabelled.stdout
         print(case, "passed")
 
 
@@ -132,4 +139,7 @@ run("no-assets-directory", tgz({"client/favicon.png": b"new", "client/index.html
 run("apple-double", tgz({**full, "client/._favicon.png": b"x"}))
 run("wrong-web-digest", tgz(full), digest="b" * 64)
 run("two-file-submission", tgz(full), legacy=True)
+run("labelled", tgz(full), label="preview")
+run("rejected-label", tgz(full), label="Preview")
+run("rejected-digest-label", tgz(full), label="preview", digest="b" * 64)
 print("Candidate verification: digests, browser assets, referenced assets, manifest and rejection passed")

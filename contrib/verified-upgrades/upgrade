@@ -7,6 +7,8 @@ flock -n 9
 cd /root
 v=${1:?pass beta number}
 [[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+[[ ${EXECUTOR_CANDIDATE_LABEL:-} =~ ^[a-z0-9]{0,24}$ ]] || exit 2
+export EXECUTOR_CANDIDATE_LABEL
 policy(){ python3 -I /usr/local/lib/executor-gate/automatic.py "$@"; }
 kind=manual
 guard=/run/executor-upgrade-guard
@@ -20,7 +22,7 @@ else
 fi
 /usr/local/lib/executor-gate/stage-beta "$v"
 /usr/local/lib/executor-gate/gate check "$v"
-candidate=/opt/executor-v2-beta$v-guarded
+candidate=/opt/executor-v2-beta$v-guarded${EXECUTOR_CANDIDATE_LABEL:+-$EXECUTOR_CANDIDATE_LABEL}
 bin=$candidate/package/executor
 renderer=$candidate/render
 test -x "$renderer"

@@ -22,10 +22,16 @@ if [[ $1 == pending ]]; then
   v=$(cat /var/lib/executor-health/upgrade-queue)
 else v=${2:-}; fi
 [[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+# A rebuild of a release that is already running goes to its own directory, so
+# the running one and its rollback copy stay in place: the label names it.
+label=${EXECUTOR_CANDIDATE_LABEL:-}
+if [[ $1 == verify && $# == 8 ]]; then label=$8; fi
+[[ $label =~ ^[a-z0-9]{0,24}$ ]] || exit 2
 if [[ $1 == automatic ]]; then
   [[ $# == 3 && $3 =~ ^[a-f0-9]{64}$ ]] || exit 2
   # Keep backup and rollback independent of a lost SSH or T3 connection.
   exec systemd-run --quiet --wait --collect --unit=executor-auto-upgrade \
+    ${label:+--setenv=EXECUTOR_CANDIDATE_LABEL=$label} \
     "$PWD/upgrade" "$v" --automatic "$3"
 fi
 if [[ $1 == cooldown ]]; then
@@ -34,7 +40,7 @@ if [[ $1 == cooldown ]]; then
   exit 0
 fi
 base=/opt/executor-v2-beta$v
-dest=$base-guarded
+dest=$base-guarded${label:+-$label}
 state=/var/lib/executor-health
 mkdir -p "$state"
 running=$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)
@@ -66,7 +72,7 @@ case $1 in
     logger -p daemon.err -t executor-update -- "$(cat "$state/upgrade-status")" ;;
   verify)
     test ! -e "$dest"
-    [[ $# == 7 && $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[a-f0-9]{64}$ && $6 =~ ^[a-f0-9]{64}$ && $7 =~ ^[a-f0-9]{64}$ ]] || exit 2
+    [[ $# == 7 || $# == 8 ]] && [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[a-f0-9]{64}$ && $6 =~ ^[a-f0-9]{64}$ && $7 =~ ^[a-f0-9]{64}$ ]] || exit 2
     echo "$4  $base/runtime.tgz" | sha256sum --quiet -c -
     test "$(df --output=avail -k /opt | tail -1)" -gt 5242880
     work=$(mktemp -d /opt/executor-verify.XXXXXXXX)
@@ -114,7 +120,7 @@ with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
     node --test approval-routing.test.mjs gateway-session.test.mjs
     systemd-run --quiet --wait --pipe --collect -p DynamicUser=yes -p PrivateNetwork=yes \
       -p PrivateTmp=yes -p ProtectHome=yes -p ProtectSystem=strict -p NoNewPrivileges=yes \
-      -p MemoryHigh=640M -p MemoryMax=1024M -p MemorySwapMax=512M -p OOMScoreAdjust=850 -p CPUQuota=100% -p RuntimeMaxSec=240 \
+      -p MemoryHigh=1280M -p MemoryMax=1792M -p MemorySwapMax=512M -p OOMScoreAdjust=850 -p CPUQuota=100% -p RuntimeMaxSec=240 \
       /usr/bin/python3 "$PWD/verify-browser.py" "$running" "$work" "$v"
     rm -rf "$work/mirror"
     echo "$running" >"$work/parent"

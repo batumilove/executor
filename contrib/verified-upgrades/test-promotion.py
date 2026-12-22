@@ -1,6 +1,7 @@
 """Run the real promotion shell in a disposable tree with simulated services."""
 
 import json
+import os
 import socket
 import subprocess
 from pathlib import Path
@@ -20,6 +21,7 @@ for case in (
     "blocked",
     "rollback",
     "success",
+    "labelled",
     "cooling",
     "critical",
     "critical-blocked",
@@ -35,7 +37,7 @@ for case in (
             "run/executor-gate",
             "root/.executor-v2",
             "etc/systemd/system/executor-v2.service.d",
-            "opt/executor-v2-beta93-guarded/package",
+            "opt/executor-v2-beta93-guarded" + ("-preview" if case == "labelled" else "") + "/package",
             "usr/local/lib/executor-gate",
         ):
             (root / folder).mkdir(parents=True)
@@ -78,13 +80,12 @@ for case in (
                     }
                 )
             )
+        candidate = "opt/executor-v2-beta93-guarded" + ("-preview" if case == "labelled" else "") + "/"
         (root / "root/upgrade-queue").write_text("93")
-        (root / "opt/executor-v2-beta93-guarded/parent").write_text(
+        (root / candidate / "parent").write_text(
             str(root.resolve() / "opt/executor-v2-beta92-guarded/package/executor")
         )
-        (root / "opt/executor-v2-beta93-guarded/provenance").write_text(
-            "source\narchive\n"
-        )
+        (root / candidate / "provenance").write_text("source\narchive\n")
         helper.with_name("automatic.py").write_text(
             "import sys\nsys.dont_write_bytecode = True\n"
             + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
@@ -102,7 +103,6 @@ for case in (
                 if name == "gate" and case in ("blocked", "critical-blocked")
                 else "exit 0",
             )
-        candidate = "opt/executor-v2-beta93-guarded/"
         script(candidate + "package/executor", "echo executor v2.0.0-beta.93")
         script(candidate + "render", "exit 0")
         body = source
@@ -153,8 +153,9 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             cwd=d,
             capture_output=True,
             text=True,
+            env=dict(os.environ, EXECUTOR_CANDIDATE_LABEL="preview") if case == "labelled" else None,
         )
-        ok = case in ("success", "critical", "auto")
+        ok = case in ("success", "critical", "auto", "labelled")
         assert result.returncode == (
             {"cooling": 75, "invalid": 2, "emergency-auto": 2}.get(case, 0 if ok else 1)
         ), result
@@ -182,6 +183,7 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             assert json.loads(policy.read_text()) == {
                 "mode": "enabled" if automatic else "awaiting-phone",
                 "version": "93",
+                **({"label": "preview"} if case == "labelled" else {}),
             }
         if case in ("rollback", "lost"):
             assert json.loads(policy.read_text())["mode"] == "paused"
