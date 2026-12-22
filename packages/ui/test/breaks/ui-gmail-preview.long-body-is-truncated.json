@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "The body limit is ten times what the page promises, so a long message is rendered whole instead of being cut at the limit and marked."
+}

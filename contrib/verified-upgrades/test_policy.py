@@ -1,5 +1,6 @@
 """Promotion fixture. Only system boundaries are simulated."""
 
+import os
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,7 +25,8 @@ def simulate(name):
     a.LOCK = root / "run/executor-upgrade.lock"
     a.datetime = Clock
     a.pid = lambda: 12
-    a.candidate = lambda v: root / ("opt/executor-v2-beta" + v + "-guarded")
+    candidate = a.candidate
+    a.candidate = lambda v, suffix=None: root / candidate(v, suffix).relative_to("/")
     a.running = lambda: a.binary(
         "93" if sys.argv[1] == "finish" or sys.argv[-1] == "after" else "92"
     )
@@ -48,7 +50,7 @@ def simulate(name):
                 "nonce": nonce,
                 "pid": 12,
                 "count": 1,
-                "active": int(case == "busy"),
+                "active": int(case in ("busy", "labelled-busy") or (case == "labelled-interim" and sys.argv[-1] == "interim")),
                 "digest": digest * 64,
             },
         )
@@ -63,9 +65,10 @@ def simulate(name):
 if __name__ == "__main__":
     from tempfile import TemporaryDirectory
 
+    os.environ.pop(a.LABEL, None)
     with TemporaryDirectory() as tmp, patch.object(a.subprocess, "run") as audit:
         a.POLICY = Path(tmp) / "policy"
-        a.running = lambda: a.binary("93")
+        a.running = lambda: a.binary("93", "")
 
         def confirm(v="93", statement=a.CONFIRM):
             a.command(["confirm", v, statement])
@@ -85,6 +88,12 @@ if __name__ == "__main__":
         confirm()
         audit.assert_called_once()
         assert a.policy() == {"mode": "enabled", "version": "93"}
+        a.save(a.POLICY, {"mode": "awaiting-phone", "version": "93", "label": "preview"})
+        blocked()
+        a.running = lambda: a.binary("93", "preview")
+        confirm()
+        assert a.policy() == {"mode": "enabled", "version": "93", "label": "preview"}
+        assert a.binary("94") == "/opt/executor-v2-beta94-guarded/package/executor"
         a.command(["disable"])
         assert a.policy() == {"mode": "paused"}
         blocked()

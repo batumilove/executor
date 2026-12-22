@@ -45,7 +45,7 @@ export const feature: Feature = {
       id: "approve-in-browser",
       outcome: "works",
       observed:
-        "On the approval page, Just this once approves the call, and the agent's resume continues it.",
+        "On the approval page, Gmail sends and drafts show recipients, subject, message text and attachments when available. Original arguments expand on demand. Just this once approves the call, and the agent's resume continues it.",
       proof: "The tool call completes and appears in the activity log as approved.",
       surfaces: ["local-web", "cloud-web", "self-host-web", "mcp", "cli"],
     },
