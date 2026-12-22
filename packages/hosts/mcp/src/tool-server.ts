@@ -347,7 +347,7 @@ export interface BrowserApprovalDecision {
   readonly orgWriteAccess: OrgWriteAccess;
 }
 
-export const PAUSED_APPROVAL_TIMEOUT_MS = 4 * 60 * 1000;
+export const PAUSED_APPROVAL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const BROWSER_APPROVAL_WAIT_TIMEOUT_MS = PAUSED_APPROVAL_TIMEOUT_MS + 1000;
 
 export type PausedExecutionHooks = {

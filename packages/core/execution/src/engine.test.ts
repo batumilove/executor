@@ -12,7 +12,12 @@ import { makeTestConfig } from "@executor-js/sdk/testing";
 import { makeQuickJsExecutor } from "@executor-js/runtime-quickjs";
 import type { CodeExecutor, ExecuteResult } from "@executor-js/codemode-core";
 
-import { createExecutionEngine, formatExecuteResult, formatPausedExecution } from "./engine";
+import {
+  createExecutionEngine,
+  formatExecuteResult,
+  formatPausedExecution,
+  formatTtlDuration,
+} from "./engine";
 import { FormElicitation } from "@executor-js/sdk/core";
 
 // Regression for the hang reported as the executor-MCP "180s timeout" against
@@ -43,6 +48,16 @@ const emptyPlugin = definePlugin(() => ({
 }));
 
 const makeExecutor = () => createExecutor(makeTestConfig({ plugins: [emptyPlugin()] as const }));
+
+describe("formatTtlDuration", () => {
+  it("formats whole hours, whole minutes, and sub-minute seconds", () => {
+    expect(formatTtlDuration(2 * 60 * 60 * 1000)).toBe("2 hours");
+    expect(formatTtlDuration(60 * 60 * 1000)).toBe("1 hour");
+    expect(formatTtlDuration(90 * 60 * 1000)).toBe("90 minutes");
+    expect(formatTtlDuration(4 * 60 * 1000)).toBe("4 minutes");
+    expect(formatTtlDuration(45 * 1000)).toBe("45 seconds");
+  });
+});
 
 describe("executeWithPause failure propagation", () => {
   it.effect("surfaces a fast codeExecutor failure as an Exit.Failure", () =>

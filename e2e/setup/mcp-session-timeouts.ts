@@ -4,10 +4,10 @@
 // finish inside this window (see resident-runtime-cap.ts).
 const DEFAULT_E2E_MCP_SESSION_TIMEOUT_MS = 8_000;
 // Keep expiry coverage fast while leaving enough room for a cold browser route
-// to compile under CI contention. Production allows nine minutes.
+// to compile under CI contention. Production allows 2 hours + 5 minutes.
 const DEFAULT_E2E_MCP_PAUSED_SESSION_IDLE_TIMEOUT_MS = 30_000;
 const PRODUCTION_MCP_SESSION_TIMEOUT_MS = 5 * 60 * 1000;
-const PRODUCTION_MCP_PAUSED_SESSION_IDLE_TIMEOUT_MS = 9 * 60 * 1000;
+const PRODUCTION_MCP_PAUSED_SESSION_IDLE_TIMEOUT_MS = 125 * 60 * 1000;
 
 export const MCP_SESSION_TIMEOUT_ENV = "MCP_SESSION_TIMEOUT_MS";
 export const MCP_PAUSED_SESSION_IDLE_TIMEOUT_ENV = "MCP_PAUSED_SESSION_IDLE_TIMEOUT_MS";

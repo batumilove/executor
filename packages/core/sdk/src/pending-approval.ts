@@ -27,11 +27,11 @@ import { Effect, Option, Schema } from "effect";
 import type { BlobStore } from "./blob";
 import type { StorageError } from "./fuma-runtime";
 
-/** How long a recorded approval stays valid. Human-scale: someone reading an
- *  argument preview and deciding takes minutes, not seconds. Past this the
- *  record is treated as absent and the shell asks the user to trigger the
- *  action again, which is safe because nothing has run yet. */
-export const PENDING_APPROVAL_TTL_MS = 15 * 60 * 1000;
+/** How long a recorded approval stays valid. Human-scale: someone reviewing a
+ *  pending approval link may not act immediately. Past this the record is
+ *  treated as absent and the shell asks the user to trigger the action again,
+ *  which is safe because nothing has run yet. */
+export const PENDING_APPROVAL_TTL_MS = 2 * 60 * 60 * 1000;
 
 /**
  * The resolved call an approval authorizes.

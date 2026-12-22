@@ -18,6 +18,10 @@ const approval = (overrides?: Partial<PendingApproval>): PendingApproval => ({
 });
 
 describe("makePendingApprovalStore", () => {
+  it("defaults the pending approval window to 2 hours", () => {
+    expect(PENDING_APPROVAL_TTL_MS).toBe(2 * 60 * 60 * 1000);
+  });
+
   it.effect("round-trips a recorded approval", () =>
     Effect.gen(function* () {
       const store = makePendingApprovalStore(makeInMemoryBlobStore(), "u:t:s");

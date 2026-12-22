@@ -1506,6 +1506,33 @@ describe("MCP host server — client without elicitation (pause/resume)", () => 
     );
   });
 
+  it("defaults the paused approval window to 2 hours when execution_expired omits ttlMs", async () => {
+    const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
+
+    await withClient(
+      engine,
+      NO_CAPS,
+      async (client) => {
+        const result = await client.callTool({
+          name: "resume",
+          arguments: { executionId: "exec_default_ttl", action: "accept", content: "{}" },
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          status: "execution_expired",
+          executionId: "exec_default_ttl",
+          ttlMs: 2 * 60 * 60 * 1000,
+        });
+        expect(textOf(result)).toContain("Approval windows last 2 hours");
+      },
+      {
+        elicitationMode: { mode: "model" },
+        resumeFallback: () => Effect.succeed({ status: "execution_expired" as const }),
+      },
+    );
+  });
+
   it("directory mapping to the current session plus local miss returns execution_expired once", async () => {
     let fallbackCalls = 0;
     const engine = makeStubEngine({ resume: () => Effect.succeed(null) });
