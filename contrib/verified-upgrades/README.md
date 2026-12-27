@@ -11,13 +11,13 @@ The maintenance branch carries both the [mobile renderer](../executor-pair-rende
 
 ## Supervised first upgrade and automatic promotion
 
-The server starts in `supervised` mode. Check `./gate report` and `./gate check N`, review the exact release and arrange a supervised maintenance window. The original server has no drain hook. Finish pending work before running `./upgrade N`. A successful manual promotion enters `awaiting-phone`. Confirm that regular Chrome on the existing Android phone still works without pairing again and that the user completed a real approval on that phone. Only after that confirmation run the following command for the running beta.
+The server starts in `supervised` mode. Check `./gate report` and `./gate check N`, review the exact release and arrange a supervised maintenance window. The original server has no drain hook. Finish pending work before running `./upgrade N`. A successful manual promotion enters `awaiting-phone`. Confirm that regular Chrome on the existing Android phone still works without pairing again and that the user completed a real approval on that phone. The approval page's saved response is not execution: resume the original request from the MCP session that issued it (a new browser-mode session cannot) and verify the tool outcome before confirming. Only an interactive operator with that evidence and authorization may run the following command for the running beta and its remembered label.
 
 ```sh
 python3 -I automatic.py confirm N android-still-paired-and-real-approval-passed
 ```
 
-The confirmation is logged and bound to that successful manual promotion. A scheduled job must never issue it. Run `python3 -I automatic.py disable` to pause unattended upgrades. A pause or a failed switch requires another supervised promotion and phone confirmation before unattended operation resumes.
+The confirmation is logged and bound to that successful manual promotion. A scheduled job must never issue it. Run `python3 -I automatic.py disable` to pause unattended upgrades. A pause or a failed switch requires another supervised promotion and phone confirmation before unattended operation resumes. Keep a daily reviewer task disabled until `confirm` leaves the policy `enabled`, then enable it.
 
 Configure T3 on the build Mac for a daily review at **04:05 Asia/Tbilisi**. This schedule is separate from the server and worker installers. The reviewer checks the running version, latest npm beta, upstream source tag, changes, advisories, regression reports and superseding fixes. Missing evidence or a concern means skip and report. The reviewer must see `enabled` and match the queued version and manifest from `./gate report` to `./gate check N`. Only then may it submit `./gate automatic N MANIFEST_SHA256` through the existing transport. This review is a T3 responsibility. The server independently enforces the 00:00–01:00 UTC window, queue, current parent, version increase, npm beta tag and archive digest, manifest, cooldown and promotion checks. Security overrides remain manual.
 
@@ -49,6 +49,8 @@ Before running `./upgrade N`, arrange a maintenance window and finish pending ap
 Promotion rechecks the archive, verifies the tested candidate, checks disk headroom and runs the existing backup, isolated restore and inventory checks. It saves both service configurations and removes the old rolling override only during the switch. It verifies both executable paths, gateway health and the actual renderer socket. A failed switch restores both configurations and the data backup. Keep the previous release, its dependencies and the printed rollback directory until recovery is verified. Do not run stock in-place updates.
 
 If a patch, pin, renderer guard or test fails, inspect the upstream change and update the maintenance branch and installed worker together. Review the exact cause before rebuilding. Never promote a partial directory or manufacture a passing manifest. If a previously verified version needs rebuilding, archive it only after confirming neither service uses it. Keep the pinned parent available. Reclaim disk only from reviewed, inactive builds.
+
+When the worker reports `Blocked beta.N at patch`, reproduce on a clean clone of the exact upstream tag with `git apply --check`. Back up the installed patch, rebase only the failing hunk against the upstream context, regenerate the diff and confirm it applies cleanly to that tag. Reinstall it owner-only, rerun the worker through its LaunchDaemon and verify `./gate report` shows the beta verified. Leave the running release untouched.
 
 ## Update an installed Linux gate
 
