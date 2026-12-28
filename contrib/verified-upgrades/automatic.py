@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 STATE = Path("/var/lib/executor-health")
+LABEL = "EXECUTOR_CANDIDATE_LABEL"
 POLICY = STATE / "promotion.json"
 GUARD = Path("/run/executor-upgrade-guard")
 LOCK = Path("/run/executor-upgrade.lock")
@@ -46,13 +47,27 @@ def running():
     return os.readlink(f"/proc/{pid()}/exe")
 
 
-def candidate(v):
+def label():
+    value = os.environ.get(LABEL, "")
+    require(re.fullmatch("[a-z0-9]{0,24}", value), "Invalid candidate label.")
+    return value
+
+
+def labelled():
+    found = label()
+    return {"label": found} if found else {}
+
+
+def candidate(v, suffix=None):
     require(re.fullmatch("[1-9][0-9]{0,5}", v), "Invalid beta.")
-    return Path("/opt/executor-v2-beta" + v + "-guarded")
+    if suffix is None:
+        suffix = label()
+    require(re.fullmatch("[a-z0-9]{0,24}", suffix), "Invalid candidate label.")
+    return Path("/opt/executor-v2-beta" + v + "-guarded" + ("-" + suffix if suffix else ""))
 
 
-def binary(v):
-    return str(candidate(v) / "package/executor")
+def binary(v, suffix=None):
+    return str(candidate(v, suffix) / "package/executor")
 
 
 def manifest(v):
@@ -89,7 +104,10 @@ def latest(v):
 def eligible(v, digest, now, interim=False):
     current = policy()
     if interim:
-        require(current == {"mode": "paused", "attempt": v}, "Promotion state changed.")
+        require(
+            current == {"mode": "paused", "attempt": v, **labelled()},
+            "Promotion state changed.",
+        )
         require(
             running() == (candidate(v) / "parent").read_text().strip(),
             "Parent changed.",
@@ -102,7 +120,7 @@ def eligible(v, digest, now, interim=False):
     require(now.astimezone(UTC).hour == 0, "Outside 04:00–05:00 Tbilisi.")
     if not interim:
         require(
-            running() == binary(current["version"])
+            running() == binary(current["version"], current.get("label", ""))
             and int(v) > int(current["version"]),
             "Unexpected parent or downgrade.",
         )
@@ -139,10 +157,15 @@ def command(args):
     action, *rest = args
     if action == "status" and not rest:
         print("Promotion policy", json.dumps(policy()))
-        print("Running", running())
+        executable = running()
+        active = Path(executable).parent.parent
+        print("Running", executable)
+        if (active / "SHA256SUMS").is_file():
+            print("Running manifest", hashlib.sha256((active / "SHA256SUMS").read_bytes()).hexdigest())
         if (STATE / "upgrade-queue").exists():
             v = (STATE / "upgrade-queue").read_text().strip()
-            if (candidate(v) / "SHA256SUMS").is_file():
+            queued = candidate(v)
+            if active != queued and (label() or policy().get("version") != v) and (queued / "SHA256SUMS").is_file():
                 print("Queued beta", v, "manifest", manifest(v))
         return
     if action == "disable" and not rest:
@@ -150,10 +173,13 @@ def command(args):
         return
     if action == "confirm":
         v, statement = rest
+        current = policy()
+        suffix = current.get("label", "")
+        saved = {"label": suffix} if suffix else {}
         require(
             statement == CONFIRM
-            and policy() == {"mode": "awaiting-phone", "version": v}
-            and running() == binary(v),
+            and current == {"mode": "awaiting-phone", "version": v, **saved}
+            and running() == binary(v, suffix),
             "Confirm the running supervised release after the phone test.",
         )
         subprocess.run(
@@ -167,7 +193,7 @@ def command(args):
             ],
             check=True,
         )
-        save(POLICY, {"mode": "enabled", "version": v})
+        save(POLICY, {"mode": "enabled", "version": v, **saved})
         return
     # The following transitions belong only to the shell holding fd 9.
     require(os.path.samestat(os.fstat(9), LOCK.stat()), "Upgrade lock missing.")
@@ -186,24 +212,29 @@ def command(args):
         if extra:
             require(
                 (extra == ["interim"] or running() == binary(v))
-                and (kind == "manual" or digest == (GUARD / "before").read_text()),
+                and ((kind == "manual" and not label()) or digest == (GUARD / "before").read_text()),
                 "Dashboard sessions changed.",
             )
-        elif kind == "auto":
+        elif kind == "auto" or label():
             (GUARD / "before").write_text(digest)
     elif action == "begin":
         if kind == "auto":
             (digest,) = extra
             eligible(v, digest, datetime.now(UTC))
-        save(POLICY, {"mode": "paused", "attempt": v})
+        save(POLICY, {"mode": "paused", "attempt": v, **labelled()})
     elif action == "finish":
         require(
-            policy() == {"mode": "paused", "attempt": v} and running() == binary(v),
+            policy() == {"mode": "paused", "attempt": v, **labelled()}
+            and running() == binary(v),
             "Promotion state changed.",
         )
         save(
             POLICY,
-            {"mode": "enabled" if kind == "auto" else "awaiting-phone", "version": v},
+            {
+                "mode": "enabled" if kind == "auto" else "awaiting-phone",
+                "version": v,
+                **labelled(),
+            },
         )
     else:
         raise SystemExit(2)

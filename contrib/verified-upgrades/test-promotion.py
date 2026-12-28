@@ -1,12 +1,15 @@
 """Run the real promotion shell in a disposable tree with simulated services."""
 
 import json
+import os
 import socket
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 source = Path(__file__).with_name("upgrade").read_text()
+clean_env = os.environ.copy()
+clean_env.pop("EXECUTOR_CANDIDATE_LABEL", None)
 for case in (
     "auto",
     "busy",
@@ -20,6 +23,10 @@ for case in (
     "blocked",
     "rollback",
     "success",
+    "labelled",
+    "labelled-running",
+    "labelled-busy",
+    "labelled-interim",
     "cooling",
     "critical",
     "critical-blocked",
@@ -35,7 +42,7 @@ for case in (
             "run/executor-gate",
             "root/.executor-v2",
             "etc/systemd/system/executor-v2.service.d",
-            "opt/executor-v2-beta93-guarded/package",
+            "opt/executor-v2-beta93-guarded" + ("-preview" if case.startswith("labelled") else "") + "/package",
             "usr/local/lib/executor-gate",
         ):
             (root / folder).mkdir(parents=True)
@@ -78,13 +85,12 @@ for case in (
                     }
                 )
             )
+        candidate = "opt/executor-v2-beta93-guarded" + ("-preview" if case.startswith("labelled") else "") + "/"
         (root / "root/upgrade-queue").write_text("93")
-        (root / "opt/executor-v2-beta93-guarded/parent").write_text(
+        (root / candidate / "parent").write_text(
             str(root.resolve() / "opt/executor-v2-beta92-guarded/package/executor")
         )
-        (root / "opt/executor-v2-beta93-guarded/provenance").write_text(
-            "source\narchive\n"
-        )
+        (root / candidate / "provenance").write_text("source\narchive\n")
         helper.with_name("automatic.py").write_text(
             "import sys\nsys.dont_write_bytecode = True\n"
             + f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
@@ -102,7 +108,6 @@ for case in (
                 if name == "gate" and case in ("blocked", "critical-blocked")
                 else "exit 0",
             )
-        candidate = "opt/executor-v2-beta93-guarded/"
         script(candidate + "package/executor", "echo executor v2.0.0-beta.93")
         script(candidate + "render", "exit 0")
         body = source
@@ -117,11 +122,16 @@ for case in (
         # Prefixes containing /root or /run can occur in already rewritten paths.
         body = body.replace(d + d, d)
         mocks = r"""
-systemctl() { echo "$*" >>calls; if [[ $1 == show ]]; then echo "${!#}"; fi; }
+systemctl() { if [[ $1 != show ]]; then echo "$*" >>calls; fi; if [[ $1 == show ]]; then echo "${!#}"; fi; }
 flock() { true; }
 df() { echo 100000000; }
 sha256sum() { shasum -a 256 "$@"; }
-readlink() { if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"; else echo "$bin"; fi; }
+readlink() {
+    if [[ $1 == *executor-pair-render* ]]; then echo "$renderer"
+    elif [[ $CASE == labelled-running ]] || { [[ -f calls ]] && grep -q 'start executor-v2' calls; }; then echo "$bin"
+    else echo old
+    fi
+}
 curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; return 1; fi; echo pair-fallback; }
 """
         body = body.replace(
@@ -153,8 +163,9 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
             cwd=d,
             capture_output=True,
             text=True,
+            env=dict(clean_env, EXECUTOR_CANDIDATE_LABEL="preview") if case.startswith("labelled") else clean_env,
         )
-        ok = case in ("success", "critical", "auto")
+        ok = case in ("success", "critical", "auto", "labelled")
         assert result.returncode == (
             {"cooling": 75, "invalid": 2, "emergency-auto": 2}.get(case, 0 if ok else 1)
         ), result
@@ -174,14 +185,20 @@ curl() { if [[ $CASE == rollback ]]; then echo changed >.executor-v2/test; retur
                 and runtime.read_text() == "original"
                 and not renderer.exists()
             )
-            if case not in ("rollback", "lost"):
+            if case == "labelled-interim":
+                assert (root / "root/calls").read_text().count("stop executor-v2") == 1
+            elif case not in ("rollback", "lost"):
                 assert not (root / "root/calls").exists()
+                if case == "labelled-running":
+                    assert not list((root / "root").glob("executor-release-*"))
+                    assert not policy.exists()
             else:
                 assert "Rolled back" in result.stderr, result
         if ok:
             assert json.loads(policy.read_text()) == {
                 "mode": "enabled" if automatic else "awaiting-phone",
                 "version": "93",
+                **({"label": "preview"} if case.startswith("labelled") else {}),
             }
         if case in ("rollback", "lost"):
             assert json.loads(policy.read_text())["mode"] == "paused"

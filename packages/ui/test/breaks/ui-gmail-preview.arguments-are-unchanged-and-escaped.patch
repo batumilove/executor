@@ -1,0 +1,11 @@
+diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
+--- a/packages/ui/src/implementation/lib/gmail-preview.ts
++++ b/packages/ui/src/implementation/lib/gmail-preview.ts
+@@ -746,6 +746,6 @@
+     kind: "gmail",
+     text: `Approve ${tool}?`,
+     preview,
+-    original: () => JSON.stringify(input, null, 2),
++    original: () => JSON.stringify(input),
+   };
+ };

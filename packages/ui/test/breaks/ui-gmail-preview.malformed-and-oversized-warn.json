@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "A message cut off before its closing boundary is shown without saying it may be truncated, so the person approving may not see every attachment."
+}

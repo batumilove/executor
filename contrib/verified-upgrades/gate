@@ -22,10 +22,16 @@ if [[ $1 == pending ]]; then
   v=$(cat /var/lib/executor-health/upgrade-queue)
 else v=${2:-}; fi
 [[ $v =~ ^[1-9][0-9]{0,5}$ ]]
+# A rebuild of a release that is already running goes to its own directory, so
+# the running one and its rollback copy stay in place: the label names it.
+label=${EXECUTOR_CANDIDATE_LABEL:-}
+if [[ $1 == verify && $# == 8 ]]; then label=$8; fi
+[[ $label =~ ^[a-z0-9]{0,24}$ ]] || exit 2
 if [[ $1 == automatic ]]; then
   [[ $# == 3 && $3 =~ ^[a-f0-9]{64}$ ]] || exit 2
   # Keep backup and rollback independent of a lost SSH or T3 connection.
   exec systemd-run --quiet --wait --collect --unit=executor-auto-upgrade \
+    ${label:+--setenv=EXECUTOR_CANDIDATE_LABEL=$label} \
     "$PWD/upgrade" "$v" --automatic "$3"
 fi
 if [[ $1 == cooldown ]]; then
@@ -34,16 +40,26 @@ if [[ $1 == cooldown ]]; then
   exit 0
 fi
 base=/opt/executor-v2-beta$v
-dest=$base-guarded
+dest=$base-guarded${label:+-$label}
 state=/var/lib/executor-health
 mkdir -p "$state"
 running=$(readlink /proc/"$(systemctl show -p MainPID --value executor-v2)"/exe)
+# Once a labelled rebuild is running, ordinary status reads and the queue
+# must see it. Never infer a destination for a new submission.
+if [[ -z $label && $running == "$base-guarded-"*/package/executor ]]; then
+  case $1 in
+    status|check|pending) dest=${running%/package/executor} ;;
+  esac
+fi
 exec 8>/run/executor-verify.lock
 flock -w 15 8
+action=$1
 check(){
   local candidate=$1
   test -f "$candidate/SHA256SUMS"
-  test "$(cat "$candidate/parent")" = "$running"
+  if [[ $action == promote-check || "$running" != "$candidate/package/executor" ]]; then
+    test "$(cat "$candidate/parent")" = "$running"
+  fi
   test "$(cat "$candidate/version")" = "2.0.0-beta.$v"
   (cd "$candidate"; sha256sum --quiet -c SHA256SUMS)
 }
@@ -57,7 +73,7 @@ case $1 in
     if [[ -e "$dest" ]]; then check "$dest"; echo verified
     elif [[ -f "$base/runtime.tgz" ]]; then echo staged
     else echo missing; fi ;;
-  check) check "$dest"
+  check|promote-check) check "$dest"
     echo "Source $(head -1 "$dest/provenance")"
     sha256sum "$dest/SHA256SUMS"
     node --test approval-routing.test.mjs gateway-session.test.mjs ;;
@@ -65,17 +81,17 @@ case $1 in
     echo "beta.$v blocked at ${3:?}" >"$state/upgrade-status"
     logger -p daemon.err -t executor-update -- "$(cat "$state/upgrade-status")" ;;
   verify)
-    test ! -e "$dest"
-    [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[0-9a-f]{64}$ && $5 =~ ^[0-9a-f]{64}$ && $6 =~ ^[0-9a-f]{64}$ ]]
+    test ! -e "$dest" && test ! -L "$dest" || exit 1
+    [[ $# == 7 || $# == 8 ]] && [[ $3 =~ ^[0-9a-f]{40}$ && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[a-f0-9]{64}$ && $6 =~ ^[a-f0-9]{64}$ && $7 =~ ^[a-f0-9]{64}$ ]] || exit 2
     echo "$4  $base/runtime.tgz" | sha256sum --quiet -c -
     test "$(df --output=avail -k /opt | tail -1)" -gt 5242880
     work=$(mktemp -d /opt/executor-verify.XXXXXXXX)
     trap 'rm -rf -- "$work"' EXIT
-    # Inputs are two length-delimited files. No uploaded paths or shell fragments.
+    # Inputs are three length-delimited files. No uploaded paths or shell fragments.
     python3 -c '
 import sys,struct,hashlib,gzip
 with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
- for name,sha in zip(("executor","render"),sys.argv[2:]):
+ for name,sha in zip(("executor","render","web.tgz"),sys.argv[2:]):
   n,=struct.unpack(">I",stream.read(4))
   if not 0<n<350000000: raise ValueError("length")
   h=hashlib.sha256()
@@ -86,22 +102,62 @@ with gzip.GzipFile(fileobj=sys.stdin.buffer) as stream:
     out.write(b);h.update(b);n-=len(b)
   if h.hexdigest()!=sha: raise ValueError("digest")
  if stream.read(1): raise ValueError("trailing bytes")
-' "$work" "$5" "$6"
+' "$work" "$5" "$6" "$7"
     tar -xzf "$base/runtime.tgz" --no-same-owner -C "$work"
     mv "$work/executor" "$work/package/executor"
     chmod -R a+rX "$work"
     chmod 755 "$work/package/executor" "$work/render"
+    # The executable names the browser assets its server renders and serves them
+    # from disk. Install the ones built with it in place of the release's, then
+    # prove that every name the executable references is present.
+    web=$work/package/apps/local/web/dist
+    test -d "$web/client/assets"
+    # Browser archives contain regular files and directories only.
+    python3 -I - "$work" <<'PYWEB'
+import shutil, sys, tarfile
+from pathlib import Path
+root = Path(sys.argv[1])
+with tarfile.open(root / "web.tgz", "r:gz") as archive:
+    size = 0
+    for index, entry in enumerate(archive):
+        path = Path(entry.name)
+        size += entry.size
+        if (not path.parts or path.parts[0] != "client" or ".." in path.parts
+                or size > 350000000 or index >= 20000):
+            raise SystemExit("Invalid browser asset path or size")
+        target = root / path
+        if entry.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif entry.isreg():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as out:
+                shutil.copyfileobj(archive.extractfile(entry), out)
+        else:
+            raise SystemExit("Unsupported browser asset type")
+PYWEB
+    test -f "$work/client/favicon.png" && test -d "$work/client/assets"
+    test -z "$(find "$work/client" -name '._*' -print -quit)"
+    rm -rf "$web/client"
+    mv "$work/client" "$web/client"
+    rm "$work/web.tgz"
+    chmod -R a+rX "$web/client"
+    grep -ao '/assets/[A-Za-z0-9_.-]*\.\(js\|css\)' "$work/package/executor" | sort -u >"$work/referenced"
+    test -s "$work/referenced"
+    while read -r path; do
+      test -f "$web/client$path" || { echo "Missing browser asset $path" >&2; exit 1; }
+    done <"$work/referenced"
+    rm "$work/referenced"
     mkdir -m755 "$work/mirror"
     python3 cache-apps.py "$running" "$work/package/executor" "$work/mirror"
     node --test approval-routing.test.mjs gateway-session.test.mjs
     systemd-run --quiet --wait --pipe --collect -p DynamicUser=yes -p PrivateNetwork=yes \
       -p PrivateTmp=yes -p ProtectHome=yes -p ProtectSystem=strict -p NoNewPrivileges=yes \
-      -p MemoryHigh=640M -p MemoryMax=1024M -p MemorySwapMax=512M -p OOMScoreAdjust=850 -p CPUQuota=100% -p RuntimeMaxSec=240 \
+      -p MemoryHigh=1280M -p MemoryMax=1792M -p MemorySwapMax=512M -p OOMScoreAdjust=850 -p CPUQuota=100% -p RuntimeMaxSec=240 \
       /usr/bin/python3 "$PWD/verify-browser.py" "$running" "$work" "$v"
     rm -rf "$work/mirror"
     echo "$running" >"$work/parent"
     echo "2.0.0-beta.$v" >"$work/version"
-    printf '%s\n' "$3" "$4" "$5" "$6" >"$work/provenance"
+    printf '%s\n' "$3" "$4" "$5" "$6" "$7" >"$work/provenance"
     (cd "$work"; find package -type f -print0 | sort -z | xargs -0 sha256sum >SHA256SUMS
       sha256sum render parent version provenance >>SHA256SUMS)
     check "$work"

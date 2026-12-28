@@ -506,7 +506,7 @@ Generated from the feature map in `journeys/src/features` by `bun run features`.
 - reach `mcp` 1 mcp-tool: `call`
 - reach `mcp` 1 mcp-tool: `execute`
 - reach `mcp` 1 mcp-tool: `resume`
-- behavior `approve-in-browser` works: On the approval page, Just this once approves the call, and the agent's resume continues it.
+- behavior `approve-in-browser` works: On the approval page, Gmail sends and drafts show recipients, subject, message text and attachments when available. Original arguments expand on demand. Just this once approves the call, and the agent's resume continues it.
 - behavior `approve-in-browser` proof: The tool call completes and appears in the activity log as approved.
 - behavior `approve-in-browser` only on: `local-web`, `cloud-web`, `self-host-web`, `mcp`, `cli`
 - behavior `remember-approval` works: Remember this approval approves the call and later calls like it.

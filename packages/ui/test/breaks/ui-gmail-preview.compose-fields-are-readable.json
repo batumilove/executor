@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "A Gmail send given plain fields no longer shows that it answers an earlier message, so the person approving cannot tell a reply from a new email."
+}

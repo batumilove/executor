@@ -13,11 +13,17 @@ import {
 } from "@executor-js/mcp/browser";
 import { Cause, Exit, Match } from "effect";
 import { AsyncResult } from "effect/reactivity";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Button } from "../components/button.tsx";
 import { Code } from "./code.tsx";
 import { ErrorNotice } from "./error-notice.tsx";
 import { ApprovalCard } from "./loading.tsx";
+import { GmailPreview } from "./gmail-preview.tsx";
+import {
+  approvalRequestView,
+  gmailPreview,
+  type GmailPreview as GmailPreviewData,
+} from "../lib/gmail-preview.ts";
 import { Input } from "../components/input.tsx";
 import { Spinner } from "../components/spinner.tsx";
 import { useSettled } from "../hooks/settle.ts";
@@ -153,6 +159,45 @@ function ApprovalResult({
     </>
   );
 }
+const argumentsClass =
+  "max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-4 font-sans text-sm";
+export function ApprovalRequest({
+  tool,
+  input,
+  preview,
+}: {
+  readonly tool: string;
+  readonly input: unknown;
+  readonly preview: GmailPreviewData | undefined;
+}) {
+  const [original, setOriginal] = useState(false);
+  const view = approvalRequestView(tool, input, preview);
+  if (view.kind === "arguments")
+    return (
+      <div className="space-y-3">
+        {view.warnings.length > 0 && (
+          <p role="alert" className="text-sm text-destructive">
+            {view.warnings.join(" ")}
+          </p>
+        )}
+        <pre className={argumentsClass}>{view.text}</pre>
+      </div>
+    );
+  return (
+    <div className="space-y-3">
+      <p className="text-sm font-medium">{view.text}</p>
+      <GmailPreview preview={view.preview} />
+      <details className="text-sm" onToggle={(event) => setOriginal(event.currentTarget.open)}>
+        <summary className="cursor-pointer font-medium">Original arguments</summary>
+        {original && (
+          <div className="mt-2 max-h-64 overflow-auto rounded-lg [&_pre]:whitespace-pre-wrap [&_pre]:wrap-anywhere">
+            <Code code={JSON.stringify(input, null, 2)} lineNumbers={false} />
+          </div>
+        )}
+      </details>
+    </div>
+  );
+}
 function ApprovalForm({
   request,
   appName,
@@ -215,6 +260,18 @@ function ApprovalForm({
     else if (replyUnreadable(result.cause)) setSaved("reply-unreadable");
     else setError(failureMessage(result.cause));
   };
+  const preview = useMemo(
+    () =>
+      request.status === "approval-required"
+        ? gmailPreview({
+            tool: request.invocation.tool,
+            app: request.invocation.app,
+            appName,
+            input: request.invocation.input,
+          })
+        : undefined,
+    [request, appName],
+  );
   if (saved !== undefined) return <ApprovalResult status={saved} completion={completion} />;
   const tool = request.status === "approval-required" ? request.invocation.tool : request.tool.tool;
   return (
@@ -233,11 +290,11 @@ function ApprovalForm({
           {request.status === "approval-required" ? "Review tool request" : "Input requested"}
         </h1>
       </header>
-      <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted p-4 font-sans text-sm">
-        {request.status === "approval-required"
-          ? `Approve ${tool}?\n\nArguments:\n${JSON.stringify(request.invocation.input, null, 2)}`
-          : request.elicitation.message}
-      </pre>
+      {request.status === "approval-required" ? (
+        <ApprovalRequest tool={tool} input={request.invocation.input} preview={preview} />
+      ) : (
+        <pre className={argumentsClass}>{request.elicitation.message}</pre>
+      )}
       {Object.entries(schema.properties).map(([name, field]) => (
         <label key={name} className="block space-y-2 text-sm font-medium">
           <span>

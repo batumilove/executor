@@ -1,0 +1,4 @@
+{
+  "fails": "assertion",
+  "why": "A Gmail draft creation is named as a send, so the person approving is told a draft will be sent."
+}

@@ -1,0 +1,12 @@
+diff --git a/packages/ui/src/implementation/lib/gmail-preview.ts b/packages/ui/src/implementation/lib/gmail-preview.ts
+--- a/packages/ui/src/implementation/lib/gmail-preview.ts
++++ b/packages/ui/src/implementation/lib/gmail-preview.ts
+@@ -694,7 +694,7 @@
+   return {
+     kind: "message",
+     action,
+-    reply,
++    reply: false,
+     source: "fields",
+     toInherited,
+     subjectInherited,
